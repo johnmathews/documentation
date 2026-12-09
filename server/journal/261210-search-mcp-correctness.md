@@ -66,3 +66,16 @@ type was excluded (confirmed with a red test, `test_search_excludes_chunk_with_n
 drops dense hits whose parent's SQLite type is excluded, before fusion, so both search paths share the check.
 `dense_n` counts the hits after that filter. Chunks with no parent row are kept; `search_documents` still drops them
 when it builds parent rows.
+
+## 6. After the gate
+
+Two small changes the coordinator suggested after PASS, both test-first:
+
+- A NUL byte in a query is treated as a space. FTS5 rejects NUL even inside a quoted token, so it was the last input
+  that still logged `bm25_search_failed` (red: `test_bm25_nul_byte_does_not_fail`).
+- `test_search_clamps_num_results_high` now asserts that `search_detailed` receives `n_results=50`.
+
+The `/done` documentation audit found `server/README.md` still saying `search_docs` takes 1 to 100 results, and
+`server/docs/operations.md` listing only `duration_ms` for the `search` event. Those files belong to the docs-refresh
+unit W19 (lane b), so the findings went to the coordinator, not into this branch.
+

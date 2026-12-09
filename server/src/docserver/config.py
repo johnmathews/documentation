@@ -344,36 +344,104 @@ def _parse_rule_list(
     return tuple(rules)
 
 
-def load_doc_types_config(
-    path: str | None = None,
-    *,
-    known_source_names: set[str] | None = None,
-) -> DocTypesConfig:
-    """Load classifier config from a YAML file.
+_DEFAULT_DOC_TYPES_CONFIG_PATH = "/config/document-types.yml"
+_YAML_SIBLING_EXTENSIONS = {".yml": ".yaml", ".yaml": ".yml"}
+
+
+def resolve_doc_types_path(path: str | None = None) -> str | None:
+    """Return the doc-types config file to read, or None to use the defaults.
 
     Location precedence:
       1. ``path`` argument
       2. ``DOCSERVER_DOCUMENT_TYPES_CONFIG`` environment variable
       3. ``/config/document-types.yml`` (default)
 
-    A missing file returns ``DocTypesConfig()`` which carries the baked-in
-    default ``global_rules`` (journal/, prompts/, *.lock, .DS_Store). Validation
-    errors raise ``ValueError``; references to unknown source names emit a
-    warning.
+    - A regular file is returned as is.
+    - A directory returns None with a ``doc_types_config_is_directory``
+      warning. Docker creates a directory when a bind-mounted file is missing
+      on the host, and reading it would raise ``IsADirectoryError``.
+    - A missing ``.yml`` (or ``.yaml``) file falls back to its sibling with
+      the other extension, with a ``doc_types_config_alt_extension`` warning.
+    - Otherwise None, with the ``doc_types_config_missing`` warning.
     """
     if path is None:
-        path = os.environ.get("DOCSERVER_DOCUMENT_TYPES_CONFIG", "/config/document-types.yml")
+        path = os.environ.get("DOCSERVER_DOCUMENT_TYPES_CONFIG", _DEFAULT_DOC_TYPES_CONFIG_PATH)
 
-    if not os.path.exists(path):
+    if os.path.isdir(path):
         logger.warning(
-            "document-types config not found at %s; using built-in defaults "
-            "(journal/, prompts/, *.lock, .DS_Store) with fallback '%s'",
+            "document-types config path %s is a directory, not a file; using built-in "
+            "defaults. A missing file behind a Docker bind mount shows up this way.",
             path,
-            DEFAULT_FALLBACK_TYPE,
-            extra={"event": "doc_types_config_missing", "path": path},
+            extra={"event": "doc_types_config_is_directory", "path": path},
         )
-        return DocTypesConfig()
+        return None
 
+    if os.path.isfile(path):
+        return path
+
+    stem, ext = os.path.splitext(path)
+    sibling_ext = _YAML_SIBLING_EXTENSIONS.get(ext.lower())
+    if sibling_ext is not None:
+        sibling = stem + sibling_ext
+        if os.path.isfile(sibling):
+            logger.warning(
+                "document-types config not found at %s; using %s instead",
+                path,
+                sibling,
+                extra={
+                    "event": "doc_types_config_alt_extension",
+                    "path": path,
+                    "resolved": sibling,
+                },
+            )
+            return sibling
+
+    logger.warning(
+        "document-types config not found at %s; using built-in defaults "
+        "(journal/, prompts/, *.lock, .DS_Store) with fallback '%s'",
+        path,
+        DEFAULT_FALLBACK_TYPE,
+        extra={"event": "doc_types_config_missing", "path": path},
+    )
+    return None
+
+
+def load_doc_types_config(
+    path: str | None = None,
+    *,
+    known_source_names: set[str] | None = None,
+) -> DocTypesConfig:
+    """Load classifier config from a YAML file; see ``load_doc_types_config_and_path``."""
+    config, _resolved = load_doc_types_config_and_path(path, known_source_names=known_source_names)
+    return config
+
+
+def load_doc_types_config_and_path(
+    path: str | None = None,
+    *,
+    known_source_names: set[str] | None = None,
+) -> tuple[DocTypesConfig, str | None]:
+    """Load classifier config and return it with the file it came from.
+
+    The path is resolved by ``resolve_doc_types_path``. When it resolves to
+    None (directory, or no file), the result is ``DocTypesConfig()``, which
+    carries the baked-in default ``global_rules`` (journal/, prompts/, *.lock,
+    .DS_Store), and the returned path is None. Callers that hash the config
+    (``KnowledgeBase.backfill_types_if_needed``) must use the returned path so
+    classification and the hash agree. Validation errors raise ``ValueError``;
+    references to unknown source names emit a warning.
+    """
+    resolved = resolve_doc_types_path(path)
+    if resolved is None:
+        return DocTypesConfig(), None
+    return _parse_doc_types_file(resolved, known_source_names), resolved
+
+
+def _parse_doc_types_file(
+    path: str,
+    known_source_names: set[str] | None,
+) -> DocTypesConfig:
+    """Parse and validate the doc-types YAML at *path* (an existing file)."""
     with open(path) as fh:
         loaded = cast("dict[str, object] | None", yaml.safe_load(fh))
     raw: dict[str, object] = loaded if isinstance(loaded, dict) else {}

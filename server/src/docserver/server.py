@@ -24,7 +24,7 @@ from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from starlette.responses import FileResponse, JSONResponse
 
 from docserver.bookmarks import BookmarkStore
-from docserver.config import Config, load_config, load_doc_types_config
+from docserver.config import Config, load_config, load_doc_types_config_and_path
 from docserver.conversations import ConversationStore
 
 if TYPE_CHECKING:
@@ -303,6 +303,20 @@ def _compact_old_tool_results(messages: list[MessageParam]) -> None:
                 orig = str(item.get("content", ""))
                 if len(orig) > _TOOL_RESULT_COMPACT_THRESHOLD:
                     item["content"] = f"[Prior result: {len(orig)} chars]"
+
+
+def _parse_exclude_types(comma_lists: list[str], singles: list[str]) -> list[str] | None:
+    """Merge ``exclude_types`` (comma-separated) and repeated ``exclude_type`` values.
+
+    Values are trimmed, empty ones dropped and duplicates removed, keeping the
+    first-seen order. Returns None when nothing is left.
+    """
+    merged: list[str] = []
+    for value in [part for raw in comma_lists for part in raw.split(",")] + singles:
+        name = value.strip()
+        if name and name not in merged:
+            merged.append(name)
+    return merged or None
 
 
 def _merge_exclude_types(
@@ -1035,15 +1049,33 @@ def create_mcp(config: Config) -> FastMCP:
 
     @server.custom_route("/api/search", methods=["GET"])
     async def api_search(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
-        """Search documents. Query params: q (required), source (optional), limit (optional)."""
+        """Search documents (contract C1).
+
+        Query params: ``q`` (required), ``source``, ``limit`` (integer, capped
+        at 100; anything else is a 400), and the types to leave out, as
+        ``exclude_types`` (comma-separated) and/or repeated ``exclude_type``.
+        Both forms are merged, trimmed and de-duplicated. Each row is
+        ``doc_id, source, file_path, title, created_at, modified_at, score,
+        snippet, type``.
+        """
         try:
             kb = _get_kb()
-            query = request.query_params.get("q", "")
+            params = request.query_params
+            query = params.get("q", "")
             if not query:
                 return _cors_json({"error": "Missing 'q' parameter"}, 400)
-            source = request.query_params.get("source", "") or None
-            limit = min(int(request.query_params.get("limit", "20")), 100)
-            results = kb.search_documents(query, n_results=limit, source_filter=source)
+            source = params.get("source", "") or None
+            raw_limit = params.get("limit", "20")
+            try:
+                limit = min(int(raw_limit), 100)
+            except ValueError:
+                return _cors_json({"error": f"'limit' must be an integer, got {raw_limit!r}"}, 400)
+            exclude_types = _parse_exclude_types(
+                params.getlist("exclude_types"), params.getlist("exclude_type")
+            )
+            results = kb.search_documents(
+                query, n_results=limit, source_filter=source, exclude_types=exclude_types
+            )
             return _cors_json(results)
         except Exception:
             logger.exception("API search failed.")
@@ -1802,12 +1834,14 @@ def init_app(config: Config | None = None) -> FastMCP:
     # Stage 2: load doc-type classifier config and reclassify on startup only
     # when the config's content hash differs from the previous run. The KB
     # owns the hash bookkeeping in its ``meta`` table; missing config → all
-    # docs fall through to the default 'documentation' type.
-    doc_types_path = os.environ.get(
-        "DOCSERVER_DOCUMENT_TYPES_CONFIG", "/config/document-types.yml"
-    )
+    # docs fall through to the default 'documentation' type. Classification
+    # and the hash both use the resolved path (None for a directory or a
+    # missing file), so a directory left by a Docker bind mount cannot crash
+    # startup (F10, F15).
     known_source_names = {s.name for s in config.sources}
-    doc_types_config = load_doc_types_config(doc_types_path, known_source_names=known_source_names)
+    doc_types_config, doc_types_path = load_doc_types_config_and_path(
+        known_source_names=known_source_names
+    )
     _kb.backfill_types_if_needed(doc_types_config, doc_types_path)
 
     _ingester = Ingester(config, _kb, doc_types_config=doc_types_config)

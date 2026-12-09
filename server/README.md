@@ -140,6 +140,10 @@ Run these from `server/` in [`johnmathews/documentation`](https://github.com/joh
 ```bash
 cp config/sources.example.yaml config/sources.yaml
 # Edit config/sources.yaml to add your documentation repos
+
+# Optional: doc-type classifier rules. Without this file every doc is
+# classified by the built-in defaults.
+cp config/document-types.example.yml config/document-types.yml
 ```
 
 ### 2. Set required secrets

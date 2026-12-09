@@ -1037,6 +1037,7 @@ class KnowledgeBase:
         query: str,
         n_results: int = 20,
         source_filter: str | None = None,
+        exclude_types: list[str] | None = None,
     ) -> list[dict[str, _Scalar]]:
         """Hybrid parent-doc search: BM25 + dense + RRF, deduplicated to parents.
 
@@ -1049,16 +1050,24 @@ class KnowledgeBase:
 
         The returned ``score`` field is the RRF score (higher = better) — a
         contract change from the legacy ChromaDB-distance scale.
+
+        ``exclude_types`` drops chunks whose doc ``type`` is listed, in both
+        legs. Each row carries the parent's metadata (contract C1):
+        ``doc_id, source, file_path, title, created_at, modified_at, score,
+        snippet, type``. Parent metadata comes from one metadata-only SELECT,
+        so a parent's content is never loaded.
         """
         dense = self._dense_search(
             query,
             n_results=_RRF_CANDIDATE_K,
             source_filter=source_filter,
+            exclude_types=exclude_types,
         )
         bm25 = self._bm25_search_chunks(
             query,
             n_results=_RRF_CANDIDATE_K,
             source_filter=source_filter,
+            exclude_types=exclude_types,
         )
 
         by_id: dict[str, SearchResult] = {r["doc_id"]: r for r in bm25}
@@ -1085,16 +1094,20 @@ class KnowledgeBase:
         # chunk per parent.
         reranked = _rerank(query, l1_top, top_k=len(l1_top))
 
+        def _parent_of(chunk_id: str) -> str:
+            return chunk_id.split("#chunk")[0] if "#chunk" in chunk_id else chunk_id
+
+        parents = self._get_parent_metadata({_parent_of(c["doc_id"]) for c in reranked})
+
         seen_parents: set[str] = set()
         parent_docs: list[dict[str, _Scalar]] = []
         for chunk in reranked:
-            doc_id = chunk["doc_id"]
-            parent_id = doc_id.split("#chunk")[0] if "#chunk" in doc_id else doc_id
+            parent_id = _parent_of(chunk["doc_id"])
             if parent_id in seen_parents:
                 continue
             seen_parents.add(parent_id)
 
-            doc = self.get_document(parent_id)
+            doc = parents.get(parent_id)
             if doc is None:
                 continue
             parent_docs.append(
@@ -1107,12 +1120,33 @@ class KnowledgeBase:
                     "modified_at": doc["modified_at"],
                     "score": chunk["score"],
                     "snippet": str(chunk["content"])[:200],
+                    "type": doc["type"],
                 }
             )
             if len(parent_docs) >= n_results:
                 break
 
         return parent_docs
+
+    def _get_parent_metadata(self, parent_ids: set[str]) -> dict[str, dict[str, _Scalar]]:
+        """Return search-result metadata for *parent_ids*, keyed by doc_id.
+
+        Selects only the columns a search row needs, never ``content``.
+        """
+        if not parent_ids:
+            return {}
+        ids = sorted(parent_ids)
+        # Only "?" placeholders are interpolated; the ids are bound parameters.
+        placeholders = ",".join("?" * len(ids))
+        rows = self._fetchall(
+            f"""
+            SELECT doc_id, source, file_path, title, created_at, modified_at, type
+            FROM documents
+            WHERE doc_id IN ({placeholders})
+            """,
+            tuple(ids),
+        )
+        return {str(row["doc_id"]): _row_to_dict(row) for row in rows}
 
     def get_sources_summary(self) -> list[SourceSummary]:
         """Return per-source summary: source, file_count, chunk_count, last_indexed."""
@@ -1146,13 +1180,17 @@ class KnowledgeBase:
         are excluded — only one row per source file is returned. The
         ``type`` field (W2.5) lets the webapp render badges and apply the
         type-filter inline without a second roundtrip.
+
+        Contract C2: each row is ``doc_id, source, file_path, title,
+        created_at, modified_at, size_bytes, type, line_count``.
         """
         # line_count is derived from the stored parent-doc content so the
         # webapp's per-source table can show it without a second roundtrip.
         # Newlines + 1; NULL/empty content (e.g. PDFs) → 0.
         rows = self._fetchall(
             """
-            SELECT doc_id, file_path, title, modified_at, type,
+            SELECT doc_id, source, file_path, title, created_at, modified_at,
+                   size_bytes, type,
                    CASE
                        WHEN content IS NULL OR content = '' THEN 0
                        ELSE LENGTH(content)

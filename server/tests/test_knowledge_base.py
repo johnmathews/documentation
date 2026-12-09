@@ -2047,6 +2047,15 @@ def test_sanitize_fts_query_shape():
     assert _sanitize_fts_query(long_query).count(" OR ") == 15
 
 
+def test_bm25_nul_byte_does_not_fail(kb):
+    """A NUL byte, the last input FTS5 rejected, is treated as a separator."""
+    _seed_chunk(kb, "src:nul.md#chunk0", "Grafana alerting setup.")
+    degraded: list[str] = []
+    hits = kb._bm25_search_chunks("grafana\x00alerting", degraded=degraded)
+    assert degraded == []
+    assert [h["doc_id"] for h in hits] == ["src:nul.md#chunk0"]
+
+
 def test_bm25_hit_metadata_has_file_path(kb):
     _seed_chunk(
         kb,

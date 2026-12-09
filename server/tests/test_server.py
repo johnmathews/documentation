@@ -913,8 +913,11 @@ class TestInputValidation:
 
     def test_search_clamps_num_results_high(self, app) -> None:
         """num_results=1000 should be clamped to 50, the L1 output size (no error)."""
-        result = _call_tool(app, "search_docs", query="port", num_results=1000)
+        kb = server_module._get_kb()
+        with patch.object(kb, "search_detailed", wraps=kb.search_detailed) as search:
+            result = _call_tool(app, "search_docs", query="port", num_results=1000)
         assert isinstance(result, str)
+        assert search.call_args.kwargs["n_results"] == 50
 
     def test_query_clamps_limit_low(self, app) -> None:
         """limit=0 should be clamped to 1."""

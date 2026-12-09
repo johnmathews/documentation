@@ -467,3 +467,19 @@ def test_source_name_accepts_ordinary_names():
         ]
     )
     assert [s.name for s in sources] == ["document-stream-(k8s)", "unified.documentation_server"]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_ingest_timeouts_reject_non_finite(monkeypatch, value):
+    monkeypatch.setenv("DOCSERVER_INGEST_TIMEOUT", value)
+    with pytest.raises(ValueError, match="DOCSERVER_INGEST_TIMEOUT"):
+        load_config("/nonexistent/path.yaml")
+
+
+def test_ingest_timeouts_empty_env_means_unset(monkeypatch):
+    """Compose's ${VAR:-} passes an empty string; that must mean "not set"."""
+    monkeypatch.setenv("DOCSERVER_INGEST_TIMEOUT", "")
+    monkeypatch.setenv("DOCSERVER_INGEST_STALL_TIMEOUT", "  ")
+    config = load_config("/nonexistent/path.yaml")
+    assert config.ingest_timeout_seconds == 600
+    assert config.ingest_stall_seconds == 300

@@ -37,7 +37,31 @@ and the per-file hash check then skipped that file for good.
 - `ScanStats` keys are unchanged (contract C4). The `total_upserted` local was dropped: it always equalled
   `source_stats["upserted"]`, which the `batch_flush` log now reads.
 
-## 3. Verification
+## 3. Gate round 1
+
+The coordinator's gate found two bugs, both fixed with tests:
+
+- **Stale chunks after a shortened file.** A push shortens a file, the walk rewrites its chunks and parent, and the
+  worker is killed before the end-of-walk prune. The next walk found the hash unchanged and marked every ID with the
+  file's prefix as seen, so the extra chunks survived and the marker was written over them. The hash-skip now keeps
+  only the parent and `#chunk0` to `#chunk{total_chunks-1}`, read from the parent row, so the prune removes the rest.
+  Matching on the exact `#chunk` suffix also stops `a.md` from claiming `a.mdx`'s IDs.
+- **A source name could aim `_reclone` at the data directory.** A remote source named `..`, `.`, `""` or `/srv`
+  resolved its clone path onto or outside `<data_dir>/clones`. That path is not a git repo, so the new re-clone
+  would `rmtree` it, taking `documents.db`, `conversations.db` and `bookmarks.db` with it. `config._parse_sources` now
+  rejects any name that is not one plain path segment, and `RepoManager` refuses to clone, sync or re-clone a path
+  that is not a direct child of the clones directory (event `unsafe_clone_path`).
+
+Also from the gate's notes: a transient `OSError` while reading a file now keeps the indexed copy and withholds the
+marker, so the next cycle reads the file again. Other parse errors still drop the file and let the marker be written,
+because they repeat every cycle. `test_marker_not_written_when_upserts_fail` gained a control run, since it passed
+on the old code.
+
+Two notes were left as they are. The marker records only HEAD, so a glob-pattern change still waits for the next
+commit, as it did before. And `_should_walk` loads a source's doc IDs to test for emptiness, because a cheaper
+existence query would need a change to `knowledge_base.py`, which belongs to the other lane.
+
+## 4. Verification
 
 - Reproduced first. On `main` at 3450da6, `test_killed_walk_resumes_without_new_commit` failed with `files == 0`: a
   progress callback raised a `BaseException` at the second file, and a fresh `Ingester` then skipped the source.
@@ -45,10 +69,14 @@ and the per-file hash check then skipped that file for good.
   production shape (an indexed source, a push, a killed walk over the new commit),
   `test_parent_withheld_when_its_chunks_fail` and `test_unreadable_clone_does_not_prune_source`. Reverting the
   parent hold-back makes `test_parent_withheld_when_its_chunks_fail` fail.
-- The existing short-circuit, force-bypass, local-source, rename and batch tests pass unchanged. Full suite: 562
-  passed. `ruff check` and `ruff format --check` are clean.
+- Round 2 adds `test_shrunk_file_killed_before_prune_is_repaired`,
+  `test_unchanged_file_does_not_shield_sibling_prefix`, `test_transient_read_error_keeps_old_copy_and_withholds_marker`,
+  `test_reclone_refuses_path_outside_clone_dir` (for `..`, `.`, `""` and `/abs`) and, in `test_config.py`,
+  `test_source_name_rejects_path_like_names`. Each was red before its fix.
+- The existing short-circuit, force-bypass, local-source, rename and batch tests pass unchanged. Full suite at the
+  end of round 2: 599 passed. `ruff check` and `ruff format --check` are clean.
 
-## 4. After deploy
+## 5. After deploy
 
 The first cycle after this ships walks every remote source once, because no markers exist yet. Unchanged files are
 only hashed, not re-embedded. The acceptance check for production runs after W21: `family-finances` reaches its

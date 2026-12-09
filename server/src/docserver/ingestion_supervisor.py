@@ -30,6 +30,7 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -51,6 +52,30 @@ logger = logging.getLogger(__name__)
 _WORKER_FINAL_EVENT = '"ingestion_cycle_complete"'
 # Sentinel used to spot per-cycle progress events emitted by the worker.
 _WORKER_PROGRESS_EVENT = '"scan_progress"'
+
+
+def _signal_worker(proc: subprocess.Popen[str], sig: int) -> None:
+    """Send *sig* to the worker's whole process group.
+
+    The worker runs in its own session (``start_new_session=True``), so its
+    process group holds the worker and every child it spawned, such as a
+    ``git clone``. Signalling the group stops those children too: a surviving
+    child would keep writing into a clone directory that the next cycle may
+    delete, and would hold the stdout pipe open, blocking the read loop.
+    """
+    try:
+        leads_group = os.getpgid(proc.pid) == proc.pid
+    except ProcessLookupError:
+        return  # already gone
+    try:
+        if leads_group:
+            os.killpg(proc.pid, sig)
+        else:
+            # Not spawned in its own session: signal the process alone rather
+            # than the group it shares (with this server, for example).
+            proc.send_signal(sig)
+    except ProcessLookupError:
+        pass
 
 
 class IngestionAlreadyRunning(RuntimeError):
@@ -213,7 +238,7 @@ class IngesterSupervisor:
             proc = self._current_proc
         if proc is None or proc.poll() is not None:
             return
-        proc.terminate()
+        _signal_worker(proc, signal.SIGTERM)
         try:
             _ = proc.wait(timeout=terminate_timeout)
         except subprocess.TimeoutExpired:
@@ -222,7 +247,7 @@ class IngesterSupervisor:
                 terminate_timeout,
                 extra={"event": "supervisor_kill_worker"},
             )
-            proc.kill()
+            _signal_worker(proc, signal.SIGKILL)
             _ = proc.wait(timeout=5)
 
     # ------------------------------------------------------------------
@@ -364,9 +389,11 @@ class IngesterSupervisor:
         "metrics": <cycle-level>}``. ``None`` means the worker did not emit
         a parseable final line (treated as failure by callers).
 
-        A watchdog thread ticks and SIGKILLs the worker when it has run
-        longer than ``timeout`` seconds in total, or has printed no output
-        line for ``stall`` seconds. Either limit is off when 0. The main
+        A watchdog thread ticks and SIGKILLs the worker's process group when
+        it has run longer than ``timeout`` seconds in total, or has printed
+        no output line for ``stall`` seconds outside the "syncing" phase.
+        Either limit is off when 0. A worker killed after printing its final
+        payload counts as a success: its writes are already committed. The main
         thread iterates the worker's stdout, so as long as the kernel closes
         the pipe on process death, the read loop exits naturally after the
         kill.
@@ -383,6 +410,8 @@ class IngesterSupervisor:
                 stderr=subprocess.STDOUT,
                 bufsize=1,
                 text=True,
+                # Own process group, so a kill also reaches git children.
+                start_new_session=True,
             )
             self._current_proc = proc
 
@@ -393,6 +422,10 @@ class IngesterSupervisor:
         # Monotonic time of the last stdout line; written by this thread's
         # read loop, read by the watchdog. A float store is atomic under the GIL.
         last_output = [started]
+        # Latest scan_progress phase. ``git clone`` and ``git fetch`` print
+        # nothing, so the stall clock is paused while the phase is "syncing";
+        # the total timeout still applies.
+        phase: list[object] = [None]
         killed: list[IngestionTimeout] = []
 
         def _watchdog() -> None:
@@ -409,7 +442,7 @@ class IngesterSupervisor:
                             kind="total",
                         )
                     )
-                elif stall > 0 and now - last_output[0] >= stall:
+                elif stall > 0 and phase[0] != "syncing" and now - last_output[0] >= stall:
                     killed.append(
                         IngestionTimeout(
                             f"worker stalled: no output for {stall:g}s; killed",
@@ -423,7 +456,7 @@ class IngesterSupervisor:
                     )
                 else:
                     continue
-                proc.kill()
+                _signal_worker(proc, signal.SIGKILL)
                 return
 
         watchdog: threading.Thread | None = None
@@ -451,6 +484,7 @@ class IngesterSupervisor:
                         parsed = json.loads(line)
                         if isinstance(parsed, dict) and parsed.get("event") == "scan_progress":
                             payload_dict = {k: v for k, v in parsed.items() if k != "event"}
+                            phase[0] = payload_dict.get("phase")
                             with self._progress_lock:
                                 self._current_progress = payload_dict
             rc = proc.wait()
@@ -465,6 +499,21 @@ class IngesterSupervisor:
         if killed:
             exc = killed[0]
             exc.exit_code = rc
+            if metrics_payload is not None:
+                # The worker printed its final payload, so its writes are
+                # committed; the kill only cut its teardown short.
+                logger.warning(
+                    "Ingestion worker finished its cycle but was killed during teardown "
+                    "(%s); counting the cycle as a success.",
+                    exc,
+                    extra={
+                        "event": "supervisor_timeout",
+                        "kind": exc.kind,
+                        "cycle_completed": True,
+                        "exit_code": rc,
+                    },
+                )
+                return 0, metrics_payload
             raise exc
 
         return rc, metrics_payload

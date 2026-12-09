@@ -13,11 +13,21 @@ for the full 600 s. A second gap turned up while planning: a timeout raised `Ing
 - **Two limits, both configurable.** `Config` gains `ingest_timeout_seconds` (default 600) and
   `ingest_stall_seconds` (default 300). They are set with `DOCSERVER_INGEST_TIMEOUT` and
   `DOCSERVER_INGEST_STALL_TIMEOUT`, or the YAML keys `ingest_timeout` and `ingest_stall_timeout`. The env var wins.
-  `0` disables a limit; a negative or non-numeric value fails `load_config` with a `ValueError` that names the
-  setting.
+  `0` disables a limit; a negative, non-finite (`nan`, `inf`) or non-numeric value fails `load_config` with a
+  `ValueError` that names the setting. An empty env var (compose's `${VAR:-}`) counts as unset.
 - **Watchdog.** `_spawn_and_stream` replaces the one-shot killer thread with a loop that ticks (once a second at the
   default limits) and SIGKILLs the worker when it has run past the total timeout, or has printed no output line for
   the stall limit. A stall logs `ingest_stalled`. With both limits at 0 no watchdog thread starts.
+- **Sync is exempt from the stall clock.** `git clone` and `git fetch` print nothing, so a large first clone would
+  look stalled. The worker already reports `scan_progress` phase `syncing` before the git work and `discovery_done`
+  after it; the stall clock is paused while the last phase is `syncing`. The total timeout still applies.
+- **Kills reach git children.** The worker runs in its own session (`start_new_session=True`), and every signal goes
+  to its process group (`os.killpg`), in the watchdog and in `stop()`. Before this, a killed worker's `git` child
+  kept running, kept writing into the clone directory, and held the stdout pipe open, so the supervisor's read loop
+  waited for it to exit.
+- **A finished cycle is a success.** If a limit fires after the worker printed its `ingestion_cycle_complete`
+  payload (in teardown, say), the writes are committed: the supervisor logs `supervisor_timeout` with
+  `cycle_completed: true` and treats the cycle as a success.
 - **`IngestionTimeout`** gains `kind` (`"total"` or `"stall"`) and `exit_code`. Its message says "exceeded" for a
   total timeout and "stalled" for a stall.
 - **`/health` sees timeouts.** `run_subprocess_cycle` sets `last_failure` (`completed_at`, `exit_code`, `reason`)
@@ -34,11 +44,14 @@ landed: `reindex` still waits for the cycle, so a longer default would let one M
 Production raises the limit through `DOCSERVER_INGEST_TIMEOUT` in W20, and the stall limit is what now catches a
 wedged worker early. Once W6 merges, the default can move to 3600 s.
 
-One case the stall limit can catch by mistake: a `git clone` of a very large repo prints nothing between
-`clone_start` and `clone_done`. A clone longer than 300 s would be killed and retried on the next cycle. No current
-source comes near that.
+## 4. Gate round 1
 
-## 4. Verification
+The coordinator's gate returned two bugs, both fixed above with tests: a cycle killed in teardown after printing its
+payload was reported as a timeout, and a silent clone or fetch was killed as stalled, leaving its `git` child
+orphaned. Writing the children test exposed the blocked read loop: with the old spawn, the cycle took 60 s to return
+because the orphan held the pipe.
+
+## 5. Verification
 
 - New tests: `test_stall_watchdog_kills_silent_worker`, `test_stall_watchdog_spares_chatty_worker`,
   `test_total_timeout_kills_chatty_worker`, `test_timeout_sets_last_failure`, `test_limits_default_from_config`,
@@ -46,5 +59,9 @@ source comes near that.
   The last one runs a silent fake worker through the real `init_app` supervisor and reads `/health`:
   `last_ingestion_failure.reason` contains "stalled". In `test_config.py`: `test_ingest_timeouts_env_and_yaml`,
   `test_ingest_timeouts_defaults` and `test_ingest_timeouts_reject_negative`.
-- The existing timeout, progress-clearing and stop tests pass unchanged. Full suite: 575 passed. `ruff check` and
+- Round 2 adds `test_completed_cycle_killed_in_teardown_is_success`, `test_stall_clock_paused_while_syncing`,
+  `test_stall_clock_resumes_after_syncing`, `test_total_timeout_applies_while_syncing`,
+  `test_watchdog_kill_takes_worker_children`, `test_ingest_timeouts_reject_non_finite` and
+  `test_ingest_timeouts_empty_env_means_unset`.
+- The existing timeout, progress-clearing and stop tests pass unchanged. Full suite: 599 passed. `ruff check` and
   `ruff format --check` are clean.

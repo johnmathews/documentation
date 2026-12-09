@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -120,7 +121,8 @@ class Config:
 def _ingest_limit(env_var: str, yaml_key: str, raw: dict[str, object], default: float) -> float:
     """Read a non-negative ingestion limit in seconds: env var, then YAML, then default."""
     env_value = os.environ.get(env_var)
-    if env_value is not None:
+    # An empty value (compose's ``${VAR:-}``) means "not set".
+    if env_value is not None and env_value.strip():
         source, value = env_var, env_value
     else:
         source, value = f"{yaml_key} (YAML)", str(raw.get(yaml_key, default))
@@ -128,8 +130,10 @@ def _ingest_limit(env_var: str, yaml_key: str, raw: dict[str, object], default: 
         seconds = float(value)
     except ValueError:
         raise ValueError(f"{source} must be a number of seconds, got {value!r}") from None
-    if seconds < 0:
-        raise ValueError(f"{source} must be >= 0 (0 disables the limit), got {value!r}")
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(
+            f"{source} must be a finite number >= 0 (0 disables the limit), got {value!r}"
+        )
     return seconds
 
 

@@ -91,10 +91,10 @@
  }
 
  function buildFilters(): SearchFilters {
-  // The toggle is a server-side filter (`exclude_types`); the docType select
-  // is a client-side narrow. Layering them this way lets the user say "no
-  // not-docs anywhere" and also "show me only the journal entries that
-  // matched".
+  // Both type controls become the server's `exclude_types` (see
+  // `searchDocuments`). A chosen type wins: it excludes every other type,
+  // so picking "Not documentation" still works with the toggle on. The date
+  // filters narrow client-side, over a wider fetch.
   const excludeTypes: DocType[] | undefined = excludeNotDocs.value ? ["not-docs"] : undefined;
   return {
    source: selectedSource || undefined,

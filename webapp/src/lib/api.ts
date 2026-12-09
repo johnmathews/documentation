@@ -1,11 +1,13 @@
 // All API requests go through SvelteKit server routes (same origin),
 // which proxy to the backend. No CORS issues, no build-time config needed.
 
-// Stage 2 doc types. The string union mirrors the four types the backend
-// classifier ships; `undefined` is treated as "unknown / pre-classification"
-// and rendered without a badge.
-export type DocType = "documentation" | "journal" | "prompt" | "not-docs";
+/** The document types the backend classifier ships, in display order.
+ * Mirrors `config._DEFAULT_DOC_TYPES` on the server. */
+export const DOC_TYPE_VALUES = ["documentation", "journal", "prompt", "not-docs"] as const;
 
+export type DocType = (typeof DOC_TYPE_VALUES)[number];
+
+/** One file row from the tree endpoints (contract C2). */
 export interface TreeDocument {
  doc_id: string;
  source: string;
@@ -14,9 +16,10 @@ export interface TreeDocument {
  created_at: string | null;
  modified_at: string | null;
  size_bytes: number | null;
- // Derived from stored content by the backend; PDFs/empty docs → 0.
- line_count?: number | null;
- type?: DocType;
+ /** Null until the classifier has typed the document. */
+ type: DocType | null;
+ /** Derived from stored content by the backend; PDFs/empty docs → 0. */
+ line_count: number | null;
 }
 
 /** Per-source file list returned by GET /api/sources/{name}/tree. */
@@ -42,6 +45,7 @@ export interface FullDocument {
  type?: DocType;
 }
 
+/** One row from GET /api/search (contract C1). */
 export interface SearchResult {
  doc_id: string;
  source: string;
@@ -51,7 +55,7 @@ export interface SearchResult {
  modified_at: string | null;
  score: number;
  snippet: string;
- type?: DocType;
+ type: DocType;
 }
 
 export interface ChatMessage {
@@ -279,20 +283,40 @@ export interface SearchFilters {
  modifiedBefore?: string;
 }
 
+/** How many results the search panel shows. */
+export const SEARCH_RESULT_LIMIT = 20;
+
+/** What to fetch when the date filters narrow results client-side, so the
+ * filters pick from a wider pool than the top 20. The server clamps to 100. */
+const NARROWING_FETCH_LIMIT = 100;
+
+/** The types to leave out on the server. An explicit `docType` wins: it
+ * excludes every other type, even when `excludeTypes` names `docType`. */
+function excludedTypes(filters?: SearchFilters): DocType[] {
+ if (filters?.docType) return DOC_TYPE_VALUES.filter((t) => t !== filters.docType);
+ return [...new Set(filters?.excludeTypes ?? [])];
+}
+
+function hasDateFilter(filters?: SearchFilters): boolean {
+ return Boolean(
+  filters?.createdAfter || filters?.createdBefore || filters?.modifiedAfter || filters?.modifiedBefore,
+ );
+}
+
 export async function searchDocuments(query: string, filters?: SearchFilters): Promise<SearchResult[]> {
  const params = new URLSearchParams({ q: query });
  if (filters?.source) params.set("source", filters.source);
- if (filters?.excludeTypes) {
-  for (const t of filters.excludeTypes) params.append("exclude_type", t);
- }
+ const exclude = excludedTypes(filters);
+ if (exclude.length > 0) params.set("exclude_types", exclude.join(","));
+ if (hasDateFilter(filters)) params.set("limit", String(NARROWING_FETCH_LIMIT));
  const results = await apiFetch<SearchResult[]>(`/api/search?${params}`);
- return filterResults(results, filters);
+ return filterResults(results, filters).slice(0, SEARCH_RESULT_LIMIT);
 }
 
 function filterResults(results: SearchResult[], filters?: SearchFilters): SearchResult[] {
  if (!filters) return results;
  return results.filter((r) => {
-  if (filters.docType && r.type && r.type !== filters.docType) return false;
+  if (filters.docType && r.type !== filters.docType) return false;
   if (filters.createdAfter && r.created_at && r.created_at < filters.createdAfter) return false;
   if (filters.createdBefore && r.created_at && r.created_at > filters.createdBefore) return false;
   if (filters.modifiedAfter && r.modified_at && r.modified_at < filters.modifiedAfter) return false;

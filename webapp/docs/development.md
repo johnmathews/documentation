@@ -69,7 +69,7 @@ The `.env` file configures the backend URL for local development:
 API_URL=http://localhost:8080
 ```
 
-In Docker/production, this is overridden by the `environment` key in `docker-compose.yml` (`API_URL=http://docserver:8080`). Do not change the port in `.env` — the backend defaults to 8080.
+In Docker/production, this is overridden by the `environment` key in `server/docker-compose.yml` (`API_URL=http://docserver:8080`). Do not change the port in `.env` — the backend defaults to 8080.
 
 ## Key commands
 
@@ -140,7 +140,7 @@ docker build -t unified-documentation-webapp .
 docker run -p 3001:3000 -e API_URL=http://host.docker.internal:8080 unified-documentation-webapp
 ```
 
-In production, both services run via `docker-compose.yml` where the UI connects to the backend at `http://docserver:8080` (container-to-container networking).
+In production, both services run via `server/docker-compose.yml` where the UI connects to the backend at `http://docserver:8080` (container-to-container networking).
 
 ## Logs
 

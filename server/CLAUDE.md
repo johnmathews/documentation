@@ -1,5 +1,8 @@
 # Unified Documentation Server
 
+This is the `server/` part of the `johnmathews/documentation` monorepo. Read the root `../CLAUDE.md` first: it covers
+how the server and webapp connect, the three databases, and how changes ship.
+
 ## Project Structure
 
 - `src/docserver/` - Main package
@@ -51,5 +54,5 @@ If you start a local webapp instance — for Playwright, UI change checks, scree
 - APScheduler runs ingestion on a background thread. Default: a cycle on startup then every `DOCSERVER_POLL_INTERVAL`s. For fast local dev, `DOCSERVER_POLL_INTERVAL=0` + `DOCSERVER_INGEST_ON_START=0` makes the supervisor serve the persisted corpus and never auto-ingest (`/rescan` still works); see `docs/operations.md` → *Fast local development*
 - MCP transport: streamable HTTP on port 8080
 - Chat agent uses Claude API tool-use loop (not single-shot RAG) with search_docs, query_docs, get_document, list_sources, get_bookmarks
-- Chat conversations persisted in `conversations.db` (separate from docserver.db) for review and resumption
+- Chat conversations persisted in `conversations.db` (separate from documents.db) for review and resumption
 - Bookmarks persisted in `bookmarks.db` with user_id column for future multi-user support

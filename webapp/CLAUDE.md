@@ -1,5 +1,8 @@
 # Documentation UI
 
+This is the `webapp/` part of the `johnmathews/documentation` monorepo. Read the root `../CLAUDE.md` first: it covers
+how the webapp and server connect and how changes ship.
+
 ## Design principles
 
 The webapp UI follows the **GOV.UK Design System** as its north star. When in

@@ -133,6 +133,8 @@ This endpoint is used by the Docker health check configured in `docker-compose.y
 
 ## Quick Start
 
+Run these from `server/` in [`johnmathews/documentation`](https://github.com/johnmathews/documentation).
+
 ### 1. Configure sources
 
 ```bash

@@ -3,8 +3,18 @@
 ## 1. What
 
 - `npm audit fix` (never `--force`, which would downgrade `@eslint/js` to 9). `package-lock.json` only;
-  `package.json` is unchanged and `@eslint/js` stays 10.0.1. Findings dropped from 26 to 6: vite 7.3.8,
-  `@sveltejs/kit` 2.70.4 and the transitive fixes (devalue, dompurify, undici, cross-spawn, postcss and others).
+  `package.json` is unchanged and `@eslint/js` stays 10.0.1. Findings dropped from 26 to 6. Main moves:
+
+  | Package | Before | After |
+  | --- | --- | --- |
+  | vite | 7.3.2 | 7.3.8 |
+  | `@sveltejs/kit` | 2.57.1 | 2.70.4 |
+  | `@sveltejs/adapter-node` | 5.5.4 | 5.5.8 |
+  | devalue | 5.8.1 | 5.9.4 |
+  | dompurify | 3.4.3 | 3.5.1 |
+  | undici | 7.25.0 | 7.30.5 |
+  | cross-spawn | 7.0.6 | 7.1.2 |
+  | postcss | 8.5.12 | 8.5.34 |
 - npm 10.9.4 crashed inside `audit fix` (`Cannot read properties of null (reading 'edgesOut')`), so the fix ran with
   the npm 11 CLI. The lockfile stays at version 3, and `npm ci` with npm 10 installs it.
 - The root `audit.yml` workflow audits production dependencies weekly and fails only on high or critical advisories

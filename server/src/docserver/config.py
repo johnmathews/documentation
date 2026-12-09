@@ -137,6 +137,13 @@ def _parse_sources(raw: list[dict[str, object]]) -> list[RepoSource]:
     sources: list[RepoSource] = []
     for item in raw:
         name = str(item["name"])
+        # The name becomes the clone directory <data_dir>/clones/<name>, which
+        # ingestion may delete and re-clone, so it must be one plain segment.
+        if name.strip() in ("", ".", "..") or "/" in name or "\\" in name:
+            raise ValueError(
+                f"Invalid source name {name!r}: a source name must be a single path "
+                "segment (not empty, '.' or '..', and no '/' or '\\')."
+            )
         raw_path = str(item["path"])
         expanded_path = _expand_env_vars(raw_path)
         is_remote = _looks_like_git_url(expanded_path)

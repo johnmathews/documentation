@@ -400,8 +400,24 @@ class RepoManager:
         tmp.write_text(f"{sha}\n", encoding="utf-8")
         os.replace(tmp, marker)
 
+    def _clone_path_is_safe(self) -> bool:
+        """True when the clone path is a direct child of the clones directory.
+
+        Every clone-path operation that creates or deletes a directory is
+        gated on this. A source name like ``..``, ``.``, ``""`` or ``/srv``
+        would otherwise point the clone (and a re-clone's ``rmtree``) at the
+        data directory or outside it. ``config._parse_sources`` rejects such
+        names; this is the second line of defence.
+        """
+        name = self.source.name
+        if name in ("", ".", "..") or "/" in name or "\\" in name:
+            return False
+        return self.get_repo_path().resolve().parent == self.clone_dir.resolve()
+
     def _reclone(self, repo_path: Path, branch: str) -> bool:
         """Delete *repo_path* and clone it fresh. Returns True on success."""
+        if not self._clone_path_is_safe():
+            return False
         shutil.rmtree(repo_path, ignore_errors=True)
         repo_path.mkdir(parents=True, exist_ok=True)
         try:
@@ -431,6 +447,15 @@ class RepoManager:
 
     def _sync_remote(self) -> bool:
         repo_path = self.get_repo_path()
+        if not self._clone_path_is_safe():
+            logger.error(
+                "Source name '%s' does not resolve to a directory inside '%s'; "
+                "refusing to clone or sync it.",
+                self.source.name,
+                self.clone_dir,
+                extra={"event": "unsafe_clone_path", "source": self.source.name},
+            )
+            return False
         if not repo_path.exists():
             # Redact credentials from clone URL for logging
             display_url = re.sub(r"://[^@]+@", "://<redacted>@", self.source.path)
@@ -1282,6 +1307,27 @@ class Ingester:
         manager = self._managers.get(source.name)
         return manager is None or manager.head_sha() is None
 
+    def _current_ids_for_file(self, base_doc_id: str, existing_ids: set[str]) -> set[str]:
+        """Return the doc IDs that belong to the indexed copy of one file.
+
+        That is the parent and chunks ``#chunk0`` to ``#chunk{total_chunks-1}``
+        as the parent row records them. Chunks at or above ``total_chunks`` are
+        left out on purpose: they are leftovers of a longer version of the
+        file (a walk killed before its prune), and leaving them out of the
+        seen set lets the prune remove them. Matching on the exact
+        ``#chunk`` suffix keeps ``a.md`` from claiming ``a.mdx``'s IDs.
+        """
+        ids = {base_doc_id} & existing_ids
+        parent = self.kb.get_document(base_doc_id)
+        total = parent.get("total_chunks") if parent is not None else None
+        if isinstance(total, int):
+            ids |= {f"{base_doc_id}#chunk{i}" for i in range(total)} & existing_ids
+        else:
+            # No parent row or no count: keep every chunk of this exact file.
+            prefix = f"{base_doc_id}#chunk"
+            ids |= {eid for eid in existing_ids if eid.startswith(prefix)}
+        return ids
+
     def _count_pending_files(
         self,
         targets: list[RepoSource],
@@ -1710,7 +1756,7 @@ class Ingester:
                             repo_root,
                             created_at=git_dates.get(file_path),
                         )
-                except Exception:
+                except Exception as exc:
                     logger.exception(
                         "Failed to parse '%s' in source '%s'; skipping file.",
                         file_path,
@@ -1718,6 +1764,15 @@ class Ingester:
                         extra={"event": "parse_error", "source": source.name},
                     )
                     source_stats["errors"] += 1
+                    if isinstance(exc, OSError):
+                        # A read error is likely transient: keep the indexed
+                        # copy, and withhold the marker so the next cycle
+                        # reads the file again. Other parse errors repeat on
+                        # every cycle, so they neither keep the copy nor block
+                        # the marker.
+                        write_errors += 1
+                        failed_id = f"{source.name}:{file_path.relative_to(repo_root).as_posix()}"
+                        seen_doc_ids |= self._current_ids_for_file(failed_id, all_existing_ids)
                     continue
 
                 base_doc_id: str = doc["doc_id"]
@@ -1742,11 +1797,8 @@ class Ingester:
                 # Skip files whose content hasn't changed since last indexing.
                 prev_hash = indexed_hashes.get(base_doc_id)
                 if not force and prev_hash and prev_hash == content_hash:
-                    # Mark all existing IDs as seen so they aren't pruned.
-                    seen_doc_ids.add(base_doc_id)
-                    for eid in all_existing_ids:
-                        if eid.startswith(base_doc_id):
-                            seen_doc_ids.add(eid)
+                    # Keep the file's own parent and chunks from the prune.
+                    seen_doc_ids |= self._current_ids_for_file(base_doc_id, all_existing_ids)
                     skipped += 1
                     continue
 

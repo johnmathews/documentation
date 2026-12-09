@@ -2221,6 +2221,12 @@ class TestRemoteSyncIntegration:
         assert stats["test-remote"]["errors"] > 0
         assert not self._marker(tmp_path).exists()
 
+        # Control: the same fixture records the marker once writes succeed, so
+        # the assertion above is about the failure, not a marker never written.
+        stats2 = Ingester(config, kb).run_once()
+        assert stats2["test-remote"]["errors"] == 0
+        assert self._marker(tmp_path).read_text().strip() == self._clone_head(tmp_path)
+
     def test_parent_withheld_when_its_chunks_fail(self, tmp_path: Path, kb) -> None:
         """If a file's chunks cannot be written, its parent (and content hash)
         is not written either, so the next walk retries the file."""
@@ -2356,6 +2362,147 @@ class TestRemoteSyncIntegration:
         assert stats["test-remote"]["deleted"] == 0
         for doc_id in self._THREE_IDS:
             assert kb.get_document(doc_id) is not None, doc_id
+
+    # -- gate round 1 (W10): stale chunks, sibling prefixes, unsafe names --
+
+    @staticmethod
+    def _long_doc(paragraphs: int) -> str:
+        body = "\n\n".join(
+            f"Paragraph {i}. " + ("Lorem ipsum dolor sit amet. " * 12) for i in range(paragraphs)
+        )
+        return f"# Long\n\n{body}\n"
+
+    @staticmethod
+    def _chunk_ids(kb, doc_id: str) -> set[str]:
+        return {
+            d
+            for d in kb.get_all_doc_ids_for_source("test-remote")
+            if d.startswith(f"{doc_id}#chunk")
+        }
+
+    def test_shrunk_file_killed_before_prune_is_repaired(self, tmp_path: Path, kb) -> None:
+        """A file shortened by a push, rewritten, then killed before the
+        end-of-walk prune: the resumed walk must drop its extra chunks before
+        it records the marker."""
+        bare_path = tmp_path / "remote.git"
+        _init_bare_repo(bare_path)
+        _push_to_bare(bare_path, {"docs/a.md": self._long_doc(12)}, "Long a")
+        config = Config(
+            sources=[
+                RepoSource(name="test-remote", path=str(bare_path), is_remote=True, branch="main")
+            ],
+            data_dir=str(tmp_path / "data"),
+        )
+        Ingester(config, kb).run_once()
+        long_count = len(self._chunk_ids(kb, "test-remote:docs/a.md"))
+
+        _push_to_bare(bare_path, {"docs/a.md": self._long_doc(2)}, "Shorten a")
+        # delete_document is only called by the end-of-walk prune: dying there
+        # is a kill after every write and before the prune.
+        with (
+            patch.object(kb, "delete_document", side_effect=_WorkerKilled),
+            pytest.raises(_WorkerKilled),
+        ):
+            Ingester(config, kb).run_once()
+
+        Ingester(config, kb).run_once()
+
+        parent = kb.get_document("test-remote:docs/a.md")
+        assert parent is not None
+        total = int(parent["total_chunks"])
+        assert total < long_count
+        assert self._chunk_ids(kb, "test-remote:docs/a.md") == {
+            f"test-remote:docs/a.md#chunk{i}" for i in range(total)
+        }
+        assert self._marker(tmp_path).exists()
+
+    def test_unchanged_file_does_not_shield_sibling_prefix(self, tmp_path: Path, kb) -> None:
+        """docs/a.md is unchanged; docs/a.mdx is deleted. a.md's hash-skip must
+        not mark a.mdx's IDs as seen, or a.mdx is never pruned."""
+        bare_path = tmp_path / "remote.git"
+        _init_bare_repo(bare_path)
+        _push_to_bare(
+            bare_path,
+            {"docs/a.md": "# A\n\nAlpha.", "docs/a.mdx": "# AX\n\nAlpha extended."},
+            "Add a.md and a.mdx",
+        )
+        config = Config(
+            sources=[
+                RepoSource(
+                    name="test-remote",
+                    path=str(bare_path),
+                    is_remote=True,
+                    branch="main",
+                    glob_patterns=["**/*.md", "**/*.mdx"],
+                )
+            ],
+            data_dir=str(tmp_path / "data"),
+        )
+        Ingester(config, kb).run_once()
+        assert kb.get_document("test-remote:docs/a.mdx") is not None
+
+        work_dir = tmp_path / "delete-mdx"
+        work = GitRepo.clone_from(str(bare_path), str(work_dir), branch="main")
+        work.config_writer().set_value("user", "name", "Test").release()
+        work.config_writer().set_value("user", "email", "test@test.com").release()
+        (work_dir / "docs" / "a.mdx").unlink()
+        work.index.remove(["docs/a.mdx"])
+        work.index.commit("Delete a.mdx")
+        work.remote("origin").push()
+        work.close()
+
+        Ingester(config, kb).run_once()
+
+        assert kb.get_document("test-remote:docs/a.mdx") is None
+        assert not self._chunk_ids(kb, "test-remote:docs/a.mdx")
+        assert kb.get_document("test-remote:docs/a.md") is not None
+
+    def test_transient_read_error_keeps_old_copy_and_withholds_marker(
+        self, tmp_path: Path, kb
+    ) -> None:
+        """An OSError reading a file is transient: keep its indexed copy, and
+        do not record the marker, so the next cycle reads it again."""
+        config = self._three_file_remote(tmp_path)
+        Ingester(config, kb).run_once()
+        _push_to_bare(tmp_path / "remote.git", {"docs/c.md": "# C\n\nCharlie."}, "Add c")
+        real_parse = DocumentParser.parse_markdown
+
+        def _parse(self, file_path, *args, **kwargs):
+            if file_path.name == "a.md":
+                raise OSError("EIO")
+            return real_parse(self, file_path, *args, **kwargs)
+
+        with patch.object(DocumentParser, "parse_markdown", _parse):
+            stats = Ingester(config, kb).run_once()
+
+        assert stats["test-remote"]["errors"] == 1
+        assert stats["test-remote"]["deleted"] == 0
+        assert kb.get_document("test-remote:docs/a.md") is not None
+        assert self._chunk_ids(kb, "test-remote:docs/a.md")
+        assert self._marker(tmp_path).read_text().strip() != self._clone_head(tmp_path)
+
+        stats2 = Ingester(config, kb).run_once()
+        assert stats2["test-remote"]["errors"] == 0
+        assert self._marker(tmp_path).read_text().strip() == self._clone_head(tmp_path)
+
+    @pytest.mark.parametrize("name", ["..", ".", "", "/abs"])
+    def test_reclone_refuses_path_outside_clone_dir(self, tmp_path: Path, name: str) -> None:
+        """A source name that resolves the clone path onto or outside the clones
+        directory must never be deleted, even if it is not a git repo."""
+        data_dir = tmp_path / "data"
+        clone_dir = data_dir / "clones"
+        clone_dir.mkdir(parents=True)
+        keep = data_dir / "documents.db"
+        keep.write_text("precious")
+        source = RepoSource(name=name, path=str(tmp_path / "remote.git"), is_remote=True)
+        manager = RepoManager(source, str(clone_dir))
+
+        with patch("docserver.ingestion.Repo.clone_from") as clone_from:
+            assert manager.sync() is False
+
+        clone_from.assert_not_called()
+        assert keep.read_text() == "precious"
+        assert clone_dir.is_dir()
 
 
 class _WorkerKilled(BaseException):

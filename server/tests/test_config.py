@@ -445,3 +445,25 @@ def test_ingest_timeouts_reject_negative(monkeypatch, var, value):
     monkeypatch.setenv(var, value)
     with pytest.raises(ValueError, match=var):
         load_config("/nonexistent/path.yaml")
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "a/b", "/srv", "a\\b", "../data"])
+def test_source_name_rejects_path_like_names(name):
+    """A source name becomes a directory under <data_dir>/clones, so it must be
+    a single plain path segment."""
+    from docserver.config import _parse_sources
+
+    with pytest.raises(ValueError, match="source name"):
+        _parse_sources([{"name": name, "path": "/tmp/somewhere"}])
+
+
+def test_source_name_accepts_ordinary_names():
+    from docserver.config import _parse_sources
+
+    sources = _parse_sources(
+        [
+            {"name": "document-stream-(k8s)", "path": "/tmp/a"},
+            {"name": "unified.documentation_server", "path": "/tmp/b"},
+        ]
+    )
+    assert [s.name for s in sources] == ["document-stream-(k8s)", "unified.documentation_server"]

@@ -57,3 +57,12 @@ Run `manual-20261209T221649Z`, lane a, unit W5 (findings F3, F17 search part).
 - No change to the chat tool's compact output format. It gains file paths for BM25-only hits through the metadata
   fix, but no `doc_id` line, to keep the chat prompt small.
 - The replay of the 27 historical production queries belongs to W22, after deployment.
+
+## 5. Folded in from the W4 gate review
+
+The W4 review flagged that `search()` (used by `search_docs` and the chat agent) never got W3's rule that SQLite's
+`type` decides `exclude_types`. A chunk with no Chroma `type` key passed `$nin` and came back even when its parent's
+type was excluded (confirmed with a red test, `test_search_excludes_chunk_with_no_chroma_type`). `_l1_candidates` now
+drops dense hits whose parent's SQLite type is excluded, before fusion, so both search paths share the check.
+`dense_n` counts the hits after that filter. Chunks with no parent row are kept; `search_documents` still drops them
+when it builds parent rows.

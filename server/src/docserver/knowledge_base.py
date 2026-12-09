@@ -859,6 +859,8 @@ class KnowledgeBase:
             timings=timings,
             degraded=degraded,
         )
+        if exclude_types and dense:
+            dense = self._drop_excluded_by_sqlite_type(dense, exclude_types)
         timings.dense_n = len(dense)
         timings.bm25_n = len(bm25)
 
@@ -884,6 +886,25 @@ class KnowledgeBase:
         timings.fuse_ms = _ms_since(started)
         timings.l1_n = len(l1_top)
         return l1_top
+
+    def _drop_excluded_by_sqlite_type(
+        self, hits: list[SearchResult], exclude_types: list[str]
+    ) -> list[SearchResult]:
+        """Drop dense hits whose parent's SQLite ``type`` is excluded.
+
+        Chroma's ``$nin`` keeps records with no ``type`` key, and chunks
+        embedded before type sync have none, so SQLite decides. The BM25 leg
+        already filters on ``documents.type`` in its SQL.
+        """
+        parents = self._get_parent_metadata({parent_doc_id(h["doc_id"]) for h in hits})
+        excluded = set(exclude_types)
+        kept: list[SearchResult] = []
+        for hit in hits:
+            parent = parents.get(parent_doc_id(hit["doc_id"]))
+            doc_type = str(parent["type"] or "documentation") if parent else None
+            if doc_type not in excluded:
+                kept.append(hit)
+        return kept
 
     @staticmethod
     def _rerank_stage(

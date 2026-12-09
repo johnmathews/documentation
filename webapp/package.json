@@ -1,0 +1,51 @@
+{
+	"name": "unified-documentation-webapp",
+	"private": true,
+	"version": "0.0.1",
+	"type": "module",
+	"scripts": {
+		"dev": "vite dev",
+		"build": "vite build",
+		"preview": "vite preview",
+		"prepare": "svelte-kit sync || echo ''",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"test:coverage": "vitest run --coverage",
+		"test:e2e": "playwright test",
+		"lint": "eslint .",
+		"lint:fix": "eslint . --fix"
+	},
+	"devDependencies": {
+		"@eslint/js": "^10.0.1",
+		"@playwright/test": "^1.58.2",
+		"@sveltejs/adapter-auto": "^7.0.0",
+		"@sveltejs/kit": "^2.50.2",
+		"@sveltejs/vite-plugin-svelte": "^6.2.4",
+		"@testing-library/jest-dom": "^6.9.1",
+		"@testing-library/svelte": "^5.3.1",
+		"@types/node": "^25.6.0",
+		"@vitest/coverage-v8": "^4.1.6",
+		"eslint": "^10.1.0",
+		"eslint-plugin-svelte": "^3.16.0",
+		"globals": "^17.4.0",
+		"jsdom": "^29.0.1",
+		"prettier": "^3.8.1",
+		"prettier-plugin-svelte": "^3.5.1",
+		"svelte": "^5.55.7",
+		"svelte-check": "^4.4.2",
+		"typescript": "^5.9.3",
+		"typescript-eslint": "^8.57.2",
+		"vite": "^7.3.1",
+		"vitest": "^4.1.1"
+	},
+	"dependencies": {
+		"@sveltejs/adapter-node": "^5.5.4",
+		"isomorphic-dompurify": "^3.13.0",
+		"marked": "^17.0.5"
+	},
+	"overrides": {
+		"cookie": "^0.7.0"
+	}
+}

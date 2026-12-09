@@ -1,0 +1,524 @@
+/* ============================================================
+   GOV.UK Design System — faithfully copied
+   Light mode = exact GOV.UK values
+   Dark mode = sensible inversion of the same palette
+   ============================================================ */
+
+/* Light mode (default) — exact GOV.UK colours */
+:root {
+ --header-height: 130px;
+ --sidebar-width: 320px;
+
+ /* Backgrounds */
+ --bg-body: #ffffff;
+ --bg-page: #f4f8fb;
+ --bg-surface: #f4f8fb;
+ --bg-surface-alt: #ffffff;
+ --bg-hover: #f3f3f3;
+ --bg-active: #e8e8e8;
+ --bg-code: #f3f3f3;
+ --bg-zebra: #f8f8f8;
+
+ /* Brand */
+ --brand: #1d70b8;
+ --brand-dark: #16548a;
+ --brand-surface-border: #8eb8dc;
+
+ /* Text */
+ --text: #0b0c0c;
+ --text-secondary: #484949;
+ --text-muted: #858686;
+
+ /* Borders */
+ --border: #cecece;
+ --border-strong: #0b0c0c;
+
+ /* Links */
+ --link: #1a65a6;
+ --link-visited: #54319f;
+ --link-hover: #0f385c;
+ --link-active: #0b0c0c;
+
+ /* Accent — same as brand */
+ --accent: #1d70b8;
+ --accent-hover: #16548a;
+ --accent-dim: rgba(29, 112, 184, 0.08);
+
+ /* Functional */
+ --error: #ca3535;
+ --warning: #f47738;
+ --success: #0f7a52;
+ --focus: #ffdd00;
+ --focus-text: #0b0c0c;
+ --backdrop: rgba(0, 0, 0, 0.5);
+
+ /* Typography */
+ --font-sans: "Inter", arial, sans-serif;
+ --font-mono: "JetBrains Mono", "Fira Code", Menlo, monospace;
+ --measure: 75ch;
+
+ /* Radius — GOV.UK: essentially zero */
+ --radius: 0px;
+ --radius-lg: 0px;
+}
+
+/* Dark mode — inverted GOV.UK palette */
+[data-theme="dark"] {
+ --bg-body: #1a1a1a;
+ --bg-page: #111111;
+ --bg-surface: #242424;
+ --bg-surface-alt: #2e2e2e;
+ --bg-hover: #333333;
+ --bg-active: #444444;
+ --bg-code: #2a2a2a;
+ --bg-zebra: rgba(255, 255, 255, 0.03);
+
+ --brand: #1a3a5c;
+ --brand-dark: #122845;
+ --brand-surface-border: #2a5a8a;
+
+ --text: #e8e8e8;
+ --text-secondary: #b0b0b0;
+ --text-muted: #808080;
+
+ --border: #404040;
+ --border-strong: #808080;
+
+ --link: #5694ca;
+ --link-visited: #a594d4;
+ --link-hover: #89b4fa;
+ --link-active: #e8e8e8;
+
+ --accent: #5694ca;
+ --accent-hover: #89b4fa;
+ --accent-dim: rgba(86, 148, 202, 0.15);
+
+ --error: #f38ba8;
+ --warning: #fab387;
+ --success: #6ccda5;
+ --focus: #ffdd00;
+ --focus-text: #0b0c0c;
+ --backdrop: rgba(0, 0, 0, 0.6);
+}
+
+
+/* Reset */
+* {
+ margin: 0;
+ padding: 0;
+ box-sizing: border-box;
+}
+
+html {
+ height: 100%;
+ background: var(--bg-page);
+}
+
+body {
+ height: 100%;
+ font-family: var(--font-sans);
+ background: var(--bg-body);
+ color: var(--text);
+ font-size: 17px;
+ line-height: 1.35;
+ -webkit-font-smoothing: antialiased;
+ -moz-osx-font-smoothing: grayscale;
+}
+
+/* Links — GOV.UK style: underlined, thickens on hover */
+a {
+ color: var(--link);
+ text-decoration: underline;
+ text-decoration-thickness: max(1px, 0.0625rem);
+ text-underline-offset: 0.1578em;
+}
+
+a:visited {
+ color: var(--link-visited);
+}
+
+a:hover {
+ color: var(--link-hover);
+ text-decoration-thickness: max(3px, 0.1875rem, 0.12em);
+ text-decoration-skip-ink: none;
+}
+
+a:active {
+ color: var(--link-active);
+}
+
+/* GOV.UK focus style — yellow highlight + black bottom shadow */
+a:focus {
+ outline: 3px solid transparent;
+ color: var(--focus-text);
+ background-color: var(--focus);
+ box-shadow:
+  0 -2px var(--focus),
+  0 4px var(--focus-text);
+ text-decoration: none;
+}
+
+button {
+ font-family: inherit;
+ cursor: pointer;
+}
+
+/*
+ * Focus styles — two canonical patterns:
+ *
+ * 1. `a:focus` (above) — GOV.UK yellow-fill + black bottom shadow.
+ *    Applies to all inline anchor links. Overriding this on a per-component
+ *    basis is rarely correct; the GOV.UK link pattern is intentional and
+ *    consistent across the design system.
+ *
+ * 2. `:focus-visible` (below) — 3px solid `var(--focus)` outline for
+ *    buttons, inputs, divs with role="button", and anything else that
+ *    isn't an anchor.
+ *
+ * Per-component overrides should:
+ *   - Remove redundant duplicates of these two rules.
+ *   - Add a one-line comment ABOVE the rule when the override refines
+ *     (e.g. inset box-shadow on inputs) or diverges (e.g. dark surface).
+ */
+:focus-visible {
+ outline: 3px solid var(--focus);
+ outline-offset: 0;
+}
+
+/* Scrollbar styling */
+::-webkit-scrollbar {
+ width: 6px;
+ height: 6px;
+}
+
+::-webkit-scrollbar-track {
+ background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+ background: var(--border);
+ border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+ background: var(--text-muted);
+}
+
+/* Markdown content styles — GOV.UK typography.
+   Body is 19px / 25px line-height, the GOV.UK body scale. Line-height
+   value is 25/19 so the computed line-height lands on a 5px multiple
+   (matches GOV.UK's vertical-rhythm rule). */
+.markdown-content {
+ font-size: 19px;
+ line-height: 1.3157894737;
+ max-width: var(--measure);
+ /* Long URLs and identifiers should wrap rather than push the column wider
+    than its container — otherwise they create a page-level horizontal scroll
+    on narrow viewports. */
+ overflow-wrap: anywhere;
+}
+
+.markdown-content mark.hl-mark {
+ background: rgba(255, 235, 59, 0.45);
+ color: inherit;
+ padding: 0 2px;
+ border-radius: 2px;
+ cursor: pointer;
+}
+
+[data-theme="dark"] .markdown-content mark.hl-mark {
+ background: rgba(255, 235, 59, 0.22);
+}
+
+.markdown-content h1 {
+ font-size: 2.4rem;
+ line-height: 1.15;
+ font-weight: 700;
+ margin: 50px 0 20px;
+ color: var(--text);
+}
+
+.markdown-content h2 {
+ font-size: 1.35rem;
+ line-height: 1.25;
+ font-weight: 700;
+ margin: 40px 0 15px;
+ color: var(--text);
+ padding-bottom: 8px;
+ border-bottom: 1px solid var(--border);
+}
+
+.markdown-content h3 {
+ font-size: 1.1875rem;
+ line-height: 1.3157894737;
+ font-weight: 700;
+ margin: 30px 0 10px;
+ color: var(--text);
+}
+
+.markdown-content p {
+ margin-top: 0;
+ margin-bottom: 15px;
+}
+
+.markdown-content ul,
+.markdown-content ol {
+ padding-left: 20px;
+ margin-top: 0;
+ margin-bottom: 15px;
+}
+
+.markdown-content li {
+ margin-bottom: 5px;
+}
+
+/* Inline code */
+.markdown-content code {
+ font-family: var(--font-mono);
+ font-size: 13px;
+ background: var(--bg-code);
+ padding: 2px 6px;
+ border: 0;
+}
+
+/* Inline code inside headings should match heading size, not body code size */
+.markdown-content :is(h1, h2, h3, h4, h5, h6) code {
+ font-size: inherit;
+ padding: 0 0.25em;
+}
+
+/* Code blocks */
+.markdown-content pre {
+ margin-bottom: 15px;
+}
+
+.markdown-content pre code {
+ display: block;
+ width: 100%;
+ padding: 20px;
+ overflow-x: auto;
+ border: 0;
+ outline: 1px solid var(--border);
+ background: var(--bg-code);
+ font-size: 13px;
+ line-height: 1.4;
+}
+
+/* Blockquote — GOV.UK inset text */
+.markdown-content blockquote {
+ border-left: 5px solid var(--border);
+ padding: 15px;
+ margin: 20px 0;
+ color: var(--text);
+ font-size: 19px;
+ line-height: 1.3157894737;
+}
+
+/* Tables that are wider than the column scroll horizontally inside their own
+   box rather than forcing the whole page to scroll. `display: block` lets the
+   table act as its own overflow container; `white-space: normal` keeps cells
+   wrapping when the table fits. */
+.markdown-content table {
+ display: block;
+ max-width: 100%;
+ width: 100%;
+ overflow-x: auto;
+ border-collapse: collapse;
+ margin-bottom: 20px;
+ font-size: 15px;
+ line-height: 1.4;
+}
+
+.markdown-content th,
+.markdown-content td {
+ padding: 8px 16px 8px 0;
+ border-bottom: 1px solid var(--border);
+ text-align: left;
+ vertical-align: top;
+}
+
+.markdown-content th {
+ font-weight: 700;
+}
+
+.markdown-content img {
+ max-width: 100%;
+}
+
+.markdown-content hr {
+ border: none;
+ border-bottom: 1px solid var(--border);
+ margin: 30px 0;
+}
+
+/* Print — strip chrome, compact text, show only document content + metadata */
+@media print {
+ /* Force light colours so dark-mode doesn't print reversed */
+ :root,
+ [data-theme="dark"] {
+  --bg-body: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-code: #f5f5f5;
+  --text: #000000;
+  --text-secondary: #333333;
+  --text-muted: #666666;
+  --border: #cccccc;
+  --link: #000000;
+  --link-visited: #000000;
+ }
+
+ /* Compact base font */
+ body {
+  font-size: 10pt !important;
+  line-height: 1.4 !important;
+ }
+
+ /* Hide all UI chrome */
+ .govuk-header,
+ .govuk-service-nav,
+ .sidebar,
+ .search-panel,
+ .chat-page,
+ .backdrop {
+  display: none !important;
+ }
+
+ /* Override Svelte-scoped styles that constrain height/overflow.
+	   !important needed because scoped styles have higher specificity. */
+ .app-layout {
+  display: block !important;
+  height: auto !important;
+  overflow: visible !important;
+ }
+
+ .main-area {
+  display: block !important;
+  overflow: visible !important;
+ }
+
+ .content {
+  padding: 0 !important;
+  overflow: visible !important;
+ }
+
+ /* Hide breadcrumbs in print */
+ nav[aria-label="Breadcrumb"] {
+  display: none;
+ }
+
+ /* Strip tag badges — plain text in print */
+ .source-badge,
+ .source-tag {
+  padding: 0 !important;
+  background: none !important;
+  color: #000000 !important;
+ }
+
+ /* Compact markdown typography for print */
+ .markdown-content {
+  font-size: 10pt !important;
+  line-height: 1.4 !important;
+ }
+
+ .markdown-content h1 {
+  font-size: 15pt !important;
+  margin: 20px 0 10px !important;
+ }
+
+ .markdown-content h2 {
+  font-size: 13pt !important;
+  margin: 16px 0 8px !important;
+ }
+
+ .markdown-content h3 {
+  font-size: 11pt !important;
+  margin: 12px 0 6px !important;
+ }
+
+ .markdown-content p {
+  margin-bottom: 8px !important;
+ }
+
+ .markdown-content ul,
+ .markdown-content ol {
+  margin-bottom: 8px !important;
+ }
+
+ .markdown-content li {
+  margin-bottom: 2px !important;
+ }
+
+ .markdown-content pre {
+  white-space: pre-wrap !important;
+  word-wrap: break-word !important;
+ }
+
+ .markdown-content pre code {
+  font-size: 8pt !important;
+  padding: 10px !important;
+  white-space: pre-wrap !important;
+  word-wrap: break-word !important;
+  overflow-x: visible !important;
+ }
+
+ .markdown-content code {
+  font-size: 8pt !important;
+ }
+
+ .markdown-content blockquote {
+  margin: 10px 0 !important;
+  padding: 8px 12px !important;
+ }
+
+ .markdown-content table {
+  font-size: 9pt !important;
+ }
+
+ .markdown-content th,
+ .markdown-content td {
+  padding: 4px 10px 4px 0 !important;
+ }
+
+ /* Clean up links */
+ a {
+  color: #000000 !important;
+  text-decoration: underline !important;
+ }
+
+ /* Avoid page breaks inside code blocks and after headings */
+ .markdown-content pre,
+ .markdown-content blockquote,
+ .markdown-content table {
+  break-inside: avoid;
+ }
+
+ .markdown-content h1,
+ .markdown-content h2,
+ .markdown-content h3 {
+  break-after: avoid;
+ }
+}
+
+/* Mobile — GOV.UK compressed scale below 641px */
+@media (max-width: 640px) {
+ body {
+  font-size: 16px;
+ }
+ .markdown-content {
+  font-size: 16px;
+  line-height: 1.25;
+ }
+ .markdown-content h1 {
+  font-size: 1.85rem;
+  line-height: 1.15;
+  margin: 30px 0 15px;
+ }
+ .markdown-content h2 {
+  font-size: 1.6875rem;
+  line-height: 1.1111111111;
+  margin: 25px 0 10px;
+ }
+ .markdown-content h3 {
+  font-size: 1.1875rem;
+ }
+}

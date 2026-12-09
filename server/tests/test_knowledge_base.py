@@ -1770,3 +1770,51 @@ def test_get_source_files_includes_created_at_size_source(kb):
         "type": "documentation",
         "line_count": 2,
     }
+
+
+def _strip_chroma_type(kb, chunk_id: str) -> None:
+    """Rewrite *chunk_id* in Chroma without a ``type`` key, keeping its embedding.
+
+    Reproduces chunks embedded before type sync: their SQLite type resolves to
+    the default, so the backfill never rewrote their Chroma metadata.
+    """
+    got = kb._collection.get(ids=[chunk_id], include=["embeddings", "metadatas", "documents"])
+    meta = {k: v for k, v in dict(got["metadatas"][0]).items() if k != "type"}
+    kb._collection.delete(ids=[chunk_id])
+    kb._collection.add(
+        ids=[chunk_id],
+        embeddings=[got["embeddings"][0]],
+        metadatas=[meta],
+        documents=[got["documents"][0]],
+    )
+    assert "type" not in kb._collection.get(ids=[chunk_id])["metadatas"][0]
+
+
+def test_search_documents_excludes_chunk_with_no_chroma_type(kb):
+    """SQLite's type is the authority: Chroma's $nin keeps records with no type key."""
+    _seed_typed_doc(
+        kb,
+        "src:docs/strava.md",
+        "docs/strava.md",
+        "Strava Docs",
+        "documentation",
+        "Strava integration documentation and setup",
+    )
+    _seed_typed_doc(
+        kb,
+        "src:journal/ride.md",
+        "journal/ride.md",
+        "Ride",
+        "journal",
+        "Strava activity sync notes for today's ride",
+    )
+    _strip_chroma_type(kb, "src:docs/strava.md#chunk0")
+
+    # The dense leg on its own still returns the untyped chunk...
+    dense_ids = {r["doc_id"] for r in kb._dense_search("strava", exclude_types=["documentation"])}
+    assert "src:docs/strava.md#chunk0" in dense_ids
+
+    # ...but search_documents drops it, because its SQLite type is excluded.
+    results = kb.search_documents("strava", exclude_types=["documentation"])
+    assert [r["doc_id"] for r in results] == ["src:journal/ride.md"]
+    assert all(r["type"] != "documentation" for r in results)

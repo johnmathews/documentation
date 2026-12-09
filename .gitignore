@@ -3,6 +3,11 @@
 
 # Secrets. Only the bare .env: a .env.* pattern would hide webapp/.env.example.
 .env
+*.key
+*.pem
+*.secret
+credentials.json
+vault_password
 
 # Claude Code: per-user settings and worktrees, at any depth.
 **/.claude/settings.local.json

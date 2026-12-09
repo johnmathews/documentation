@@ -79,6 +79,8 @@ DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml \
   DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 \
   uv run python -m docserver                     # fast local dev: serve persisted corpus, no ingestion
 uv run pytest tests/ -v                          # full test suite
+uv run pytest --cov --cov-report=term-missing    # with coverage (as CI runs it; off by default)
+uv run ruff check src tests && uv run ruff format --check src tests   # lint + format, as CI
 uv run pytest tests/test_ingestion.py::test_x -v # single test
 docker compose up -d                             # full stack: chroma + docserver + webapp
 ```
@@ -113,6 +115,8 @@ One repo, two parts. A change that spans both lands as one branch.
 CI is split by part: `.github/workflows/server.yml` and `webapp.yml` each run only when their folder changes, and a
 change to prose alone (`**/*.md`, `docs/`, `journal/`) runs neither. `server.yml` also runs when
 `webapp/src/lib/api.ts` changes, for the planned web contract test. Each runs its tests, then publishes its image.
+`audit.yml` runs pip-audit and npm audit every Monday and gates nothing. The ruff-format baseline commit is listed in
+`.git-blame-ignore-revs`; run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once to make blame skip it.
 
 ## Local frontend always needs a local backend
 

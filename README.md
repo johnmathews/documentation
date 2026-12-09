@@ -10,7 +10,7 @@ and a web app for reading, searching and chatting with it.
 | [`server/`](server/README.md) | Python docserver: ingestion, hybrid search (SQLite FTS5 + ChromaDB), MCP tools, REST API, chat agent | `ghcr.io/johnmathews/unified-documentation-server` |
 | [`webapp/`](webapp/README.md) | SvelteKit web app that proxies every request to the docserver | `ghcr.io/johnmathews/unified-documentation-webapp` |
 | `journal/` | Cross-cutting development journal (repo structure, CI). Each part keeps its own `journal/` too | — |
-| `.github/workflows/` | `server.yml` and `webapp.yml`: test, then publish that part's image, only when that part changes | — |
+| `.github/` | `workflows/server.yml` and `workflows/webapp.yml` test, then publish that part's image, only when that part changes; `workflows/audit.yml` audits dependencies weekly; `dependabot.yml` covers uv, npm and actions | — |
 
 ## Quick start
 
@@ -41,6 +41,11 @@ cd webapp && npm install && npm run dev
 
 Once `local-data/` holds a corpus, add `DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0` to serve it without
 re-ingesting. `CLAUDE.md` describes this fast path and how the two halves connect.
+
+## Documentation
+
+- [`server/docs/`](server/docs/): architecture, operations, ADRs
+- [`webapp/docs/`](webapp/docs/): architecture, development, design
 
 ## History
 

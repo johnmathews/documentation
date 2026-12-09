@@ -148,7 +148,7 @@ cp config/document-types.example.yml config/document-types.yml
 
 If `config/document-types.yml` is an empty directory (left by Docker under the old single-file mount), remove it with
 `rmdir config/document-types.yml` first. Until then the server logs `doc_types_config_is_directory` and uses the
-defaults.
+defaults. A `document-types.yaml` works too: when the `.yml` file is missing the server uses its `.yaml` sibling.
 
 ### 2. Set required secrets
 

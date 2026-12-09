@@ -78,3 +78,20 @@ class TestRerank:
         a = get_reranker()
         b = get_reranker()
         assert a is b
+
+
+class TestIsLoaded:
+    def test_is_loaded(self, tmp_path) -> None:
+        """is_loaded is False until a score loads the ONNX session, then True."""
+        r = get_reranker()
+        r.unload()
+        assert r.is_loaded is False
+
+        rerank("docker", [_candidate("a", "docker networking")], top_k=1)
+        assert r.is_loaded is True
+
+        r.unload()
+        assert r.is_loaded is False
+
+    def test_is_loaded_false_for_new_instance(self, tmp_path) -> None:
+        assert OnnxCrossEncoder(model_dir=tmp_path).is_loaded is False

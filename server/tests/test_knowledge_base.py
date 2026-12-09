@@ -1818,3 +1818,93 @@ def test_search_documents_excludes_chunk_with_no_chroma_type(kb):
     results = kb.search_documents("strava", exclude_types=["documentation"])
     assert [r["doc_id"] for r in results] == ["src:journal/ride.md"]
     assert all(r["type"] != "documentation" for r in results)
+
+
+# ---- W4: search stage telemetry ------------------------------------------
+
+_TIMING_MS_FIELDS = ("embed_ms", "dense_ms", "bm25_ms", "fuse_ms", "rerank_ms", "total_ms")
+
+
+def _seed_telemetry_corpus(kb) -> None:
+    _seed_typed_doc(
+        kb,
+        "src:docs/prometheus.md",
+        "docs/prometheus.md",
+        "Prometheus",
+        "documentation",
+        "Prometheus is configured with a scrape interval of 30 seconds.",
+    )
+    _seed_typed_doc(
+        kb,
+        "src:docs/grafana.md",
+        "docs/grafana.md",
+        "Grafana",
+        "documentation",
+        "Grafana dashboards read from the Prometheus data source.",
+    )
+
+
+def test_search_detailed_reports_stage_timings(kb):
+    """search_detailed returns results plus per-stage timings and counts."""
+    from docserver.knowledge_base import SearchOutcome, SearchTimings
+
+    _seed_telemetry_corpus(kb)
+    outcome = kb.search_detailed("prometheus scrape interval", n_results=5)
+
+    assert isinstance(outcome, SearchOutcome)
+    assert isinstance(outcome.timings, SearchTimings)
+    assert outcome.degraded == []
+    assert outcome.results, "the seeded prometheus chunk should be found"
+
+    t = outcome.timings
+    for name in _TIMING_MS_FIELDS:
+        assert getattr(t, name) >= 0.0, name
+    assert t.embed_ms > 0.0, "embedding is timed apart from the Chroma call"
+    assert t.dense_n == 2
+    assert t.bm25_n >= 1
+    assert 1 <= t.l1_n <= 2
+    assert isinstance(t.embed_cold, bool)
+    assert isinstance(t.rerank_cold, bool)
+    stages = t.embed_ms + t.dense_ms + t.bm25_ms + t.fuse_ms + t.rerank_ms
+    assert stages <= t.total_ms + 0.5
+
+
+def test_search_documents_detailed_reports_stage_timings(kb):
+    _seed_telemetry_corpus(kb)
+    outcome = kb.search_documents_detailed("prometheus scrape interval", n_results=5)
+
+    assert outcome.degraded == []
+    assert outcome.results[0]["doc_id"] == "src:docs/prometheus.md"
+    assert outcome.timings.dense_n == 2
+    assert outcome.timings.total_ms > 0.0
+
+
+def test_search_wrapper_unchanged(kb):
+    """search() and search_documents() return exactly what the detailed calls do."""
+    _seed_telemetry_corpus(kb)
+
+    assert kb.search("prometheus", n_results=5) == kb.search_detailed("prometheus", 5).results
+    assert (
+        kb.search_documents("prometheus", n_results=5)
+        == kb.search_documents_detailed("prometheus", 5).results
+    )
+
+
+def test_search_detailed_reports_degraded_stages(kb):
+    """A failed leg is named in ``degraded`` and search still answers."""
+    _seed_telemetry_corpus(kb)
+
+    with patch.object(kb._collection, "query", side_effect=RuntimeError("chroma down")):
+        outcome = kb.search_detailed("prometheus", n_results=5)
+    assert "dense" in outcome.degraded
+    assert outcome.timings.dense_n == 0
+    assert outcome.results, "the BM25 leg still answers"
+
+    with patch.object(type(kb._embedding_fn), "__call__", side_effect=RuntimeError("onnx")):
+        outcome = kb.search_detailed("prometheus", n_results=5)
+    assert "embed" in outcome.degraded
+
+    with patch("docserver.reranker.OnnxCrossEncoder._rerank", side_effect=RuntimeError("x")):
+        outcome = kb.search_detailed("prometheus", n_results=5)
+    assert "rerank" in outcome.degraded
+    assert outcome.results

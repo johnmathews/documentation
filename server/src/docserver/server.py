@@ -299,11 +299,12 @@ def _process_memory_mb(status_path: Path = _PROC_STATUS) -> tuple[float | None, 
     """Return this process's resident and swapped memory in MB, as ``(rss, swap)``.
 
     Read from ``VmRSS`` and ``VmSwap`` in ``/proc/self/status``; ``(None, None)``
-    off Linux or when the file cannot be read.
+    off Linux or when the file cannot be read or decoded. Never raises: a log
+    field must not fail a search that worked.
     """
     try:
         text = status_path.read_text()
-    except OSError:
+    except Exception:
         return None, None
     values: dict[str, float] = {}
     for line in text.splitlines():

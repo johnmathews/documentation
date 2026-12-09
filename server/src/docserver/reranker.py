@@ -275,6 +275,17 @@ def get_reranker() -> OnnxCrossEncoder:
     return _reranker
 
 
+def reranker_is_loaded() -> bool:
+    """True when the reranker exists and its ONNX session is in memory.
+
+    Reads the singleton without constructing it, so asking never fails:
+    building the reranker can raise (unwritable model cache, missing
+    onnxruntime), and that must happen inside :func:`rerank_detailed`'s
+    fallback.
+    """
+    return _reranker is not None and _reranker.is_loaded
+
+
 def rerank_detailed(
     query: str,
     candidates: list[SearchResult],

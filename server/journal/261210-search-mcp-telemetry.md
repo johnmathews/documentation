@@ -69,3 +69,19 @@ while ingestion ran. W6 to W9 change those stages, and they need a before/after 
   every log line in the service, for two fields that are None only off Linux.
 - `/api/search` keeps `time.monotonic` for `duration_ms` (integer ms, as before); the stage fields use
   `perf_counter` with two decimals.
+
+## 5. Gate round 2
+
+The coordinator's round-1 review found one defect (confirmed with a red test, `8527e46`):
+
+- **The cold-start check built the reranker outside its fallback.** `_rerank_stage` called `get_reranker()` to read
+  `is_loaded`, which is the first call that constructs the reranker. A constructor that raises (a read-only or full
+  `/data/models` during the cache copy, a missing `onnxruntime`) then made every search raise instead of falling back
+  to the L1 order. `reranker_is_loaded()` now reads the singleton without building it, so construction happens only
+  inside `rerank_detailed`'s `try`. `test_search_survives_reranker_constructor_failure` checks that both search paths
+  return the L1 order with `rerank` in `degraded`.
+- `_process_memory_mb` catches any exception, not only `OSError` (a decode error escaped before), so a log field
+  cannot fail a search.
+- **Log queries.** The chat agent's searches now emit the same `search_docs query=...` message as MCP calls, with
+  `caller=chat`. A Loki count of MCP searches must filter `caller="mcp"`; a count on the message text alone now
+  includes chat searches.

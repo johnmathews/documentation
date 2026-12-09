@@ -95,3 +95,10 @@ class TestIsLoaded:
 
     def test_is_loaded_false_for_new_instance(self, tmp_path) -> None:
         assert OnnxCrossEncoder(model_dir=tmp_path).is_loaded is False
+
+    def test_reranker_is_loaded_does_not_construct(self, monkeypatch) -> None:
+        import docserver.reranker as reranker_module
+
+        monkeypatch.setattr(reranker_module, "_reranker", None)
+        assert reranker_module.reranker_is_loaded() is False
+        assert reranker_module._reranker is None

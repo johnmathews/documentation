@@ -33,7 +33,7 @@ import chromadb
 
 from docserver.config import DocTypesConfig, classify_doc_type
 from docserver.embedding import OnnxEmbeddingFunction
-from docserver.reranker import get_reranker, rerank_detailed
+from docserver.reranker import rerank_detailed, reranker_is_loaded
 
 if TYPE_CHECKING:
     from chromadb.api.types import Metadata, Where
@@ -896,7 +896,7 @@ class KnowledgeBase:
         """L2: rerank *l1_top*, recording ``rerank_ms`` and ``rerank_cold``."""
         if not l1_top:
             return []
-        timings.rerank_cold = not get_reranker().is_loaded
+        timings.rerank_cold = not reranker_is_loaded()
         started = time.perf_counter()
         results, ok = rerank_detailed(query, l1_top, top_k=top_k)
         timings.rerank_ms = _ms_since(started)

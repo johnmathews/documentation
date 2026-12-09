@@ -64,8 +64,8 @@ describe("splitter action on a handle element", () => {
 	const onDragStart = vi.fn();
 	const onCommit = vi.fn();
 
-	function key(k: string, shiftKey = false): KeyboardEvent {
-		const e = new KeyboardEvent("keydown", { key: k, shiftKey, bubbles: true, cancelable: true });
+	function key(k: string, shiftKey = false, mods: KeyboardEventInit = {}): KeyboardEvent {
+		const e = new KeyboardEvent("keydown", { key: k, shiftKey, bubbles: true, cancelable: true, ...mods });
 		handle.dispatchEvent(e);
 		return e;
 	}
@@ -148,6 +148,22 @@ describe("splitter action on a handle element", () => {
 		pointer("pointerdown", 100);
 		pointer("pointermove", 300, { pointerId: 2 });
 		expect(width).toBe(320);
+	});
+
+	it("leaves browser shortcuts with Alt, Ctrl or Meta alone", () => {
+		for (const mods of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+			const e = key("ArrowLeft", false, mods);
+			expect(e.defaultPrevented).toBe(false);
+		}
+		expect(width).toBe(320);
+		expect(onCommit).not.toHaveBeenCalled();
+	});
+
+	it("ends a drag cleanly when destroyed mid-drag", () => {
+		pointer("pointerdown", 100);
+		pointer("pointermove", 140);
+		action.destroy();
+		expect(onCommit).toHaveBeenCalledWith(360);
 	});
 
 	it("stops listening once destroyed", () => {

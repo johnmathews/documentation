@@ -91,6 +91,8 @@ export function splitter(node: HTMLElement, options: SplitterOptions) {
 	}
 
 	function onKeyDown(e: KeyboardEvent) {
+		// Leave browser and OS shortcuts alone (Alt+Left and Cmd+Left are Back).
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
 		const next = widthForKey(e.key, opts.getWidth(), e.shiftKey);
 		if (next === null) return;
 		e.preventDefault();
@@ -109,6 +111,12 @@ export function splitter(node: HTMLElement, options: SplitterOptions) {
 			opts = next;
 		},
 		destroy() {
+			// Removed mid-drag (e.g. the viewport turned mobile): end the drag, so the
+			// owner's "resizing" state clears and the width is kept.
+			if (drag) {
+				drag = null;
+				opts.onCommit?.(opts.getWidth());
+			}
 			node.removeEventListener("pointerdown", onPointerDown);
 			node.removeEventListener("pointermove", onPointerMove);
 			node.removeEventListener("pointerup", onPointerEnd);

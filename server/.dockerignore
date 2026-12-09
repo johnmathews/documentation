@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.git/
+.venv/
+venv/
+data/
+.engineering-team/
+tests/
+docs/
+journal/
+.github/
+.pytest_cache/
+.coverage

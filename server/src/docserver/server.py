@@ -1051,10 +1051,11 @@ def create_mcp(config: Config) -> FastMCP:
     async def api_search(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Search documents (contract C1).
 
-        Query params: ``q`` (required), ``source``, ``limit`` (integer, capped
-        at 100; anything else is a 400), and the types to leave out, as
-        ``exclude_types`` (comma-separated) and/or repeated ``exclude_type``.
-        Both forms are merged, trimmed and de-duplicated. Each row is
+        Query params: ``q`` (required), ``source``, ``limit`` (default 20,
+        clamped to 1..100; a non-integer is a 400), and the types to leave
+        out, as ``exclude_types`` (comma-separated) and/or repeated
+        ``exclude_type``. Both forms are merged, trimmed and de-duplicated;
+        type names are exact and case-sensitive. Each row is
         ``doc_id, source, file_path, title, created_at, modified_at, score,
         snippet, type``.
         """
@@ -1067,7 +1068,7 @@ def create_mcp(config: Config) -> FastMCP:
             source = params.get("source", "") or None
             raw_limit = params.get("limit", "20")
             try:
-                limit = min(int(raw_limit), 100)
+                limit = max(1, min(int(raw_limit), 100))
             except ValueError:
                 return _cors_json({"error": f"'limit' must be an integer, got {raw_limit!r}"}, 400)
             exclude_types = _parse_exclude_types(

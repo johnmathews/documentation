@@ -1333,6 +1333,17 @@ class TestApiSearchEndpoint:
         )
         assert self._ids(response) == {"docs:setup.md"}
 
+    @pytest.mark.parametrize("limit", ["0", "-5"])
+    def test_non_positive_limit_is_clamped_to_one(self, client, limit: str) -> None:
+        response = client.get("/api/search", params={"q": "port", "limit": limit})
+        assert response.status_code == 200
+        assert len(response.json()) == 1
+
+    def test_limit_above_100_is_capped(self, client) -> None:
+        with patch.object(server_module._get_kb(), "search_documents", return_value=[]) as search:
+            client.get("/api/search", params={"q": "port", "limit": "500"})
+        assert search.call_args.kwargs["n_results"] == 100
+
     def test_non_integer_limit_returns_400(self, client) -> None:
         response = client.get("/api/search", params={"q": "port", "limit": "abc"})
         assert response.status_code == 400

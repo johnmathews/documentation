@@ -1051,8 +1051,12 @@ class KnowledgeBase:
         The returned ``score`` field is the RRF score (higher = better) — a
         contract change from the legacy ChromaDB-distance scale.
 
-        ``exclude_types`` drops chunks whose doc ``type`` is listed, in both
-        legs. Each row carries the parent's metadata (contract C1):
+        ``exclude_types`` drops docs whose ``type`` is listed (exact,
+        case-sensitive names). Both legs filter, and the parent's SQLite
+        ``type`` is checked again before a row is returned: Chroma's ``$nin``
+        keeps chunks that have no ``type`` key, and chunks embedded before
+        type sync have none. Each row carries the parent's metadata
+        (contract C1):
         ``doc_id, source, file_path, title, created_at, modified_at, score,
         snippet, type``. Parent metadata comes from one metadata-only SELECT,
         so a parent's content is never loaded.
@@ -1098,6 +1102,7 @@ class KnowledgeBase:
             return chunk_id.split("#chunk")[0] if "#chunk" in chunk_id else chunk_id
 
         parents = self._get_parent_metadata({_parent_of(c["doc_id"]) for c in reranked})
+        excluded = set(exclude_types or ())
 
         seen_parents: set[str] = set()
         parent_docs: list[dict[str, _Scalar]] = []
@@ -1110,6 +1115,9 @@ class KnowledgeBase:
             doc = parents.get(parent_id)
             if doc is None:
                 continue
+            doc_type = str(doc["type"] or "documentation")
+            if doc_type in excluded:
+                continue
             parent_docs.append(
                 {
                     "doc_id": doc["doc_id"],
@@ -1120,7 +1128,7 @@ class KnowledgeBase:
                     "modified_at": doc["modified_at"],
                     "score": chunk["score"],
                     "snippet": str(chunk["content"])[:200],
-                    "type": doc["type"],
+                    "type": doc_type,
                 }
             )
             if len(parent_docs) >= n_results:

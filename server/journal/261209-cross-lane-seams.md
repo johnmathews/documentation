@@ -42,7 +42,21 @@ contract register). They also fix three evaluation findings:
   `limit=abc` returned 400. The tree endpoints returned all nine C2 fields for every file (545 files in the bulk
   tree), with `created_at` set.
 
-## 4. Left for others
+## 4. Gate round 2
+
+- **Dense-leg leak.** Chroma 1.5.9 `$nin` keeps records with no `type` key. Chunks embedded before type sync have
+  none when their type resolves to `documentation`, because the backfill writes Chroma only when the SQLite type
+  changes. So `exclude_types=documentation` still let such a chunk through the dense leg. `search_documents` now
+  checks the parent's SQLite `type` against `exclude_types` before returning a row, which makes SQLite the authority.
+  `test_search_documents_excludes_chunk_with_no_chroma_type` rewrites a chunk's Chroma record without `type`
+  (keeping its embedding), confirms the dense leg still returns it, and checks the row is dropped.
+- `/api/search` clamps `limit` to 1..100 explicitly; a non-positive value already returned one row. Type names are
+  exact and case-sensitive, and the docstrings say so. A null `type` is reported as `documentation`, as on the BM25
+  leg.
+- **Hosts upgrading from the single-file mounts** may still have an empty `config/document-types.yml/` directory that
+  Docker created. The server warns and uses the defaults; `rmdir` it to use a real file (README Quick Start).
+
+## 5. Left for others
 
 - `docs/architecture.md:311` still shows the old single-file `sources.yaml` mount. Docs belong to the docs refresh
   (W19).

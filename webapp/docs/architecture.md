@@ -28,8 +28,8 @@ documentation.
   per-bucket Root Docs / Dev Journal / Learning Journal / Engineering Team views that previously lived here were
   retired in Stage 2 once per-document type filters made the tree view + filter chips a better surface than
   filename-substring buckets. The sidebar (file picker) and search panel have mutual exclusion — opening one closes
-  the other. Keyboard shortcuts toggle the side panels: `Cmd/Ctrl+B` (Files), `Cmd/Ctrl+K` (Search), `Cmd/Ctrl+J` (Chat),
-  `Cmd/Ctrl+.` (table of contents), and `?` opens a modal listing all shortcuts (suppressed when focus is in an
+  the other. Keyboard shortcuts: `Cmd/Ctrl+B` toggles Files, `Cmd/Ctrl+K` toggles Search, `Cmd/Ctrl+J` goes to the
+  `/chat` page, `Cmd/Ctrl+.` toggles the table of contents, and `?` opens a modal listing all shortcuts (suppressed when focus is in an
   input/textarea/contenteditable so search and chat keep accepting `?` as text). Shortcuts ignore Shift/Alt modifiers to
   avoid colliding with browser/devtools combos.
 - **Sidebar**: Single-purpose Files panel — tree navigation organized by Source > Folder > Document, mirroring the
@@ -38,10 +38,8 @@ documentation.
   auto-expand; deeper levels collapse by default. Expand-all / collapse-all controls operate via a one-shot
   `forceExpanded` prop that each `TreeNode` honours once and then releases back to local control. Source-tree data
   comes from `GET /api/sources/tree` (bulk) on first render; the client-side `buildFolderTree` helper
-  (`src/lib/tree.ts`) turns the flat `{file_path}` list into the nested `FolderNode` tree. Above the source list
-  sits a row of type-filter chips (documentation / journal / prompt / not-docs) backed by the `typeFilters`
-  store; `TreeNode` hides leaves whose `type` is unchecked (docs with no type — e.g. predating Stage 2 — stay
-  visible by default). Chip state persists to localStorage under `doc-type-filters`.
+  (`src/lib/tree.ts`) turns the flat `{file_path}` list into the nested `FolderNode` tree. The tree has no type
+  filter: the type controls live only in the Search panel.
 - **Mobile Responsiveness**: Full-screen modal sidebar/search drawer on mobile (100% width in both portrait and
   landscape) with slide-in/out animations, swipe gestures (edge-swipe to open/close), 44px minimum
   touch targets, safe-area-inset handling for notched devices (top bar, content, sidebar, and chat input all respect
@@ -73,7 +71,7 @@ documentation.
   "Download" action buttons above the viewer. A print button in the top bar triggers `window.print()` with `@media print`
   styles that hide all UI chrome, force light colours, use compact 10pt typography with pre-wrap for code blocks, and
   render the metadata bar in a print-friendly layout. Print styles use `!important` to override Svelte-scoped styles.
-- **Chat Panel**: `src/lib/components/ChatPanel.svelte` is the conversation
+- **Chat page**: `src/lib/components/ChatPanel.svelte` is the conversation
   area embedded inside the standalone `/chat` page (no longer a docked
   right-side panel). Messages render as a document-style transcript — a
   centred reading column with `YOU` / `AGENT` uppercase labels above each
@@ -84,18 +82,24 @@ documentation.
   into the input, truncates from the edit point on submit). The textarea
   auto-focuses on mount and is re-focused after each reply so the user can
   keep typing without clicking back.
-- **Search**: Dedicated search panel (separate from sidebar) with debounced search combining semantic (ChromaDB) and
-  keyword (title/file_path) matching. Always-visible source and document-type filters (the type dropdown lists the
-  Stage 2 vocabulary as "Documentation", "Journal", "Prompt", "Not documentation") above a collapsible date-range
-  section, plus an **Exclude non-documentation files** checkbox bound to the `excludeNotDocs` store (persists to
-  `exclude-not-docs`). The checkbox has a `(?)` info icon whose `title` tooltip explains what `not-docs` means and
-  that the dropdown's "Not documentation" option shows the inverse set. When enabled, the search request adds
-  `exclude_type=not-docs` so the backend filters at SQL/Chroma level. Results show source tags, type badges, file
-  paths, and date metadata. The panel has mutual
-  exclusion with the file picker sidebar — opening one closes the other, but search state (query, filters, results) is
-  preserved when the panel is toggled closed and reopened. On desktop, the panel is resizable via a drag handle on its
-  right edge (250–800px range, persisted to localStorage as `search-width`). Default width is 320px (384px on large
-  screens).
+- **Search**: Dedicated search panel (separate from the sidebar). Typing searches after a 300 ms pause; Enter
+  searches at once (`SearchPanel.svelte`). The server ranks the results (see *Backend* below); the panel shows 20.
+  - **Filters.** Source and Type selects, an **Exclude non-documentation files** checkbox (the `excludeNotDocs`
+    store, persisted as `exclude-not-docs`), and a collapsible Created/Modified date section.
+  - **Type filtering is server-side.** `searchDocuments` (`src/lib/api.ts`) sends one comma-joined `exclude_types`
+    parameter. The checkbox sends `exclude_types=not-docs`. A chosen type wins over the checkbox: it excludes every
+    other type, so choosing "Not documentation" shows only those files even with the box ticked. The type list comes
+    from `DOC_TYPE_VALUES` in `api.ts`, which the server's contract test compares with the server's own list.
+  - **Date filters are client-side.** With any date set, the request asks for `limit=100` and the panel keeps the
+    first 20 matches. The server reranks at most 50 chunks, so about 50 documents come back to filter.
+  - **Help.** A native `<details>` ("What does this exclude?") under the checkbox explains it, in the GOV.UK Details
+    style.
+  - Results show source tags, titles, file paths and dates. Search state (query, filters, results) survives closing
+    and reopening the panel. Opening it closes the Files panel.
+  - **Resizing.** On desktop both side panels have a resize handle on their right edge: a WAI-ARIA window splitter
+    (`role="separator"` with `aria-valuenow`, 250–800 px). Drag it, or focus it and press the arrow keys (Shift for a
+    bigger step), Home or End. The logic lives in `src/lib/resize.ts`. Widths persist as `sidebar-width` and
+    `search-width`; the default is 320 px (384 px on large screens).
 - **Homepage**: Project list table at `/` with sortable columns (Project, Status, Last updated, Documents). Default
   sort is by last updated descending. Click column headers to sort; click again to toggle direction. Between the
   masthead and the table sits a one-line summary bar — `<status badge> · N projects · N documents · last scan Xm ago`
@@ -129,14 +133,29 @@ documentation.
 SvelteKit server routes act as a proxy between the browser and the MCP server backend. This eliminates CORS concerns and
 allows runtime configuration of the backend URL.
 
-Routes:
+Routes (one `+server.ts` each under `src/routes/api/`; `src/routes/api/proxy-routes.test.ts` checks this list against
+the files on disk):
 
-- `GET /api/tree` → proxies to backend `/api/tree`
-- `GET /api/documents/:id` → proxies to backend `/api/documents/:id`
-- `GET /api/files/:id` → proxies raw binary to backend `/api/files/:id` (preserves Content-Type, Content-Length)
-- `GET /api/search?q=...` → proxies to backend `/api/search?q=...`
-- `POST /api/chat` → proxies to backend `/api/chat`
-- `GET /api/health` → proxies to backend `/health`
+| Webapp route                           | Backend call                                 |
+| -------------------------------------- | -------------------------------------------- |
+| `GET /api/health`                      | `GET /health`                                |
+| `POST /api/scan`                       | `POST /rescan`                               |
+| `GET /api/search?…`                    | `GET /api/search?…` (query string as sent)   |
+| `GET /api/sources/tree`                | `GET /api/sources/tree`                      |
+| `GET /api/sources/:name/tree`          | `GET /api/sources/:name/tree`                |
+| `GET /api/documents/:id`               | `GET /api/documents/:id`                     |
+| `GET /api/files/:id`                   | `GET /api/files/:id` (raw bytes)             |
+| `POST /api/chat/stream`                | `POST /api/chat/stream` (SSE passed through) |
+| `GET /api/conversations`               | `GET /api/conversations`                     |
+| `GET`, `DELETE /api/conversations/:id` | the same path and method                     |
+| `GET`, `POST /api/bookmarks`           | the same (`GET` sends `user_id`, `default`)  |
+| `POST /api/bookmarks/check`            | `POST /api/bookmarks/check`                  |
+| `DELETE /api/bookmarks/:id`            | `DELETE /api/bookmarks/:id`                  |
+
+JSON routes use `proxyGet`, `proxyPost` and `proxyDelete` (`src/lib/server/api.ts`). `/api/files/` uses `proxyGetRaw`,
+which keeps `Content-Type` and `Content-Disposition` and sets `Content-Length`. An unreachable backend gives a 502, and
+a `POST` that runs past 90 s gives a 502 "Request timed out". `/api/chat/stream` returns the upstream body unbuffered
+with `text/event-stream`, so each event reaches the browser as it arrives. The `:id` routes keep the doc-ID colon.
 
 ### Markdown rendering & XSS hardening
 
@@ -186,7 +205,6 @@ an `event` discriminator.
 | ----------------- | ----------------------------------------------- | ------------------------------------------------------------- |
 | `server_start`    | Once on boot                                    | `api_url`, `node_env`, `port`                                 |
 | `request_done`    | Every browser request that completes            | `request_id`, `method`, `path`, `status`, `duration_ms`       |
-| `request_error`   | Browser request threw before producing response | `request_id`, `method`, `path`, `duration_ms`, `error`        |
 | `server_error`    | SvelteKit `handleError` hook fires              | `request_id`, `path`, `error`, `stack`                        |
 | `upstream_call`   | Proxy fetch to backend completed                | `method`, `upstream_path`, `upstream_status`, `duration_ms`   |
 | `upstream_error`  | Proxy fetch threw or timed out                  | `method`, `upstream_path`, `duration_ms`, `error`             |
@@ -202,15 +220,27 @@ errors it produced.
 
 ### Backend (Documentation MCP Server)
 
-The MCP server provides REST API endpoints alongside its existing MCP tools:
+The MCP server provides REST endpoints alongside its MCP tools. The webapp calls these (full list in the route table
+above):
 
-- `GET /api/tree` — Legacy category-grouped document tree (retained for backwards compatibility)
-- `GET /api/sources/tree` — Bulk per-source file listings used by the sidebar and home page
-- `GET /api/sources/:name/tree` — Single-source file listing used by per-source pages
-- `GET /api/documents/:doc_id` — Full document content
-- `GET /api/search?q=&source=&limit=` — Combined semantic search (ChromaDB) and keyword search on title/file_path (SQLite
-  LIKE)
-- `POST /api/chat` — RAG-powered chat (searches docs, sends context to Claude)
+- `GET /api/sources/tree`, `GET /api/sources/:name/tree` — per-source file lists for the sidebar, the home page and the
+  source pages. Each file row has exactly `doc_id, source, file_path, title, created_at, modified_at, size_bytes,
+  type, line_count` (contract C2, `KnowledgeBase.get_source_files`).
+- `GET /api/documents/:doc_id` — full document content.
+- `GET /api/search?q=&source=&limit=&exclude_types=` — hybrid search (`KnowledgeBase.search_documents`):
+  - SQLite FTS5 BM25 over chunk text and title, plus Chroma embeddings (all-mpnet-base-v2), fused with reciprocal rank
+    fusion (k=60);
+  - the top 50 chunks are reranked by a cross-encoder, and the best chunk per document is kept;
+  - `limit` defaults to 20 and is clamped to 1–100 (a non-integer is a 400);
+  - `exclude_types` is comma-separated and applies to both retrieval legs;
+  - each row is exactly `doc_id, source, file_path, title, created_at, modified_at, score, snippet, type` (contract C1).
+- `POST /api/chat/stream` — the chat agent, streamed as server-sent events (`status`, `tool_call`, `tool_result`,
+  `reply`, `error`).
+- `GET`/`DELETE /api/conversations…`, `/api/bookmarks…`, `GET /health` and `POST /rescan`.
+
+The server's `tests/test_web_contract.py` parses `src/lib/api.ts` and checks its interfaces, the `DocType` list, the
+`ScanProgress` phases and the search parameters against a seeded server, so a change on either side that breaks the
+other fails in CI.
 
 ## Deployment
 
@@ -225,6 +255,6 @@ The UI connects to the backend via the internal Docker network using `http://doc
 
 | Variable            | Where        | Description                                    |
 | ------------------- | ------------ | ---------------------------------------------- |
-| `API_URL`           | UI container | Backend URL (default: `http://localhost:8085`) |
+| `API_URL`           | UI container | Backend URL (default: `http://localhost:8080`) |
 | `ANTHROPIC_API_KEY` | MCP server   | Required for the chat endpoint                 |
 | `PORT`              | UI container | Server port (default: `3000`)                  |

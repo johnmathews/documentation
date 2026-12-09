@@ -22,7 +22,8 @@ on:
 
 concurrency:
   group: webapp-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a run on main: a cancelled publish loses that commit's sha-* rollback tag.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

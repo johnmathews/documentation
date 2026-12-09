@@ -111,7 +111,8 @@ One repo, two parts. A change that spans both lands as one branch.
 4. **Land on `main` with a `--no-ff` merge** of the work branch, then push (see *Shipping*).
 
 CI is split by part: `.github/workflows/server.yml` and `webapp.yml` each run only when their folder changes, and a
-change to prose alone (`**/*.md`, `docs/`, `journal/`) runs neither. Each runs its tests, then publishes its image.
+change to prose alone (`**/*.md`, `docs/`, `journal/`) runs neither. `server.yml` also runs when
+`webapp/src/lib/api.ts` changes, for the planned web contract test. Each runs its tests, then publishes its image.
 
 ## Local frontend always needs a local backend
 
@@ -148,13 +149,14 @@ reflect real UI behaviour. This applies to every form of frontend-only check, in
 
 - **Lands by:** direct push. Merge the work branch into `main` with `--no-ff`, then push `main`. No pull requests.
 - **Environments:**
-  - images: each push to `main` that changes `server/` or `webapp/` code runs that part's workflow, which tests, then
-    pushes `:latest` and a `sha-*` tag. Check:
+  - images: each push to `main` that changes `server/` or `webapp/` code (or `webapp/src/lib/api.ts`, which also runs
+    `server.yml`) runs that part's workflow, which tests, then pushes `:latest` and a `sha-*` tag. Check:
     `gh run list -R johnmathews/documentation --workflow server.yml --branch main --limit 1` (or `webapp.yml`).
-  - production (infra VM): manual. The compose file uses `pull: never`, so a new `:latest` changes nothing until
-    someone runs `docker compose pull` and `up -d` on infra. Check: `mcp__sre-agent__container_status` for
-    `unified-documentation-server` and `documentation-webapp`, and compare the running image digest with the latest
-    `main` CI run.
+  - production (infra VM): manual. Both services run `:latest`, but nothing on infra pulls on its own (the
+    home-server Ansible compose handlers never pull), so a new image changes nothing until someone runs
+    `docker compose pull` and `up -d` there. Check: `mcp__sre-agent__container_status` for the containers
+    `documentation-server` and `documentation-webapp`, and compare the running image digest with the latest `main`
+    CI run.
 
 ## Conventions (from global CLAUDE.md)
 

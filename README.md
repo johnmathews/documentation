@@ -24,14 +24,23 @@ docker compose up -d
 
 The docserver listens on port 8085 and the webapp on port 3002. `server/README.md` covers configuration.
 
-Local development, backend and frontend in two terminals:
+Local development, backend and frontend in two terminals. The backend needs a local data folder and sources file,
+because its defaults (`/data`, `/config/sources.yaml`) exist only inside the container:
 
 ```bash
-cd server && uv sync --group dev && uv run python -m docserver
+cd server
+cp config/sources.example.yaml config/sources.local.yaml   # first time: list the repos to index
+uv sync --group dev
+DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml \
+  uv run python -m docserver                               # first run ingests the sources
+```
+
+```bash
 cd webapp && npm install && npm run dev
 ```
 
-`CLAUDE.md` describes how the two halves connect and the fast local-dev mode that skips ingestion.
+Once `local-data/` holds a corpus, add `DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0` to serve it without
+re-ingesting. `CLAUDE.md` describes this fast path and how the two halves connect.
 
 ## History
 

@@ -4,7 +4,7 @@
 
 - Node.js 22+
 - [uv](https://docs.astral.sh/uv/) (for running the backend)
-- The documentation MCP server repo at `../documentation-mcp-server`
+- The documentation MCP server, which lives beside this app in `../server`
 
 ## Running locally
 
@@ -13,7 +13,7 @@ You need **two processes** running: the backend MCP server and the frontend Svel
 ### 1. Start the backend
 
 ```bash
-cd ../documentation-mcp-server
+cd ../server
 
 # Install dependencies (first time only)
 uv sync --group dev
@@ -25,7 +25,7 @@ DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml uv 
 The backend starts on **port 8080** by default.
 
 - `DOCSERVER_DATA_DIR=./local-data` is required because the default `/data` path only exists inside the Docker container.
-- `DOCSERVER_CONFIG=./config/sources.local.yaml` points to a local sources config. See the backend repo's README for how to configure sources.
+- `DOCSERVER_CONFIG=./config/sources.local.yaml` points to a local sources config. See `../server/README.md` for how to configure sources.
 
 **Fast path for UI work.** By default the backend runs an ingestion cycle on
 startup and again every 30 minutes — it loads the embedding model, git-fetches

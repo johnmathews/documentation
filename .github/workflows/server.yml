@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - "server/**"
-      # The web contract test (W15) reads the webapp's hand-written types.
+      # For the planned web contract test (W15), which will read the webapp's hand-written types.
       - "webapp/src/lib/api.ts"
       - ".github/workflows/server.yml"
       # Prose never reaches the image or the tests, so it must not rebuild :latest.
@@ -25,7 +25,8 @@ on:
 
 concurrency:
   group: server-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a run on main: a cancelled publish loses that commit's sha-* rollback tag.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

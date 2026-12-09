@@ -225,6 +225,12 @@ class TestProcessMemory:
     def test_missing_status_file_gives_none(self, tmp_path) -> None:
         assert server_module._process_memory_mb(tmp_path / "absent") == (None, None)
 
+    def test_unreadable_status_gives_none(self, tmp_path) -> None:
+        """Any read error, not only OSError, leaves the search line intact."""
+        status = tmp_path / "status"
+        status.write_bytes(b"VmRSS:\t\xff\xfe kB\n")
+        assert server_module._process_memory_mb(status) == (None, None)
+
 
 class TestQueryDocs:
     def test_query_by_source(self, app):

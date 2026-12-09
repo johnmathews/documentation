@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from docserver.knowledge_base import KnowledgeBase
+from docserver.knowledge_base import KnowledgeBase, SearchTimings
 
 
 @pytest.fixture
@@ -1908,6 +1908,36 @@ def test_search_detailed_reports_degraded_stages(kb):
         outcome = kb.search_detailed("prometheus", n_results=5)
     assert "rerank" in outcome.degraded
     assert outcome.results
+
+
+def test_search_survives_reranker_constructor_failure(kb, monkeypatch):
+    """W4 gate round 1: a reranker that cannot be built degrades, never raises.
+
+    The cold-start check must not be the first thing to construct the
+    reranker outside rerank_detailed's try.
+    """
+    import docserver.reranker as reranker_module
+
+    _seed_telemetry_corpus(kb)
+    monkeypatch.setattr(reranker_module, "_reranker", None)
+
+    def _broken_init(self, *args, **kwargs):
+        raise OSError("read-only /data/models")
+
+    monkeypatch.setattr(reranker_module.OnnxCrossEncoder, "__init__", _broken_init)
+
+    outcome = kb.search_detailed("prometheus scrape interval", n_results=5)
+    assert "rerank" in outcome.degraded
+    assert outcome.timings.rerank_cold is True
+    l1_order = [
+        r["doc_id"]
+        for r in kb._l1_candidates("prometheus scrape interval", None, None, SearchTimings(), [])
+    ][:5]
+    assert [r["doc_id"] for r in outcome.results] == l1_order
+
+    docs = kb.search_documents_detailed("prometheus scrape interval", n_results=5)
+    assert "rerank" in docs.degraded
+    assert docs.results[0]["doc_id"] == "src:docs/prometheus.md"
 
 
 # ---- W5: BM25 query correctness ------------------------------------------

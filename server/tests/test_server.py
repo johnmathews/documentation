@@ -166,9 +166,7 @@ class TestReindex:
 
     def test_reindex_unknown_source(self, app):
         sup = server_module._get_supervisor()
-        with patch.object(
-            sup, "run_subprocess_cycle", return_value={"docs": {"upserted": 1}}
-        ):
+        with patch.object(sup, "run_subprocess_cycle", return_value={"docs": {"upserted": 1}}):
             result = _call_tool(app, "reindex", source="nonexistent")
         assert "not found" in result.lower()
 
@@ -246,9 +244,7 @@ class TestHealthEndpoint:
             # repo_url/branch let the webapp render a "View on GitHub" link.
             # Always present; repo_url is None for local-path sources.
             assert "repo_url" in src
-            assert src["repo_url"] is None or src["repo_url"].startswith(
-                "https://github.com/"
-            )
+            assert src["repo_url"] is None or src["repo_url"].startswith("https://github.com/")
             assert "branch" in src
 
     def test_health_last_ingestion_after_cycle(self, app) -> None:
@@ -551,9 +547,7 @@ class TestHealthEndpoint:
         client = TestClient(starlette_app)
 
         kb = server_module._get_kb()
-        with patch.object(
-            kb, "ping_chroma", return_value=(False, "ConnectionError: refused")
-        ):
+        with patch.object(kb, "ping_chroma", return_value=(False, "ConnectionError: refused")):
             response = client.get("/health")
         assert response.status_code == 200
         body = response.json()
@@ -745,9 +739,7 @@ class TestInventoryCache:
 
     def test_cache_hits_avoid_kb_calls(self, app) -> None:
         kb = server_module._get_kb()
-        with patch.object(
-            kb, "get_document_tree", wraps=kb.get_document_tree
-        ) as mock_tree:
+        with patch.object(kb, "get_document_tree", wraps=kb.get_document_tree) as mock_tree:
             _ = server_module._get_cached_inventory(kb)
             _ = server_module._get_cached_inventory(kb)
             _ = server_module._get_cached_inventory(kb)
@@ -756,9 +748,7 @@ class TestInventoryCache:
 
     def test_invalidation_forces_rebuild(self, app) -> None:
         kb = server_module._get_kb()
-        with patch.object(
-            kb, "get_document_tree", wraps=kb.get_document_tree
-        ) as mock_tree:
+        with patch.object(kb, "get_document_tree", wraps=kb.get_document_tree) as mock_tree:
             _ = server_module._get_cached_inventory(kb)
             server_module._invalidate_inventory_cache()
             _ = server_module._get_cached_inventory(kb)
@@ -931,10 +921,7 @@ class TestBookmarkEndpoints:
         starlette_app = app.streamable_http_app()
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:diary.md"})
-        bm = next(
-            b for b in client.get("/api/bookmarks").json()
-            if b["doc_id"] == "docs:diary.md"
-        )
+        bm = next(b for b in client.get("/api/bookmarks").json() if b["doc_id"] == "docs:diary.md")
         assert bm["type"] == "journal"
 
     def test_list_type_is_none_for_orphan_bookmark(self, app) -> None:
@@ -944,8 +931,7 @@ class TestBookmarkEndpoints:
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:missing.md"})
         bm = next(
-            b for b in client.get("/api/bookmarks").json()
-            if b["doc_id"] == "docs:missing.md"
+            b for b in client.get("/api/bookmarks").json() if b["doc_id"] == "docs:missing.md"
         )
         assert bm["title"] is None
         assert bm["type"] is None
@@ -1078,10 +1064,14 @@ class TestSourcesTreeEndpoints:
         kb = server_module._get_kb()
         try:
             kb.upsert_document(
-                "a:one.md", "", {"source": "a", "file_path": "one.md", "is_chunk": False},
+                "a:one.md",
+                "",
+                {"source": "a", "file_path": "one.md", "is_chunk": False},
             )
             kb.upsert_document(
-                "b:two.md", "", {"source": "b", "file_path": "two.md", "is_chunk": False},
+                "b:two.md",
+                "",
+                {"source": "b", "file_path": "two.md", "is_chunk": False},
             )
 
             client = TestClient(mcp.streamable_http_app())
@@ -1099,7 +1089,9 @@ class TestSourcesTreeEndpoints:
 
     def test_bulk_tree_empty_when_no_sources(self, tmp_path: Path) -> None:
         config = Config(
-            sources=[], data_dir=str(tmp_path / "data"), poll_interval_seconds=9999,
+            sources=[],
+            data_dir=str(tmp_path / "data"),
+            poll_interval_seconds=9999,
         )
         mcp = server_module.init_app(config)
         kb = server_module._get_kb()
@@ -1112,7 +1104,8 @@ class TestSourcesTreeEndpoints:
             kb.close()
 
     def test_bulk_tree_includes_configured_but_unindexed_source(
-        self, tmp_path: Path,
+        self,
+        tmp_path: Path,
     ) -> None:
         # A configured source that has no documents indexed yet should still
         # appear in the bulk response so the sidebar can show it.
@@ -1151,7 +1144,9 @@ class TestSourcesTreeEndpoints:
                     "title": "Today",
                     "is_chunk": False,
                     "type": classify_doc_type(
-                        "journal/2026-05-18.md", "docs", cfg,
+                        "journal/2026-05-18.md",
+                        "docs",
+                        cfg,
                     ),
                 },
             )

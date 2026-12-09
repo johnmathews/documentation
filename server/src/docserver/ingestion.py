@@ -1235,18 +1235,12 @@ class Ingester:
 
             for file_path in files:
                 is_binary = file_path.suffix.lower() in DocumentParser.BINARY_EXTENSIONS
-                base_doc_id = (
-                    f"{source.name}:{file_path.relative_to(repo_root).as_posix()}"
-                )
+                base_doc_id = f"{source.name}:{file_path.relative_to(repo_root).as_posix()}"
                 try:
                     if is_binary:
-                        content_hash = hashlib.sha256(
-                            file_path.read_bytes()
-                        ).hexdigest()
+                        content_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
                     else:
-                        text = file_path.read_text(
-                            encoding="utf-8", errors="replace"
-                        )
+                        text = file_path.read_text(encoding="utf-8", errors="replace")
                         content_hash = hashlib.sha256(text.encode()).hexdigest()
                 except Exception:
                     continue
@@ -1434,11 +1428,7 @@ class Ingester:
             # requires walking the files to reach the per-file
             # content-hash check at the bottom of the loop where ``force``
             # is honoured.
-            if (
-                not force
-                and source.is_remote
-                and sync_results.get(source.name) is False
-            ):
+            if not force and source.is_remote and sync_results.get(source.name) is False:
                 logger.info(
                     "HEAD unchanged for '%s', skipping file walk",
                     source.name,

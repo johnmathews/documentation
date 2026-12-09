@@ -142,7 +142,7 @@ _BM25_CONTENT_WEIGHT = 1.0
 
 # Characters that are FTS5 query operators. Stripped from raw user queries so
 # typing a literal `"foo*bar"` does not raise a syntax error.
-_FTS5_OPERATOR_RE = re.compile(r'[\"\'\*\(\)\-:^]')
+_FTS5_OPERATOR_RE = re.compile(r"[\"\'\*\(\)\-:^]")
 
 
 def _sanitize_fts_query(query: str) -> str:
@@ -380,8 +380,7 @@ class KnowledgeBase:
                 # its data, so DELETE-then-INSERT is the upsert pattern.
                 _ = conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
                 _ = conn.execute(
-                    "INSERT INTO chunks_fts (title, content, doc_id, source) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT INTO chunks_fts (title, content, doc_id, source) VALUES (?, ?, ?, ?)",
                     (
                         str(metadata.get("title") or ""),
                         content,
@@ -478,12 +477,9 @@ class KnowledgeBase:
             )
             if fts_chunk_rows:
                 fts_doc_ids = [(row[2],) for row in fts_chunk_rows]
+                _ = conn.executemany("DELETE FROM chunks_fts WHERE doc_id = ?", fts_doc_ids)
                 _ = conn.executemany(
-                    "DELETE FROM chunks_fts WHERE doc_id = ?", fts_doc_ids
-                )
-                _ = conn.executemany(
-                    "INSERT INTO chunks_fts (title, content, doc_id, source) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT INTO chunks_fts (title, content, doc_id, source) VALUES (?, ?, ?, ?)",
                     fts_chunk_rows,
                 )
 
@@ -546,9 +542,7 @@ class KnowledgeBase:
 
     def get_all_doc_ids_for_source(self, source_name: str) -> set[str]:
         """Return all doc_ids belonging to a source."""
-        rows = self._fetchall(
-            "SELECT doc_id FROM documents WHERE source = ?", (source_name,)
-        )
+        rows = self._fetchall("SELECT doc_id FROM documents WHERE source = ?", (source_name,))
         return {str(row["doc_id"]) for row in rows}
 
     def _dense_search(
@@ -683,7 +677,8 @@ class KnowledgeBase:
 
     @staticmethod
     def _rrf_fuse(
-        ranked_lists: list[list[SearchResult]], k: int = _RRF_K,
+        ranked_lists: list[list[SearchResult]],
+        k: int = _RRF_K,
     ) -> list[tuple[str, float]]:
         """Reciprocal Rank Fusion of multiple ranked candidate lists.
 
@@ -846,9 +841,7 @@ class KnowledgeBase:
         )
 
         if rows:
-            doc["content"] = "\n\n".join(
-                str(row["content"]) for row in rows if row["content"]
-            )
+            doc["content"] = "\n\n".join(str(row["content"]) for row in rows if row["content"])
 
         return doc
 
@@ -867,7 +860,8 @@ class KnowledgeBase:
         Returns the number of documents migrated.
         """
         rows = self._fetchall(
-            "SELECT doc_id, is_chunk FROM documents WHERE source = ?", (old_name,),
+            "SELECT doc_id, is_chunk FROM documents WHERE source = ?",
+            (old_name,),
         )
 
         if not rows:
@@ -998,7 +992,17 @@ class KnowledgeBase:
                 category = "root_docs"
 
             if source not in sources:
-                sources[source] = {"root_docs": [], "docs": [], "journal": [], "engineering_team": [], "pdf": [], "learning_journal": [], "research": [], "skills": [], "runbooks": []}
+                sources[source] = {
+                    "root_docs": [],
+                    "docs": [],
+                    "journal": [],
+                    "engineering_team": [],
+                    "pdf": [],
+                    "learning_journal": [],
+                    "research": [],
+                    "skills": [],
+                    "runbooks": [],
+                }
             sources[source][category].append(doc)
 
         def _sort_key_title(d: dict[str, _Scalar]) -> str:
@@ -1018,7 +1022,9 @@ class KnowledgeBase:
                     "journal": sorted(cats["journal"], key=_sort_key_created, reverse=True),
                     "engineering_team": sorted(cats["engineering_team"], key=_sort_key_title),
                     "pdf": sorted(cats["pdf"], key=_sort_key_title),
-                    "learning_journal": sorted(cats["learning_journal"], key=_sort_key_created, reverse=True),
+                    "learning_journal": sorted(
+                        cats["learning_journal"], key=_sort_key_created, reverse=True
+                    ),
                     "research": sorted(cats["research"], key=_sort_key_created, reverse=True),
                     "skills": sorted(cats["skills"], key=_sort_key_title),
                     "runbooks": sorted(cats["runbooks"], key=_sort_key_title),
@@ -1045,10 +1051,14 @@ class KnowledgeBase:
         contract change from the legacy ChromaDB-distance scale.
         """
         dense = self._dense_search(
-            query, n_results=_RRF_CANDIDATE_K, source_filter=source_filter,
+            query,
+            n_results=_RRF_CANDIDATE_K,
+            source_filter=source_filter,
         )
         bm25 = self._bm25_search_chunks(
-            query, n_results=_RRF_CANDIDATE_K, source_filter=source_filter,
+            query,
+            n_results=_RRF_CANDIDATE_K,
+            source_filter=source_filter,
         )
 
         by_id: dict[str, SearchResult] = {r["doc_id"]: r for r in bm25}
@@ -1211,7 +1221,9 @@ class KnowledgeBase:
             )
 
     def backfill_types_if_needed(
-        self, doc_types_config: DocTypesConfig, config_path: str | None,
+        self,
+        doc_types_config: DocTypesConfig,
+        config_path: str | None,
     ) -> int:
         """Reclassify every doc when ``document-types.yml`` changes; otherwise no-op.
 
@@ -1247,9 +1259,7 @@ class KnowledgeBase:
             extra={"event": "doc_types_backfill_start"},
         )
 
-        rows = self._fetchall(
-            "SELECT doc_id, source, file_path, type FROM documents"
-        )
+        rows = self._fetchall("SELECT doc_id, source, file_path, type FROM documents")
         sqlite_updates: list[tuple[str, str]] = []
         chroma_updates: dict[str, str] = {}
         for row in rows:
@@ -1326,7 +1336,10 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
 
     def update_source_check(
-        self, source: str, *, error: str | None = None,
+        self,
+        source: str,
+        *,
+        error: str | None = None,
     ) -> None:
         """Record the result of a scan attempt for *source*.
 

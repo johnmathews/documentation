@@ -1045,9 +1045,7 @@ class TestIngester:
         # Each event names the doc being processed.
         assert {e["doc"] for e in processing} == {"a.md", "b.md", "c.md"}
 
-    def test_run_once_progress_unchanged_files_not_in_processing(
-        self, tmp_path: Path, kb
-    ) -> None:
+    def test_run_once_progress_unchanged_files_not_in_processing(self, tmp_path: Path, kb) -> None:
         """Files that are unchanged on a re-run shouldn't fire processing events.
         discovery_done should report total_docs=0 and sources_changed=0."""
         source_dir = self._make_source_dir(
@@ -1994,7 +1992,8 @@ class TestRemoteSyncIntegration:
             ingester.run_once(force=True)
 
         skip_events = [
-            r for r in caplog.records
+            r
+            for r in caplog.records
             if getattr(r, "event", None) == "skip_unchanged"
             and getattr(r, "source", None) == "test-remote"
         ]
@@ -2167,9 +2166,7 @@ class TestMemoryReclaim:
             ingester._run_once_safe()  # must not raise
         mock_reclaim.assert_called_once()
 
-    def test_run_once_safe_does_not_unload_embedding_model(
-        self, tmp_path: Path, kb
-    ) -> None:
+    def test_run_once_safe_does_not_unload_embedding_model(self, tmp_path: Path, kb) -> None:
         """_run_once_safe must NOT unload the embedding model.
 
         In the production subprocess architecture, the model is loaded
@@ -2185,9 +2182,7 @@ class TestMemoryReclaim:
             ingester._run_once_safe()
         mock_unload.assert_not_called()
 
-    def test_run_once_safe_still_reclaims_on_exception(
-        self, tmp_path: Path, kb
-    ) -> None:
+    def test_run_once_safe_still_reclaims_on_exception(self, tmp_path: Path, kb) -> None:
         """Even if run_once raises, reclaim_memory must still run."""
         config = Config(sources=[], data_dir=str(tmp_path / "data"))
         ingester = Ingester(config, kb)

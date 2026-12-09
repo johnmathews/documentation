@@ -43,10 +43,7 @@ class BookmarkStore:
                 )
                 """
             )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_bookmarks_user "
-                "ON bookmarks(user_id)"
-            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_bookmarks_user ON bookmarks(user_id)")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -58,8 +55,7 @@ class BookmarkStore:
         now = datetime.now(UTC).isoformat()
         with self._connect() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO bookmarks (doc_id, user_id, created_at) "
-                "VALUES (?, ?, ?)",
+                "INSERT OR IGNORE INTO bookmarks (doc_id, user_id, created_at) VALUES (?, ?, ?)",
                 (doc_id, user_id, now),
             )
             # Return the actual row (may have pre-existing created_at)
@@ -123,9 +119,7 @@ class BookmarkStore:
             ).fetchone()
         return row is not None
 
-    def bulk_check(
-        self, doc_ids: list[str], user_id: str = "default"
-    ) -> dict[str, bool]:
+    def bulk_check(self, doc_ids: list[str], user_id: str = "default") -> dict[str, bool]:
         """Check bookmark status for multiple doc_ids at once."""
         if not doc_ids:
             return {}

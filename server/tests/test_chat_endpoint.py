@@ -21,6 +21,7 @@ from docserver.config import Config
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def _reset_anthropic_client_cache():
     """Clear the module-level Anthropic client singleton between tests.
@@ -93,6 +94,7 @@ def client(app):
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class _FakeUsage:
     input_tokens: int = 100
@@ -150,6 +152,7 @@ def _patch_anthropic(responses):
 # /api/chat — sync endpoint
 # ---------------------------------------------------------------------------
 
+
 class TestChatEndpoint:
     def test_missing_message(self, client):
         response = client.post(
@@ -182,9 +185,11 @@ class TestChatEndpoint:
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_simple_reply(self, client):
         """Chat returns a reply without tool use."""
-        patcher, mock_client = _patch_anthropic([
-            _FakeResponse(content=[_make_text_block("Hello!")]),
-        ])
+        patcher, mock_client = _patch_anthropic(
+            [
+                _FakeResponse(content=[_make_text_block("Hello!")]),
+            ]
+        )
         with patcher:
             response = client.post(
                 "/api/chat",
@@ -199,10 +204,7 @@ class TestChatEndpoint:
         # The model passed to the Anthropic SDK must match the configured
         # default. This guard would have caught the 2026-04-25 outage where
         # CHAT_MODEL was set to a non-existent alias.
-        assert (
-            mock_client.messages.create.call_args.kwargs["model"]
-            == server_module.CHAT_MODEL
-        )
+        assert mock_client.messages.create.call_args.kwargs["model"] == server_module.CHAT_MODEL
 
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_with_tool_use(self, client):
@@ -326,9 +328,11 @@ class TestChatEndpoint:
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_with_conversation_id(self, client):
         """Chat with an existing conversation_id updates it."""
-        patcher, _ = _patch_anthropic([
-            _FakeResponse(content=[_make_text_block("First reply.")]),
-        ])
+        patcher, _ = _patch_anthropic(
+            [
+                _FakeResponse(content=[_make_text_block("First reply.")]),
+            ]
+        )
         with patcher:
             resp1 = client.post(
                 "/api/chat",
@@ -337,9 +341,11 @@ class TestChatEndpoint:
             )
         conv_id = resp1.json()["conversation_id"]
 
-        patcher2, _ = _patch_anthropic([
-            _FakeResponse(content=[_make_text_block("Second reply.")]),
-        ])
+        patcher2, _ = _patch_anthropic(
+            [
+                _FakeResponse(content=[_make_text_block("Second reply.")]),
+            ]
+        )
         with patcher2:
             resp2 = client.post(
                 "/api/chat",
@@ -360,6 +366,7 @@ class TestChatEndpoint:
 # ---------------------------------------------------------------------------
 # /api/chat/stream — SSE endpoint
 # ---------------------------------------------------------------------------
+
 
 def _parse_sse_events(raw: str) -> list[dict]:
     """Parse raw SSE text into a list of {event, data} dicts."""
@@ -397,9 +404,11 @@ class TestChatStreamEndpoint:
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_simple_stream(self, client):
         """Stream returns status and reply events."""
-        patcher, mock_client = _patch_anthropic([
-            _FakeResponse(content=[_make_text_block("Streamed answer.")]),
-        ])
+        patcher, mock_client = _patch_anthropic(
+            [
+                _FakeResponse(content=[_make_text_block("Streamed answer.")]),
+            ]
+        )
         with patcher:
             response = client.post(
                 "/api/chat/stream",
@@ -415,10 +424,7 @@ class TestChatStreamEndpoint:
         assert "status" in event_types
         assert "reply" in event_types
         # Same guard as in test_simple_reply.
-        assert (
-            mock_client.messages.create.call_args.kwargs["model"]
-            == server_module.CHAT_MODEL
-        )
+        assert mock_client.messages.create.call_args.kwargs["model"] == server_module.CHAT_MODEL
 
         reply_event = next(e for e in events if e["event"] == "reply")
         reply_data = json.loads(reply_event["data"])
@@ -510,6 +516,7 @@ class TestChatStreamEndpoint:
 # /api/conversations — CRUD
 # ---------------------------------------------------------------------------
 
+
 class TestConversationEndpoints:
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_list_empty(self, client):
@@ -520,9 +527,11 @@ class TestConversationEndpoints:
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_crud_lifecycle(self, client):
         """Create a conversation via chat, list it, get it, delete it."""
-        patcher, _ = _patch_anthropic([
-            _FakeResponse(content=[_make_text_block("Hello!")]),
-        ])
+        patcher, _ = _patch_anthropic(
+            [
+                _FakeResponse(content=[_make_text_block("Hello!")]),
+            ]
+        )
         with patcher:
             chat_resp = client.post(
                 "/api/chat",
@@ -560,9 +569,11 @@ class TestSystemPromptDate:
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_system_prompt_contains_utc_date(self, client):
         """The first system block should start with today's UTC date."""
-        patcher, mock_client = _patch_anthropic([
-            _FakeResponse(content=[_make_text_block("Hi")]),
-        ])
+        patcher, mock_client = _patch_anthropic(
+            [
+                _FakeResponse(content=[_make_text_block("Hi")]),
+            ]
+        )
         with patcher:
             client.post(
                 "/api/chat",

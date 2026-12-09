@@ -65,21 +65,57 @@ def _make_tree(
         }
         if with_root_docs:
             entry["root_docs"] = [
-                {"title": None, "file_path": "README.md", "created_at": "2025-01-01T00:00:00+00:00", "modified_at": "2026-03-28T10:00:00+00:00", "size_bytes": 3000},
-                {"title": None, "file_path": "CLAUDE.md", "created_at": "2025-11-01T00:00:00+00:00", "modified_at": "2026-03-20T10:00:00+00:00", "size_bytes": 1500},
+                {
+                    "title": None,
+                    "file_path": "README.md",
+                    "created_at": "2025-01-01T00:00:00+00:00",
+                    "modified_at": "2026-03-28T10:00:00+00:00",
+                    "size_bytes": 3000,
+                },
+                {
+                    "title": None,
+                    "file_path": "CLAUDE.md",
+                    "created_at": "2025-11-01T00:00:00+00:00",
+                    "modified_at": "2026-03-20T10:00:00+00:00",
+                    "size_bytes": 1500,
+                },
             ]
         if with_engineering:
             entry["engineering_team"] = [
-                {"title": "Eval Report", "file_path": ".engineering-team/evaluation-report.md", "created_at": "2026-03-25T00:00:00+00:00", "modified_at": "2026-03-25T22:00:00+00:00", "size_bytes": 13000},
+                {
+                    "title": "Eval Report",
+                    "file_path": ".engineering-team/evaluation-report.md",
+                    "created_at": "2026-03-25T00:00:00+00:00",
+                    "modified_at": "2026-03-25T22:00:00+00:00",
+                    "size_bytes": 13000,
+                },
             ]
         if with_skills:
             entry["skills"] = [
-                {"title": "Weather Skill", "file_path": "container/skills/weather/skill.md", "created_at": "2026-03-20T00:00:00+00:00", "modified_at": "2026-03-20T00:00:00+00:00", "size_bytes": 2000},
-                {"title": "Calendar Skill", "file_path": "container/skills/calendar/skill.md", "created_at": "2026-03-21T00:00:00+00:00", "modified_at": "2026-03-21T00:00:00+00:00", "size_bytes": 1800},
+                {
+                    "title": "Weather Skill",
+                    "file_path": "container/skills/weather/skill.md",
+                    "created_at": "2026-03-20T00:00:00+00:00",
+                    "modified_at": "2026-03-20T00:00:00+00:00",
+                    "size_bytes": 2000,
+                },
+                {
+                    "title": "Calendar Skill",
+                    "file_path": "container/skills/calendar/skill.md",
+                    "created_at": "2026-03-21T00:00:00+00:00",
+                    "modified_at": "2026-03-21T00:00:00+00:00",
+                    "size_bytes": 1800,
+                },
             ]
         if with_runbooks:
             entry["runbooks"] = [
-                {"title": "Deploy Guide", "file_path": "runbooks/deploy-guide.md", "created_at": "2026-03-18T00:00:00+00:00", "modified_at": "2026-03-18T00:00:00+00:00", "size_bytes": 3500},
+                {
+                    "title": "Deploy Guide",
+                    "file_path": "runbooks/deploy-guide.md",
+                    "created_at": "2026-03-18T00:00:00+00:00",
+                    "modified_at": "2026-03-18T00:00:00+00:00",
+                    "size_bytes": 3500,
+                },
             ]
         tree.append(entry)
     return tree
@@ -237,7 +273,9 @@ class TestBuildInventoryContext:
 
     def test_compact_size(self):
         """Inventory should be much smaller than the old per-document format."""
-        tree = _make_tree(with_root_docs=True, with_engineering=True, with_skills=True, with_runbooks=True)
+        tree = _make_tree(
+            with_root_docs=True, with_engineering=True, with_skills=True, with_runbooks=True
+        )
         stats = _make_stats()
         result = build_inventory_context(tree, stats)
         # With 2 sources and all categories, should be well under 500 chars
@@ -323,7 +361,13 @@ class TestChatTools:
 
     def test_tool_names(self):
         names = {t["name"] for t in CHAT_TOOLS}
-        assert names == {"search_docs", "query_docs", "get_document", "list_sources", "get_bookmarks"}
+        assert names == {
+            "search_docs",
+            "query_docs",
+            "get_document",
+            "list_sources",
+            "get_bookmarks",
+        }
 
     def test_all_tools_have_required_fields(self):
         for tool in CHAT_TOOLS:
@@ -531,9 +575,12 @@ class TestCompactOldToolResults:
         messages: list[dict] = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "tool_use response"},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "1", "content": "A" * 500},
-            ]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "1", "content": "A" * 500},
+                ],
+            },
         ]
         _compact_old_tool_results(messages)  # type: ignore[arg-type]
         assert messages[2]["content"][0]["content"] == "A" * 500
@@ -543,13 +590,19 @@ class TestCompactOldToolResults:
         messages: list[dict] = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "tool_use 1"},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "1", "content": "B" * 500},
-            ]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "1", "content": "B" * 500},
+                ],
+            },
             {"role": "assistant", "content": "tool_use 2"},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "2", "content": "C" * 500},
-            ]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "2", "content": "C" * 500},
+                ],
+            },
         ]
         _compact_old_tool_results(messages)  # type: ignore[arg-type]
         # First tool result (older) should be compacted
@@ -565,13 +618,19 @@ class TestCompactOldToolResults:
         messages: list[dict] = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "tool_use 1"},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "1", "content": "short"},
-            ]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "1", "content": "short"},
+                ],
+            },
             {"role": "assistant", "content": "tool_use 2"},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "2", "content": "also short"},
-            ]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "2", "content": "also short"},
+                ],
+            },
         ]
         _compact_old_tool_results(messages)  # type: ignore[arg-type]
         # Short result should stay
@@ -582,14 +641,20 @@ class TestCompactOldToolResults:
         messages: list[dict] = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "tool_use batch"},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "1", "content": "D" * 500},
-                {"type": "tool_result", "tool_use_id": "2", "content": "E" * 300},
-            ]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "1", "content": "D" * 500},
+                    {"type": "tool_result", "tool_use_id": "2", "content": "E" * 300},
+                ],
+            },
             {"role": "assistant", "content": "tool_use 3"},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "3", "content": "F" * 500},
-            ]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "3", "content": "F" * 500},
+                ],
+            },
         ]
         _compact_old_tool_results(messages)  # type: ignore[arg-type]
         # Both older results compacted

@@ -362,9 +362,7 @@ def load_doc_types_config(
     warning.
     """
     if path is None:
-        path = os.environ.get(
-            "DOCSERVER_DOCUMENT_TYPES_CONFIG", "/config/document-types.yml"
-        )
+        path = os.environ.get("DOCSERVER_DOCUMENT_TYPES_CONFIG", "/config/document-types.yml")
 
     if not os.path.exists(path):
         logger.warning(
@@ -404,13 +402,9 @@ def load_doc_types_config(
     raw_source_rules = raw.get("source_rules")
     source_rules: dict[str, tuple[DocTypeRule, ...]] = {}
     if isinstance(raw_source_rules, dict):
-        for source_name, raw_rules in cast(
-            "dict[str, object]", raw_source_rules
-        ).items():
+        for source_name, raw_rules in cast("dict[str, object]", raw_source_rules).items():
             source_name_str = str(source_name)
-            parsed = _parse_rule_list(
-                raw_rules, valid_types, f"source_rules['{source_name_str}']"
-            )
+            parsed = _parse_rule_list(raw_rules, valid_types, f"source_rules['{source_name_str}']")
             source_rules[source_name_str] = parsed
             if known_source_names is not None and source_name_str not in known_source_names:
                 logger.warning(
@@ -449,9 +443,7 @@ def _pattern_matches(file_path: str, pattern: str) -> bool:
     return False
 
 
-def classify_doc_type(
-    file_path: str, source_name: str, config: DocTypesConfig
-) -> str:
+def classify_doc_type(file_path: str, source_name: str, config: DocTypesConfig) -> str:
     """Return the type for *file_path* under *source_name*.
 
     Per-source rules are evaluated first, then ``global_rules``; the first

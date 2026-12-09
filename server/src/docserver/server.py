@@ -106,6 +106,7 @@ def _probe_chat_model(chat_model: str) -> None:
             extra={"event": "chat_model_probe_ok", "model": chat_model},
         )
 
+
 # ---- Chat prompt building (pure functions, testable) -------------------------
 
 CHAT_SYSTEM_INSTRUCTIONS = (
@@ -293,10 +294,7 @@ def _compact_old_tool_results(messages: list[MessageParam]) -> None:
     Mutates the messages list in-place.
     """
     # Find user messages containing tool_result lists (not plain text user messages)
-    tool_msg_indices = [
-        i for i, m in enumerate(messages)
-        if isinstance(m.get("content"), list)
-    ]
+    tool_msg_indices = [i for i, m in enumerate(messages) if isinstance(m.get("content"), list)]
     # Compact all except the most recent tool_result message
     for idx in tool_msg_indices[:-1]:
         content = messages[idx]["content"]
@@ -308,7 +306,8 @@ def _compact_old_tool_results(messages: list[MessageParam]) -> None:
 
 
 def _merge_exclude_types(
-    model_supplied: object, request_excludes: list[str] | None,
+    model_supplied: object,
+    request_excludes: list[str] | None,
 ) -> list[str] | None:
     """Union the model's exclude_types (if any) with the request-level policy.
 
@@ -378,7 +377,8 @@ def _execute_chat_tool(
             created_before=str(tool_input.get("created_before", "")) or None,
             limit=_safe_int(tool_input.get("limit"), default=20, lo=1, hi=20),
             exclude_types=_merge_exclude_types(
-                tool_input.get("exclude_types"), request_exclude_types,
+                tool_input.get("exclude_types"),
+                request_exclude_types,
             ),
         )
         if not docs:
@@ -402,7 +402,10 @@ def _execute_chat_tool(
             return f"Document '{doc_id}' not found."
         result = json.dumps(doc, indent=2, default=str)
         if len(result) > _GET_DOC_MAX:
-            result = result[:_GET_DOC_MAX] + "\n\n... [truncated — use search_docs for specific sections]"
+            result = (
+                result[:_GET_DOC_MAX]
+                + "\n\n... [truncated — use search_docs for specific sections]"
+            )
         return result
 
     if tool_name == "list_sources":
@@ -421,13 +424,15 @@ def _execute_chat_tool(
         enriched: list[dict[str, str | None]] = []
         for bm in bookmarks:
             doc = kb.get_document(bm["doc_id"])
-            enriched.append({
-                "doc_id": bm["doc_id"],
-                "bookmarked_at": bm["created_at"],
-                "title": str(doc.get("title", "")) if doc else None,
-                "source": str(doc.get("source", "")) if doc else None,
-                "file_path": str(doc.get("file_path", "")) if doc else None,
-            })
+            enriched.append(
+                {
+                    "doc_id": bm["doc_id"],
+                    "bookmarked_at": bm["created_at"],
+                    "title": str(doc.get("title", "")) if doc else None,
+                    "source": str(doc.get("source", "")) if doc else None,
+                    "file_path": str(doc.get("file_path", "")) if doc else None,
+                }
+            )
         return json.dumps(enriched, default=str)
 
     return f"Unknown tool: {tool_name}"
@@ -490,6 +495,7 @@ def _invalidate_inventory_cache() -> None:
     global _inventory_cache
     with _inventory_cache_lock:
         _inventory_cache = None
+
 
 # Single shared Anthropic client. The SDK's underlying httpx client holds a
 # connection pool; creating a new instance per request leaks sockets and
@@ -1115,7 +1121,10 @@ def create_mcp(config: Config) -> FastMCP:
                         tool_call_count += 1
                         logger.info(
                             "Chat tool call: %s(%r) -> %d chars (%dms)",
-                            block.name, tool_input, len(result_text), tool_duration_ms,
+                            block.name,
+                            tool_input,
+                            len(result_text),
+                            tool_duration_ms,
                             extra={
                                 "event": "chat_tool_call",
                                 "tool": block.name,
@@ -1123,11 +1132,13 @@ def create_mcp(config: Config) -> FastMCP:
                                 "result_len": len(result_text),
                             },
                         )
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": result_text,
-                        })
+                        tool_results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": block.id,
+                                "content": result_text,
+                            }
+                        )
 
                 if not tool_results:
                     break
@@ -1151,9 +1162,7 @@ def create_mcp(config: Config) -> FastMCP:
 
             # Persist conversation
             conversations = _get_conversations()
-            chat_messages = [
-                h for h in req.history if h.get("role") in ("user", "assistant")
-            ]
+            chat_messages = [h for h in req.history if h.get("role") in ("user", "assistant")]
             chat_messages.append({"role": "user", "content": req.user_message})
             chat_messages.append({"role": "assistant", "content": reply})
 
@@ -1184,7 +1193,9 @@ def create_mcp(config: Config) -> FastMCP:
 
         except anthropic.RateLimitError:
             logger.warning("Anthropic rate limit hit in chat.", extra={"event": "chat_rate_limit"})
-            return _cors_json({"error": "Rate limit reached — please wait a moment and try again."}, 429)
+            return _cors_json(
+                {"error": "Rate limit reached — please wait a moment and try again."}, 429
+            )
         except (anthropic.NotFoundError, anthropic.BadRequestError) as exc:
             logger.exception("Anthropic config error in chat.")
             return _cors_json({"error": f"AI service config error: {exc.message}"}, 500)
@@ -1271,7 +1282,9 @@ def create_mcp(config: Config) -> FastMCP:
                             tool_input = block.input if isinstance(block.input, dict) else {}
 
                             yield ServerSentEvent(
-                                data=json.dumps({"index": call_index, "tool": block.name, "input": tool_input}),
+                                data=json.dumps(
+                                    {"index": call_index, "tool": block.name, "input": tool_input}
+                                ),
                                 event="tool_call",
                             )
 
@@ -1286,7 +1299,10 @@ def create_mcp(config: Config) -> FastMCP:
                             tool_duration_ms = int((time.monotonic() - tool_t0) * 1000)
                             logger.info(
                                 "Chat tool call: %s(%r) -> %d chars (%dms)",
-                                block.name, tool_input, len(result_text), tool_duration_ms,
+                                block.name,
+                                tool_input,
+                                len(result_text),
+                                tool_duration_ms,
                                 extra={
                                     "event": "chat_tool_call",
                                     "tool": block.name,
@@ -1297,16 +1313,20 @@ def create_mcp(config: Config) -> FastMCP:
                             summary = _tool_result_summary(block.name, result_text)
 
                             yield ServerSentEvent(
-                                data=json.dumps({"index": call_index, "tool": block.name, "summary": summary}),
+                                data=json.dumps(
+                                    {"index": call_index, "tool": block.name, "summary": summary}
+                                ),
                                 event="tool_result",
                             )
                             call_index += 1
 
-                            tool_results.append({
-                                "type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": result_text,
-                            })
+                            tool_results.append(
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": block.id,
+                                    "content": result_text,
+                                }
+                            )
 
                     if not tool_results:
                         break
@@ -1336,9 +1356,7 @@ def create_mcp(config: Config) -> FastMCP:
 
                 # Persist conversation
                 conversations = _get_conversations()
-                chat_messages = [
-                    h for h in req.history if h.get("role") in ("user", "assistant")
-                ]
+                chat_messages = [h for h in req.history if h.get("role") in ("user", "assistant")]
                 chat_messages.append({"role": "user", "content": req.user_message})
                 chat_messages.append({"role": "assistant", "content": reply})
 
@@ -1371,9 +1389,13 @@ def create_mcp(config: Config) -> FastMCP:
                 )
 
             except anthropic.RateLimitError:
-                logger.warning("Anthropic rate limit hit in chat stream.", extra={"event": "chat_rate_limit"})
+                logger.warning(
+                    "Anthropic rate limit hit in chat stream.", extra={"event": "chat_rate_limit"}
+                )
                 yield ServerSentEvent(
-                    data=json.dumps({"error": "Rate limit reached — please wait a moment and try again."}),
+                    data=json.dumps(
+                        {"error": "Rate limit reached — please wait a moment and try again."}
+                    ),
                     event="error",
                 )
             except (anthropic.NotFoundError, anthropic.BadRequestError) as exc:
@@ -1457,18 +1479,20 @@ def create_mcp(config: Config) -> FastMCP:
             enriched: list[dict[str, Scalar]] = []
             for bm in bookmarks:
                 doc = kb.get_document(bm["doc_id"])
-                enriched.append({
-                    "doc_id": bm["doc_id"],
-                    "user_id": bm["user_id"],
-                    "bookmarked_at": bm["created_at"],
-                    "title": doc.get("title") if doc else None,
-                    "source": doc.get("source") if doc else None,
-                    "file_path": doc.get("file_path") if doc else None,
-                    "created_at": doc.get("created_at") if doc else None,
-                    "modified_at": doc.get("modified_at") if doc else None,
-                    "size_bytes": doc.get("size_bytes") if doc else None,
-                    "type": doc.get("type") if doc else None,
-                })
+                enriched.append(
+                    {
+                        "doc_id": bm["doc_id"],
+                        "user_id": bm["user_id"],
+                        "bookmarked_at": bm["created_at"],
+                        "title": doc.get("title") if doc else None,
+                        "source": doc.get("source") if doc else None,
+                        "file_path": doc.get("file_path") if doc else None,
+                        "created_at": doc.get("created_at") if doc else None,
+                        "modified_at": doc.get("modified_at") if doc else None,
+                        "size_bytes": doc.get("size_bytes") if doc else None,
+                        "type": doc.get("type") if doc else None,
+                    }
+                )
             return _cors_json(enriched)
         except Exception:
             logger.exception("API list bookmarks failed.")
@@ -1744,13 +1768,15 @@ def create_mcp(config: Config) -> FastMCP:
         enriched: list[dict[str, str | None]] = []
         for bm in bookmarks:
             doc = kb.get_document(bm["doc_id"])
-            enriched.append({
-                "doc_id": bm["doc_id"],
-                "bookmarked_at": bm["created_at"],
-                "title": str(doc.get("title", "")) if doc else None,
-                "source": str(doc.get("source", "")) if doc else None,
-                "file_path": str(doc.get("file_path", "")) if doc else None,
-            })
+            enriched.append(
+                {
+                    "doc_id": bm["doc_id"],
+                    "bookmarked_at": bm["created_at"],
+                    "title": str(doc.get("title", "")) if doc else None,
+                    "source": str(doc.get("source", "")) if doc else None,
+                    "file_path": str(doc.get("file_path", "")) if doc else None,
+                }
+            )
         return json.dumps(enriched, indent=2, default=str)
 
     return server
@@ -1781,9 +1807,7 @@ def init_app(config: Config | None = None) -> FastMCP:
         "DOCSERVER_DOCUMENT_TYPES_CONFIG", "/config/document-types.yml"
     )
     known_source_names = {s.name for s in config.sources}
-    doc_types_config = load_doc_types_config(
-        doc_types_path, known_source_names=known_source_names
-    )
+    doc_types_config = load_doc_types_config(doc_types_path, known_source_names=known_source_names)
     _kb.backfill_types_if_needed(doc_types_config, doc_types_path)
 
     _ingester = Ingester(config, _kb, doc_types_config=doc_types_config)

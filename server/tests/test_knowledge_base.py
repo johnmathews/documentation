@@ -436,9 +436,7 @@ def test_meta_table_exists(kb):
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             ("doc_types_hash", "abc123"),
         )
-        row = conn.execute(
-            "SELECT value FROM meta WHERE key = ?", ("doc_types_hash",)
-        ).fetchone()
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", ("doc_types_hash",)).fetchone()
     assert row is not None
     assert row[0] == "abc123"
 
@@ -547,10 +545,14 @@ def test_get_source_files_returns_only_parents(kb):
 
 def test_get_source_files_filters_by_source(kb):
     kb.upsert_document(
-        "a:one.md", "", {"source": "a", "file_path": "one.md", "is_chunk": False},
+        "a:one.md",
+        "",
+        {"source": "a", "file_path": "one.md", "is_chunk": False},
     )
     kb.upsert_document(
-        "a:two.md", "", {"source": "a", "file_path": "two.md", "is_chunk": False},
+        "a:two.md",
+        "",
+        {"source": "a", "file_path": "two.md", "is_chunk": False},
     )
     kb.upsert_document(
         "b:three.md",
@@ -571,10 +573,14 @@ def test_get_source_files_filters_by_source(kb):
 def test_get_source_files_ordered_by_file_path(kb):
     # Insert out of order; result should be sorted alphabetically by file_path.
     kb.upsert_document(
-        "src:zeta.md", "", {"source": "src", "file_path": "zeta.md", "is_chunk": False},
+        "src:zeta.md",
+        "",
+        {"source": "src", "file_path": "zeta.md", "is_chunk": False},
     )
     kb.upsert_document(
-        "src:alpha.md", "", {"source": "src", "file_path": "alpha.md", "is_chunk": False},
+        "src:alpha.md",
+        "",
+        {"source": "src", "file_path": "alpha.md", "is_chunk": False},
     )
     kb.upsert_document(
         "src:docs/nested.md",
@@ -715,7 +721,13 @@ def test_get_indexed_content_hashes(kb):
     kb.upsert_document(
         "src:a.md#chunk0",
         "content",
-        {"source": "src", "file_path": "a.md", "chunk_index": 0, "is_chunk": True, "content_hash": ""},
+        {
+            "source": "src",
+            "file_path": "a.md",
+            "chunk_index": 0,
+            "is_chunk": True,
+            "content_hash": "",
+        },
     )
     kb.upsert_document(
         "src:b.md",
@@ -738,10 +750,14 @@ def test_get_indexed_content_hashes_empty_source(kb):
 def test_get_indexed_content_hashes_ignores_other_sources(kb):
     """Should only return hashes for the requested source."""
     kb.upsert_document(
-        "a:doc.md", "", {"source": "a", "file_path": "doc.md", "is_chunk": False, "content_hash": "aaa"}
+        "a:doc.md",
+        "",
+        {"source": "a", "file_path": "doc.md", "is_chunk": False, "content_hash": "aaa"},
     )
     kb.upsert_document(
-        "b:doc.md", "", {"source": "b", "file_path": "doc.md", "is_chunk": False, "content_hash": "bbb"}
+        "b:doc.md",
+        "",
+        {"source": "b", "file_path": "doc.md", "is_chunk": False, "content_hash": "bbb"},
     )
     hashes = kb.get_indexed_content_hashes("a")
     assert "a:doc.md" in hashes
@@ -1003,7 +1019,12 @@ def test_get_document_tree_runbooks_category(kb):
     kb.upsert_document(
         "nanoclaw:docs/readme.md",
         "",
-        {"source": "nanoclaw", "file_path": "docs/readme.md", "title": "README", "is_chunk": False},
+        {
+            "source": "nanoclaw",
+            "file_path": "docs/readme.md",
+            "title": "README",
+            "is_chunk": False,
+        },
     )
 
     tree = kb.get_document_tree()
@@ -1212,13 +1233,15 @@ def test_upsert_documents_batch_replaces_existing(kb):
         {"source": "src", "file_path": "readme.md", "title": "Old", "is_chunk": False},
     )
 
-    kb.upsert_documents_batch([
-        (
-            "src:readme.md",
-            "New content",
-            {"source": "src", "file_path": "readme.md", "title": "New", "is_chunk": False},
-        ),
-    ])
+    kb.upsert_documents_batch(
+        [
+            (
+                "src:readme.md",
+                "New content",
+                {"source": "src", "file_path": "readme.md", "title": "New", "is_chunk": False},
+            ),
+        ]
+    )
 
     doc = kb.get_document("src:readme.md")
     assert doc["title"] == "New"
@@ -1354,14 +1377,24 @@ def test_delete_source_propagates_to_fts(kb):
     kb.upsert_document(
         "alpha:doc.md#chunk0",
         "Unique zxqwerty content.",
-        {"source": "alpha", "file_path": "doc.md", "title": "Doc",
-         "chunk_index": 0, "is_chunk": True},
+        {
+            "source": "alpha",
+            "file_path": "doc.md",
+            "title": "Doc",
+            "chunk_index": 0,
+            "is_chunk": True,
+        },
     )
     kb.upsert_document(
         "beta:doc.md#chunk0",
         "Unique zxqwerty content.",
-        {"source": "beta", "file_path": "doc.md", "title": "Doc",
-         "chunk_index": 0, "is_chunk": True},
+        {
+            "source": "beta",
+            "file_path": "doc.md",
+            "title": "Doc",
+            "chunk_index": 0,
+            "is_chunk": True,
+        },
     )
 
     kb.delete_source_documents("alpha")
@@ -1378,13 +1411,19 @@ def test_fts_backfill_on_existing_db(tmp_path):
     kb1.upsert_document(
         "src:doc.md#chunk0",
         "Unique zxqwerty token in the chunk body.",
-        {"source": "src", "file_path": "doc.md", "title": "Doc",
-         "chunk_index": 0, "is_chunk": True},
+        {
+            "source": "src",
+            "file_path": "doc.md",
+            "title": "Doc",
+            "chunk_index": 0,
+            "is_chunk": True,
+        },
     )
     kb1.close()
 
     # Wipe FTS to simulate a pre-FTS database, then re-init.
     import sqlite3
+
     with sqlite3.connect(str(kb_dir / "documents.db")) as conn:
         _ = conn.execute("DELETE FROM chunks_fts")
 
@@ -1410,9 +1449,9 @@ def test_rrf_fuse_math():
     fused = KnowledgeBase._rrf_fuse([a, b], k=60)
 
     expected = {
-        "x": 1 / 61,                   # rank 1 in a only
-        "y": 1 / 61 + 1 / 62,          # rank 1 in b, rank 2 in a
-        "z": 1 / 62,                   # rank 2 in b only
+        "x": 1 / 61,  # rank 1 in a only
+        "y": 1 / 61 + 1 / 62,  # rank 1 in b, rank 2 in a
+        "z": 1 / 62,  # rank 2 in b only
     }
     got = dict(fused)
     for doc_id, score in expected.items():
@@ -1434,32 +1473,50 @@ def test_search_documents_strava_reproduction(kb):
     kb.upsert_document(
         "journal:CLAUDE.md",
         "",
-        {"source": "journal", "file_path": "CLAUDE.md",
-         "title": "Journal Webapp", "is_chunk": False},
+        {
+            "source": "journal",
+            "file_path": "CLAUDE.md",
+            "title": "Journal Webapp",
+            "is_chunk": False,
+        },
     )
     kb.upsert_document(
         "journal:CLAUDE.md#chunk0",
         "Vue 3 frontend for the Journal Analysis Tool. Displays journal "
         "entries, enables OCR correction, and will include dashboards.",
-        {"source": "journal", "file_path": "CLAUDE.md",
-         "title": "Journal Webapp", "chunk_index": 0, "total_chunks": 1,
-         "is_chunk": True},
+        {
+            "source": "journal",
+            "file_path": "CLAUDE.md",
+            "title": "Journal Webapp",
+            "chunk_index": 0,
+            "total_chunks": 1,
+            "is_chunk": True,
+        },
     )
     # Real answer: a journal entry that literally mentions Strava.
     kb.upsert_document(
         "journal:journal/strava-import.md",
         "",
-        {"source": "journal", "file_path": "journal/strava-import.md",
-         "title": "Strava import", "is_chunk": False},
+        {
+            "source": "journal",
+            "file_path": "journal/strava-import.md",
+            "title": "Strava import",
+            "is_chunk": False,
+        },
     )
     kb.upsert_document(
         "journal:journal/strava-import.md#chunk0",
         "Imported a Strava activity for the morning cycling commute. The "
         "OAuth refresh flow is now wired up and the activity stream "
         "deduplicates against existing rides.",
-        {"source": "journal", "file_path": "journal/strava-import.md",
-         "title": "Strava import", "chunk_index": 0, "total_chunks": 1,
-         "is_chunk": True},
+        {
+            "source": "journal",
+            "file_path": "journal/strava-import.md",
+            "title": "Strava import",
+            "chunk_index": 0,
+            "total_chunks": 1,
+            "is_chunk": True,
+        },
     )
 
     results = kb.search_documents("strava", source_filter="journal")

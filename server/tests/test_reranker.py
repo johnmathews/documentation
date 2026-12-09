@@ -47,7 +47,8 @@ class TestRerank:
         assert len(result) == 3
 
     def test_score_field_replaced_with_logit(
-        self, reranker_model: OnnxCrossEncoder,
+        self,
+        reranker_model: OnnxCrossEncoder,
     ) -> None:
         """Each returned candidate's score is a cross-encoder logit (float)."""
         candidates = [
@@ -66,7 +67,9 @@ class TestRerank:
     def test_failure_returns_l1_unchanged(self) -> None:
         """If the reranker raises, rerank() falls back to L1[:top_k]."""
         candidates = [_candidate("a", "x"), _candidate("b", "y"), _candidate("c", "z")]
-        with patch("docserver.reranker.OnnxCrossEncoder._rerank", side_effect=RuntimeError("boom")):
+        with patch(
+            "docserver.reranker.OnnxCrossEncoder._rerank", side_effect=RuntimeError("boom")
+        ):
             result = rerank("query", candidates, top_k=2)
         assert [c["doc_id"] for c in result] == ["a", "b"]
 

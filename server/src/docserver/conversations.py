@@ -95,8 +95,7 @@ class ConversationStore:
                 """
             )
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_conv_updated "
-                "ON conversations(updated_at DESC)"
+                "CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at DESC)"
             )
 
     def create(

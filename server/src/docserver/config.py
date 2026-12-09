@@ -107,6 +107,30 @@ class Config:
     # worker can share the database safely.
     chroma_host: str | None = None
     chroma_port: int = 8000
+    # Limits on one ingestion worker run, enforced by IngesterSupervisor.
+    # ``ingest_timeout_seconds`` caps total run time; ``ingest_stall_seconds``
+    # kills a worker that prints no output line for that long. 0 disables a
+    # limit. The total stays at 600 s while the reindex MCP tool still waits
+    # for the cycle; a first load on CPU embedding can need far more, so
+    # production raises it through DOCSERVER_INGEST_TIMEOUT.
+    ingest_timeout_seconds: float = 600
+    ingest_stall_seconds: float = 300
+
+
+def _ingest_limit(env_var: str, yaml_key: str, raw: dict[str, object], default: float) -> float:
+    """Read a non-negative ingestion limit in seconds: env var, then YAML, then default."""
+    env_value = os.environ.get(env_var)
+    if env_value is not None:
+        source, value = env_var, env_value
+    else:
+        source, value = f"{yaml_key} (YAML)", str(raw.get(yaml_key, default))
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise ValueError(f"{source} must be a number of seconds, got {value!r}") from None
+    if seconds < 0:
+        raise ValueError(f"{source} must be >= 0 (0 disables the limit), got {value!r}")
+    return seconds
 
 
 def _parse_sources(raw: list[dict[str, object]]) -> list[RepoSource]:
@@ -181,6 +205,8 @@ def load_config(path: str | None = None) -> Config:
       - DOCSERVER_POLL_INTERVAL
       - DOCSERVER_HOST
       - DOCSERVER_PORT
+      - DOCSERVER_INGEST_TIMEOUT (YAML ``ingest_timeout``)
+      - DOCSERVER_INGEST_STALL_TIMEOUT (YAML ``ingest_stall_timeout``)
     """
     if path is None:
         path = os.environ.get("DOCSERVER_CONFIG", "/config/sources.yaml")
@@ -256,6 +282,13 @@ def load_config(path: str | None = None) -> Config:
         )
     )
 
+    ingest_timeout_seconds = _ingest_limit(
+        "DOCSERVER_INGEST_TIMEOUT", "ingest_timeout", raw, Config.ingest_timeout_seconds
+    )
+    ingest_stall_seconds = _ingest_limit(
+        "DOCSERVER_INGEST_STALL_TIMEOUT", "ingest_stall_timeout", raw, Config.ingest_stall_seconds
+    )
+
     return Config(
         sources=sources,
         data_dir=data_dir,
@@ -265,6 +298,8 @@ def load_config(path: str | None = None) -> Config:
         server_port=server_port,
         chroma_host=chroma_host,
         chroma_port=chroma_port,
+        ingest_timeout_seconds=ingest_timeout_seconds,
+        ingest_stall_seconds=ingest_stall_seconds,
     )
 
 

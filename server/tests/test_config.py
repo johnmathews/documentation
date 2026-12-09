@@ -394,3 +394,54 @@ class TestExpandEnvVars:
             config = load_config(f.name)
         os.unlink(f.name)
         assert config.sources[0].path == "https://tok_abc@github.com/user/repo.git"
+
+
+# ---------------------------------------------------------------------------
+# Ingestion limits (F13): total timeout and stall timeout for the worker.
+# ---------------------------------------------------------------------------
+
+
+def test_ingest_timeouts_defaults(monkeypatch):
+    monkeypatch.delenv("DOCSERVER_INGEST_TIMEOUT", raising=False)
+    monkeypatch.delenv("DOCSERVER_INGEST_STALL_TIMEOUT", raising=False)
+    config = load_config("/nonexistent/path.yaml")
+    assert config.ingest_timeout_seconds == 600
+    assert config.ingest_stall_seconds == 300
+    assert Config(sources=[]).ingest_timeout_seconds == 600
+    assert Config(sources=[]).ingest_stall_seconds == 300
+
+
+def test_ingest_timeouts_env_and_yaml(monkeypatch):
+    monkeypatch.delenv("DOCSERVER_INGEST_TIMEOUT", raising=False)
+    monkeypatch.delenv("DOCSERVER_INGEST_STALL_TIMEOUT", raising=False)
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
+        yaml.safe_dump({"ingest_timeout": 1200, "ingest_stall_timeout": 90}, fh)
+        path = fh.name
+    try:
+        from_yaml = load_config(path)
+        assert from_yaml.ingest_timeout_seconds == 1200
+        assert from_yaml.ingest_stall_seconds == 90
+
+        monkeypatch.setenv("DOCSERVER_INGEST_TIMEOUT", "3600")
+        monkeypatch.setenv("DOCSERVER_INGEST_STALL_TIMEOUT", "0")
+        from_env = load_config(path)
+        assert from_env.ingest_timeout_seconds == 3600
+        assert from_env.ingest_stall_seconds == 0
+    finally:
+        os.unlink(path)
+
+
+@pytest.mark.parametrize(
+    ("var", "value"),
+    [
+        ("DOCSERVER_INGEST_TIMEOUT", "-1"),
+        ("DOCSERVER_INGEST_STALL_TIMEOUT", "-5"),
+        ("DOCSERVER_INGEST_TIMEOUT", "ten minutes"),
+    ],
+)
+def test_ingest_timeouts_reject_negative(monkeypatch, var, value):
+    monkeypatch.delenv("DOCSERVER_INGEST_TIMEOUT", raising=False)
+    monkeypatch.delenv("DOCSERVER_INGEST_STALL_TIMEOUT", raising=False)
+    monkeypatch.setenv(var, value)
+    with pytest.raises(ValueError, match=var):
+        load_config("/nonexistent/path.yaml")

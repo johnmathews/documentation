@@ -17,8 +17,10 @@ sidecar; the supervisor's job is purely:
      operator sees a single coherent log.
   3. Parse the worker's final ``ingestion_cycle_complete`` JSON line into
      ``self._last_ingestion`` so ``/health`` can surface it.
-  4. Enforce a hard timeout so a runaway worker is killed rather than
-     pinning resources forever.
+  4. Enforce two limits so a runaway or wedged worker is killed rather
+     than pinning resources forever: a total run time, and a stall limit
+     (no output line for N seconds). Both come from ``Config`` and 0
+     disables either.
   5. Refuse a concurrent cycle (one worker at a time per supervisor).
 """
 
@@ -31,6 +33,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -55,7 +58,17 @@ class IngestionAlreadyRunning(RuntimeError):
 
 
 class IngestionTimeout(RuntimeError):
-    """Raised when the worker exceeds the supervisor's hard timeout."""
+    """Raised when the supervisor kills the worker for exceeding a limit.
+
+    ``kind`` is ``"total"`` (ran longer than the total timeout) or
+    ``"stall"`` (printed no output line for the stall limit).
+    """
+
+    def __init__(self, message: str, *, kind: str = "total") -> None:
+        super().__init__(message)
+        self.kind = kind
+        # The killed worker's exit code, set once it has been reaped.
+        self.exit_code: int | None = None
 
 
 class IngesterSupervisor:
@@ -66,12 +79,17 @@ class IngesterSupervisor:
         config: Config,
         *,
         worker_module: str = "docserver.ingestion_worker",
-        timeout_seconds: float = 600.0,
+        timeout_seconds: float | None = None,
+        stall_seconds: float | None = None,
         on_cycle_success: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self._worker_module = worker_module
-        self._timeout = timeout_seconds
+        # None means "take it from config". 0 disables the limit.
+        self._timeout = (
+            config.ingest_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
+        self._stall = config.ingest_stall_seconds if stall_seconds is None else stall_seconds
         self._on_cycle_success = on_cycle_success
         self._scheduler = BackgroundScheduler()
         self._proc_lock = threading.Lock()
@@ -140,13 +158,9 @@ class IngesterSupervisor:
             )
             return
 
+        self._log_start(mode, interval=interval, immediate=immediate)
+
         if mode == "once":
-            logger.info(
-                "Starting ingestion supervisor (one-shot: single boot cycle, "
-                "no recurring poll; timeout=%.0fs).",
-                self._timeout,
-                extra={"event": "supervisor_start", "interval": 0},
-            )
             _ = self._scheduler.add_job(
                 self._run_cycle_safe,
                 trigger="date",
@@ -158,13 +172,6 @@ class IngesterSupervisor:
             return
 
         # mode == "interval"
-        logger.info(
-            "Starting ingestion supervisor (interval=%ds, immediate=%s, timeout=%.0fs).",
-            interval,
-            immediate,
-            self._timeout,
-            extra={"event": "supervisor_start", "interval": interval},
-        )
         job_kwargs: dict[str, object] = {
             "trigger": "interval",
             "seconds": interval,
@@ -175,6 +182,27 @@ class IngesterSupervisor:
             job_kwargs["next_run_time"] = datetime.now(UTC)
         _ = self._scheduler.add_job(self._run_cycle_safe, **job_kwargs)
         self._scheduler.start()
+
+    def _log_start(self, mode: str, *, interval: int, immediate: bool) -> None:
+        """Log ``supervisor_start`` with the schedule and both worker limits."""
+        limits = f"timeout={self._timeout:g}s, stall={self._stall:g}s (0 = off)"
+        if mode == "once":
+            message = "Starting ingestion supervisor (one-shot: single boot cycle, no recurring poll; %s)."
+            args: tuple[object, ...] = (limits,)
+            interval = 0
+        else:
+            message = "Starting ingestion supervisor (interval=%ds, immediate=%s, %s)."
+            args = (interval, immediate, limits)
+        logger.info(
+            message,
+            *args,
+            extra={
+                "event": "supervisor_start",
+                "interval": interval,
+                "timeout_s": self._timeout,
+                "stall_s": self._stall,
+            },
+        )
 
     def stop(self, *, terminate_timeout: float = 30.0) -> None:
         """Cancel future cycles and stop any running worker."""
@@ -215,14 +243,23 @@ class IngesterSupervisor:
         ``self._last_ingestion`` for ``/health``.
 
         Raises ``IngestionAlreadyRunning`` if another cycle is in flight,
-        and ``IngestionTimeout`` if the worker exceeds the configured
-        timeout. Other crashes return ``None`` and set ``_last_failure``.
+        and ``IngestionTimeout`` if the worker exceeds the total timeout or
+        stalls; the timeout is recorded in ``_last_failure`` first, so
+        ``/health`` shows it. Other crashes return ``None`` and set
+        ``_last_failure``.
         """
         argv = list(self._build_worker_argv(sources=sources, force=force))
         with self._progress_lock:
             self._current_progress = {"phase": "starting"}
         try:
-            rc, payload = self._spawn_and_stream(argv, timeout=self._timeout)
+            rc, payload = self._spawn_and_stream(argv, timeout=self._timeout, stall=self._stall)
+        except IngestionTimeout as exc:
+            self._last_failure = {
+                "completed_at": datetime.now(UTC).isoformat(),
+                "exit_code": str(exc.exit_code),
+                "reason": str(exc),
+            }
+            raise
         finally:
             with self._progress_lock:
                 self._current_progress = None
@@ -318,7 +355,7 @@ class IngesterSupervisor:
         return argv
 
     def _spawn_and_stream(
-        self, argv: list[str], *, timeout: float
+        self, argv: list[str], *, timeout: float, stall: float = 0
     ) -> tuple[int, dict[str, object] | None]:
         """Spawn the worker, stream its output, return (exit_code, payload).
 
@@ -327,10 +364,12 @@ class IngesterSupervisor:
         "metrics": <cycle-level>}``. ``None`` means the worker did not emit
         a parseable final line (treated as failure by callers).
 
-        Enforces the timeout via a watchdog thread that SIGKILLs the worker
-        once the deadline passes. The main thread iterates the worker's
-        stdout, so as long as the kernel closes the pipe on process death,
-        the read loop exits naturally after the kill.
+        A watchdog thread ticks and SIGKILLs the worker when it has run
+        longer than ``timeout`` seconds in total, or has printed no output
+        line for ``stall`` seconds. Either limit is off when 0. The main
+        thread iterates the worker's stdout, so as long as the kernel closes
+        the pipe on process death, the read loop exits naturally after the
+        kill.
         """
         env = self._worker_env()
 
@@ -347,26 +386,56 @@ class IngesterSupervisor:
             )
             self._current_proc = proc
 
-        # ``stop_event`` lets us cancel the watchdog the instant the worker
-        # exits, so a healthy quick cycle does not pay the timeout cost.
-        timed_out = threading.Event()
+        # ``stop_event`` ends the watchdog the instant the worker exits, so a
+        # healthy quick cycle does not wait for a tick.
         stop_event = threading.Event()
+        started = time.monotonic()
+        # Monotonic time of the last stdout line; written by this thread's
+        # read loop, read by the watchdog. A float store is atomic under the GIL.
+        last_output = [started]
+        killed: list[IngestionTimeout] = []
 
-        def _killer() -> None:
-            # stop_event.wait returns True on early signal, False on timeout.
-            # We only kill when the timeout fires AND the process is still
-            # running.
-            if not stop_event.wait(timeout) and proc.poll() is None:
-                timed_out.set()
+        def _watchdog() -> None:
+            limits = [x for x in (timeout, stall) if x > 0]
+            tick = max(0.05, min([1.0, *(x / 10 for x in limits)]))
+            while not stop_event.wait(tick):
+                if proc.poll() is not None:
+                    return
+                now = time.monotonic()
+                if timeout > 0 and now - started >= timeout:
+                    killed.append(
+                        IngestionTimeout(
+                            f"worker exceeded the {timeout:g}s total timeout and was killed",
+                            kind="total",
+                        )
+                    )
+                elif stall > 0 and now - last_output[0] >= stall:
+                    killed.append(
+                        IngestionTimeout(
+                            f"worker stalled: no output for {stall:g}s; killed",
+                            kind="stall",
+                        )
+                    )
+                    logger.error(
+                        "Ingestion worker printed nothing for %gs; killing it.",
+                        stall,
+                        extra={"event": "ingest_stalled", "stall_s": stall},
+                    )
+                else:
+                    continue
                 proc.kill()
+                return
 
-        watchdog = threading.Thread(target=_killer, daemon=True)
-        watchdog.start()
+        watchdog: threading.Thread | None = None
+        if timeout > 0 or stall > 0:
+            watchdog = threading.Thread(target=_watchdog, daemon=True)
+            watchdog.start()
 
         metrics_payload: dict[str, object] | None = None
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
+                last_output[0] = time.monotonic()
                 # Pass through to the container's stdout so all worker logs
                 # appear in `docker logs` alongside the server's own.
                 sys.stdout.write(line)
@@ -387,13 +456,16 @@ class IngesterSupervisor:
             rc = proc.wait()
         finally:
             stop_event.set()
-            watchdog.join(timeout=1.0)
+            if watchdog is not None:
+                watchdog.join(timeout=1.0)
             with self._proc_lock:
                 if self._current_proc is proc:
                     self._current_proc = None
 
-        if timed_out.is_set():
-            raise IngestionTimeout(f"worker exceeded {timeout:.0f}s and was killed")
+        if killed:
+            exc = killed[0]
+            exc.exit_code = rc
+            raise exc
 
         return rc, metrics_payload
 

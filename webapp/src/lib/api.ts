@@ -340,26 +340,6 @@ export interface ChatResponse {
  conversation_id: string;
 }
 
-export async function sendChat(
- message: string,
- docId?: string,
- history?: ChatMessage[],
- pageContext?: PageContext,
- conversationId?: string,
-): Promise<ChatResponse> {
- const body: Record<string, unknown> = { message };
- if (docId) body.doc_id = docId;
- if (pageContext) body.page_context = pageContext;
- if (history?.length) body.history = history;
- if (conversationId) body.conversation_id = conversationId;
-
- return apiFetch<ChatResponse>("/api/chat", {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(body),
- });
-}
-
 // ---- Streaming chat (SSE) ----
 
 export interface StreamCallbacks {

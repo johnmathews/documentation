@@ -262,3 +262,128 @@ global_rules:
     # are not merged in.
     assert config.global_rules == (DocTypeRule(pattern="**/*.log", type="not-docs"),)
     assert classify_doc_type("journal/x.md", "src", config) == "documentation"
+
+
+# ---------------------------------------------------------------------------
+# Contract C3: doc-types path resolution (W3; findings F10, F15)
+#
+# The new functions are reached through the module so that, before they exist,
+# each test fails on its own instead of breaking the whole module's import.
+# ---------------------------------------------------------------------------
+
+_MINIMAL_YAML = "types: [documentation, journal]\nfallback_type: journal\n"
+
+
+def _events(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [str(getattr(rec, "event", "")) for rec in caplog.records]
+
+
+def test_resolve_doc_types_path_returns_existing_file(tmp_path: Path) -> None:
+    import docserver.config as config_module
+
+    path = _write(tmp_path / "document-types.yml", _MINIMAL_YAML)
+    assert config_module.resolve_doc_types_path(path) == path
+
+
+def test_resolve_doc_types_path_directory_returns_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Docker creates a directory when a bind-mounted file is missing (F10)."""
+    import docserver.config as config_module
+
+    directory = tmp_path / "document-types.yml"
+    directory.mkdir()
+    with caplog.at_level("WARNING"):
+        assert config_module.resolve_doc_types_path(str(directory)) is None
+    assert "doc_types_config_is_directory" in _events(caplog)
+
+
+def test_resolve_doc_types_path_falls_back_to_yaml_sibling(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import docserver.config as config_module
+
+    sibling = _write(tmp_path / "document-types.yaml", _MINIMAL_YAML)
+    with caplog.at_level("WARNING"):
+        resolved = config_module.resolve_doc_types_path(str(tmp_path / "document-types.yml"))
+    assert resolved == sibling
+    assert "doc_types_config_alt_extension" in _events(caplog)
+
+
+def test_resolve_doc_types_path_falls_back_to_yml_sibling(tmp_path: Path) -> None:
+    import docserver.config as config_module
+
+    sibling = _write(tmp_path / "document-types.yml", _MINIMAL_YAML)
+    resolved = config_module.resolve_doc_types_path(str(tmp_path / "document-types.yaml"))
+    assert resolved == sibling
+
+
+def test_resolve_doc_types_path_prefers_requested_extension(tmp_path: Path) -> None:
+    """With both files present, the requested .yml wins over its .yaml sibling."""
+    import docserver.config as config_module
+
+    requested = _write(tmp_path / "document-types.yml", _MINIMAL_YAML)
+    _write(
+        tmp_path / "document-types.yaml", "types: [documentation]\nfallback_type: documentation\n"
+    )
+    assert config_module.resolve_doc_types_path(requested) == requested
+
+
+def test_resolve_doc_types_path_missing_both_returns_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import docserver.config as config_module
+
+    with caplog.at_level("WARNING"):
+        assert config_module.resolve_doc_types_path(str(tmp_path / "document-types.yml")) is None
+    assert "doc_types_config_missing" in _events(caplog)
+
+
+def test_resolve_doc_types_path_reads_env_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import docserver.config as config_module
+
+    path = _write(tmp_path / "custom.yml", _MINIMAL_YAML)
+    monkeypatch.setenv("DOCSERVER_DOCUMENT_TYPES_CONFIG", path)
+    assert config_module.resolve_doc_types_path() == path
+
+
+def test_load_doc_types_config_and_path_returns_resolved_path(tmp_path: Path) -> None:
+    import docserver.config as config_module
+
+    sibling = _write(tmp_path / "document-types.yaml", _MINIMAL_YAML)
+    config, path = config_module.load_doc_types_config_and_path(
+        str(tmp_path / "document-types.yml")
+    )
+    assert path == sibling
+    assert config.fallback_type == "journal"
+
+
+def test_load_doc_types_config_on_directory_uses_defaults(tmp_path: Path) -> None:
+    """A directory path no longer raises IsADirectoryError; defaults apply."""
+    directory = tmp_path / "document-types.yml"
+    directory.mkdir()
+    config = load_doc_types_config(str(directory))
+    assert config.global_rules == _DEFAULT_GLOBAL_RULES
+    assert config.fallback_type == DEFAULT_FALLBACK_TYPE
+
+
+def test_init_app_survives_doc_types_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The server starts when DOCSERVER_DOCUMENT_TYPES_CONFIG names a directory."""
+    import docserver.server as server_module
+    from docserver.config import Config
+
+    directory = tmp_path / "document-types.yml"
+    directory.mkdir()
+    monkeypatch.setenv("DOCSERVER_DOCUMENT_TYPES_CONFIG", str(directory))
+    config = Config(sources=[], data_dir=str(tmp_path / "data"), poll_interval_seconds=9999)
+
+    with caplog.at_level("WARNING"):
+        server_module.init_app(config)
+    try:
+        assert "doc_types_config_is_directory" in _events(caplog)
+    finally:
+        server_module._get_kb().close()

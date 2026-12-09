@@ -1634,3 +1634,139 @@ def test_sqlite_journal_mode_is_wal(kb):
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
     # SQLite reports the resolved mode as a lowercase string.
     assert mode.lower() == "wal", f"expected wal, got {mode!r}"
+
+
+# ---------------------------------------------------------------------------
+# Cross-lane seams (W3): contract C1 (search_documents) and C2 (get_source_files)
+# ---------------------------------------------------------------------------
+
+
+def _seed_typed_doc(kb, doc_id: str, file_path: str, title: str, doc_type: str, text: str) -> None:
+    """Seed one parent doc and its single chunk, both carrying *doc_type*."""
+    kb.upsert_document(
+        doc_id,
+        "",
+        {
+            "source": "src",
+            "file_path": file_path,
+            "title": title,
+            "created_at": "2025-01-02T00:00:00+00:00",
+            "modified_at": "2025-03-04T00:00:00+00:00",
+            "is_chunk": False,
+            "total_chunks": 1,
+            "type": doc_type,
+        },
+    )
+    kb.upsert_document(
+        f"{doc_id}#chunk0",
+        text,
+        {
+            "source": "src",
+            "file_path": file_path,
+            "title": title,
+            "chunk_index": 0,
+            "total_chunks": 1,
+            "is_chunk": True,
+            "type": doc_type,
+        },
+    )
+
+
+def test_search_documents_exclude_types(kb):
+    """exclude_types removes docs of that type from both search legs (F1)."""
+    _seed_typed_doc(
+        kb,
+        "src:journal/ride.md",
+        "journal/ride.md",
+        "Ride",
+        "journal",
+        "Strava activity sync notes for today's ride",
+    )
+    _seed_typed_doc(
+        kb,
+        "src:docs/strava.md",
+        "docs/strava.md",
+        "Strava Docs",
+        "documentation",
+        "Strava integration documentation and setup",
+    )
+
+    unfiltered = {r["doc_id"] for r in kb.search_documents("strava")}
+    assert unfiltered == {"src:journal/ride.md", "src:docs/strava.md"}
+
+    filtered = {r["doc_id"] for r in kb.search_documents("strava", exclude_types=["journal"])}
+    assert filtered == {"src:docs/strava.md"}
+
+
+def test_search_documents_returns_type(kb):
+    """Every search_documents row carries the parent doc's type (C1)."""
+    _seed_typed_doc(
+        kb,
+        "src:journal/ride.md",
+        "journal/ride.md",
+        "Ride",
+        "journal",
+        "Strava activity sync notes for today's ride",
+    )
+    results = kb.search_documents("strava")
+    assert len(results) == 1
+    row = results[0]
+    assert row["type"] == "journal"
+    assert set(row) == {
+        "doc_id",
+        "source",
+        "file_path",
+        "title",
+        "created_at",
+        "modified_at",
+        "score",
+        "snippet",
+        "type",
+    }
+
+
+def test_search_documents_reads_parent_metadata_without_get_document(kb):
+    """Parent rows come from a metadata-only SELECT, not get_document (C1)."""
+    _seed_typed_doc(
+        kb,
+        "src:docs/strava.md",
+        "docs/strava.md",
+        "Strava Docs",
+        "documentation",
+        "Strava integration documentation and setup",
+    )
+    with patch.object(kb, "get_document", side_effect=AssertionError("get_document called")):
+        results = kb.search_documents("strava")
+    assert [r["doc_id"] for r in results] == ["src:docs/strava.md"]
+    assert results[0]["created_at"] == "2025-01-02T00:00:00+00:00"
+
+
+def test_get_source_files_includes_created_at_size_source(kb):
+    """The tree rows carry the full C2 field set."""
+    kb.upsert_document(
+        "src:docs/a.md",
+        "one\ntwo",
+        {
+            "source": "src",
+            "file_path": "docs/a.md",
+            "title": "A",
+            "created_at": "2025-01-02T00:00:00+00:00",
+            "modified_at": "2025-03-04T00:00:00+00:00",
+            "size_bytes": 321,
+            "is_chunk": False,
+            "type": "documentation",
+        },
+    )
+    rows = kb.get_source_files("src")
+    assert len(rows) == 1
+    assert rows[0] == {
+        "doc_id": "src:docs/a.md",
+        "source": "src",
+        "file_path": "docs/a.md",
+        "title": "A",
+        "created_at": "2025-01-02T00:00:00+00:00",
+        "modified_at": "2025-03-04T00:00:00+00:00",
+        "size_bytes": 321,
+        "type": "documentation",
+        "line_count": 2,
+    }

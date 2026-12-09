@@ -184,3 +184,14 @@ def test_nice_env_var_applied(small_config, monkeypatch):
     ):
         _ = worker_module.main(argv=[])
     mock_nice.assert_called_once_with(10)
+
+
+def test_main_succeeds_when_doc_types_path_is_directory(small_config, tmp_path, monkeypatch):
+    """A directory at the doc-types path (Docker's missing-file mount) falls back
+    to the defaults instead of failing every ingestion pass (F10, F15)."""
+    directory = tmp_path / "document-types.yml"
+    directory.mkdir()
+    monkeypatch.setenv("DOCSERVER_DOCUMENT_TYPES_CONFIG", str(directory))
+    with patch.object(worker_module, "load_config", return_value=small_config):
+        rc = worker_module.main(argv=[])
+    assert rc == 0

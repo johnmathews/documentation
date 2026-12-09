@@ -74,6 +74,33 @@ def app(tmp_path):
     kb.close()
 
 
+# Contract C2: per-file fields of /api/sources/tree and /api/sources/{name}/tree.
+_TREE_FILE_FIELDS = {
+    "doc_id",
+    "source",
+    "file_path",
+    "title",
+    "created_at",
+    "modified_at",
+    "size_bytes",
+    "type",
+    "line_count",
+}
+
+# Contract C1: per-row fields of GET /api/search.
+_SEARCH_ROW_FIELDS = {
+    "doc_id",
+    "source",
+    "file_path",
+    "title",
+    "created_at",
+    "modified_at",
+    "score",
+    "snippet",
+    "type",
+}
+
+
 def _call_tool(mcp, name: str, **kwargs) -> str:
     """Call a tool function by name from the MCP server."""
     tool = mcp._tool_manager.get_tool(name)
@@ -1007,6 +1034,10 @@ class TestSourcesTreeEndpoints:
             assert paths == ["a.md", "sub/b.md"]
             assert body["files"][0]["doc_id"] == "docs:a.md"
             assert body["files"][0]["title"] == "A"
+            # Contract C2: every file carries the full field set.
+            for f in body["files"]:
+                assert set(f) == _TREE_FILE_FIELDS
+            assert body["files"][0]["source"] == "docs"
         finally:
             kb.close()
 
@@ -1084,6 +1115,10 @@ class TestSourcesTreeEndpoints:
             by_name = {s["source"]: s for s in body["sources"]}
             assert [f["file_path"] for f in by_name["a"]["files"]] == ["one.md"]
             assert [f["file_path"] for f in by_name["b"]["files"]] == ["two.md"]
+            # Contract C2: the bulk tree returns the same per-file fields.
+            for entry in body["sources"]:
+                for f in entry["files"]:
+                    assert set(f) == _TREE_FILE_FIELDS
         finally:
             kb.close()
 
@@ -1228,3 +1263,77 @@ class TestSourcesTreeEndpoints:
             assert b_file["type"] == "documentation"
         finally:
             kb.close()
+
+
+class TestApiSearchEndpoint:
+    """GET /api/search: contract C1 (type filters, type field, limit validation)."""
+
+    @pytest.fixture
+    def client(self, app):
+        kb = server_module._get_kb()
+        # A journal doc that also matches "port", next to the fixture's
+        # documentation doc (docs:setup.md, type defaults to documentation).
+        kb.upsert_document(
+            "docs:journal/day.md",
+            "",
+            {
+                "source": "docs",
+                "file_path": "journal/day.md",
+                "title": "Day",
+                "is_chunk": False,
+                "total_chunks": 1,
+                "type": "journal",
+            },
+        )
+        kb.upsert_document(
+            "docs:journal/day.md#chunk0",
+            "Changed the SSH port on the server today.",
+            {
+                "source": "docs",
+                "file_path": "journal/day.md",
+                "title": "Day",
+                "chunk_index": 0,
+                "total_chunks": 1,
+                "is_chunk": True,
+                "type": "journal",
+            },
+        )
+        return TestClient(app.streamable_http_app())
+
+    def _ids(self, response) -> set[str]:
+        assert response.status_code == 200, response.text
+        return {row["doc_id"] for row in response.json()}
+
+    def test_unfiltered_returns_both_types(self, client) -> None:
+        ids = self._ids(client.get("/api/search", params={"q": "port"}))
+        assert ids == {"docs:setup.md", "docs:journal/day.md"}
+
+    def test_rows_carry_type_and_contract_fields(self, client) -> None:
+        rows = client.get("/api/search", params={"q": "port"}).json()
+        assert rows
+        for row in rows:
+            assert set(row) == _SEARCH_ROW_FIELDS
+        types = {row["doc_id"]: row["type"] for row in rows}
+        assert types == {"docs:setup.md": "documentation", "docs:journal/day.md": "journal"}
+
+    def test_exclude_types_comma_separated(self, client) -> None:
+        response = client.get(
+            "/api/search", params={"q": "port", "exclude_types": "journal, prompt"}
+        )
+        assert self._ids(response) == {"docs:setup.md"}
+
+    def test_exclude_type_repeated(self, client) -> None:
+        """The webapp's current form: one exclude_type param per type."""
+        response = client.get("/api/search?q=port&exclude_type=journal&exclude_type=prompt")
+        assert self._ids(response) == {"docs:setup.md"}
+
+    def test_both_forms_merge(self, client) -> None:
+        response = client.get(
+            "/api/search?q=port&exclude_types=prompt&exclude_type=journal&exclude_type=%20journal%20"
+        )
+        assert self._ids(response) == {"docs:setup.md"}
+
+    def test_non_integer_limit_returns_400(self, client) -> None:
+        response = client.get("/api/search", params={"q": "port", "limit": "abc"})
+        assert response.status_code == 400
+        assert "limit" in response.json()["error"]

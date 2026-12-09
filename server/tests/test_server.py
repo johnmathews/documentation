@@ -11,6 +11,7 @@ from starlette.testclient import TestClient
 
 import docserver.server as server_module
 from docserver.config import Config, RepoSource
+from docserver.knowledge_base import SearchOutcome, SearchTimings
 from docserver.server import _check_port
 
 
@@ -1423,7 +1424,9 @@ class TestApiSearchEndpoint:
         assert len(response.json()) == 1
 
     def test_limit_above_100_is_capped(self, client) -> None:
-        with patch.object(server_module._get_kb(), "search_documents", return_value=[]) as search:
+        empty = SearchOutcome(results=[], timings=SearchTimings())
+        kb = server_module._get_kb()
+        with patch.object(kb, "search_documents_detailed", return_value=empty) as search:
             client.get("/api/search", params={"q": "port", "limit": "500"})
         assert search.call_args.kwargs["n_results"] == 100
 

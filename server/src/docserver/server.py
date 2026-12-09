@@ -37,7 +37,12 @@ from docserver.ingestion_supervisor import (
     IngestionAlreadyRunning,
     IngestionTimeout,
 )
-from docserver.knowledge_base import KnowledgeBase, SourceStatus, SourceSummary
+from docserver.knowledge_base import (
+    KnowledgeBase,
+    SearchOutcome,
+    SourceStatus,
+    SourceSummary,
+)
 from docserver.logging_config import setup_logging
 
 # Scalar type alias matching knowledge_base.Scalar
@@ -281,6 +286,67 @@ def _safe_int(value: Any, *, default: int, lo: int, hi: int) -> int:  # pyright:
 
 
 _SEARCH_CONTENT_MAX = 300  # Max chars per search result chunk
+
+_PROC_STATUS = Path("/proc/self/status")
+
+
+def _process_memory_mb(status_path: Path = _PROC_STATUS) -> tuple[float | None, float | None]:
+    """Return this process's resident and swapped memory in MB, as ``(rss, swap)``.
+
+    Read from ``VmRSS`` and ``VmSwap`` in ``/proc/self/status``; ``(None, None)``
+    off Linux or when the file cannot be read.
+    """
+    try:
+        text = status_path.read_text()
+    except OSError:
+        return None, None
+    values: dict[str, float] = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("VmRSS", "VmSwap"):
+            parts = rest.split()
+            if parts and parts[0].isdigit():
+                values[key] = round(int(parts[0]) / 1024, 1)
+    return values.get("VmRSS"), values.get("VmSwap")
+
+
+def _search_log_extra(
+    event: str,
+    outcome: SearchOutcome[Any],  # pyright: ignore[reportExplicitAny]
+    duration_ms: int,
+    caller: str,
+) -> dict[str, object]:
+    """Fields for a search log line: stage timings plus process context.
+
+    *caller* says which entry point ran the search: ``mcp`` (the MCP tool),
+    ``chat`` (the chat agent's tool) or ``api`` (``/api/search``).
+    """
+    rss_mb, swap_mb = _process_memory_mb()
+    supervisor = _supervisor
+    return {
+        "event": event,
+        "duration_ms": duration_ms,
+        **outcome.timings.as_log_fields(),
+        "degraded": outcome.degraded,
+        "ingestion_running": supervisor.ingestion_running if supervisor is not None else None,
+        "rss_mb": rss_mb,
+        "swap_mb": swap_mb,
+        "caller": caller,
+    }
+
+
+def _log_search_docs(query: str, outcome: SearchOutcome[Any], t0: float, caller: str) -> None:  # pyright: ignore[reportExplicitAny]
+    """Emit the ``search`` log line for one ``search_docs`` call."""
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    logger.info(
+        "search_docs query=%r results=%d duration_ms=%d",
+        query,
+        len(outcome.results),
+        duration_ms,
+        extra=_search_log_extra("search", outcome, duration_ms, caller),
+    )
+
+
 _GET_DOC_MAX = 6000  # Max chars for get_document response
 _TOOL_RESULT_COMPACT_THRESHOLD = 200  # Compact old tool results above this size
 
@@ -361,12 +427,15 @@ def _execute_chat_tool(
         exclude_types = _merge_exclude_types(
             tool_input.get("exclude_types"), request_exclude_types
         )
-        results = kb.search(
+        t0 = time.monotonic()
+        outcome = kb.search_detailed(
             query=query,
             n_results=num_results,
             source_filter=source_filter,
             exclude_types=exclude_types,
         )
+        _log_search_docs(query, outcome, t0, caller="chat")
+        results = outcome.results
         if not results:
             return "No matching documents found."
         parts: list[str] = []
@@ -1074,10 +1143,19 @@ def create_mcp(config: Config) -> FastMCP:
             exclude_types = _parse_exclude_types(
                 params.getlist("exclude_types"), params.getlist("exclude_type")
             )
-            results = kb.search_documents(
+            t0 = time.monotonic()
+            outcome = kb.search_documents_detailed(
                 query, n_results=limit, source_filter=source, exclude_types=exclude_types
             )
-            return _cors_json(results)
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            logger.info(
+                "api_search query=%r results=%d duration_ms=%d",
+                query,
+                len(outcome.results),
+                duration_ms,
+                extra=_search_log_extra("api_search", outcome, duration_ms, caller="api"),
+            )
+            return _cors_json(outcome.results)
         except Exception:
             logger.exception("API search failed.")
             return _cors_json({"error": "Internal error"}, 500)
@@ -1614,20 +1692,14 @@ def create_mcp(config: Config) -> FastMCP:
         num_results = max(1, min(num_results, 100))
         exclude_list = [t.strip() for t in exclude_types.split(",") if t.strip()] or None
         t0 = time.monotonic()
-        results = kb.search(
+        outcome = kb.search_detailed(
             query=query,
             n_results=num_results,
             source_filter=source or None,
             exclude_types=exclude_list,
         )
-        duration_ms = int((time.monotonic() - t0) * 1000)
-        logger.info(
-            "search_docs query=%r results=%d duration_ms=%d",
-            query,
-            len(results),
-            duration_ms,
-            extra={"event": "search", "duration_ms": duration_ms},
-        )
+        _log_search_docs(query, outcome, t0, caller="mcp")
+        results = outcome.results
 
         if not results:
             return "No matching documents found."

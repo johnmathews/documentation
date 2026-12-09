@@ -359,6 +359,73 @@ class RepoManager:
         return Path(self.source.path)
 
     # ------------------------------------------------------------------
+    # Resume marker: the last HEAD whose file walk finished cleanly.
+    #
+    # A sync moves HEAD before the walk starts, so "HEAD did not move" says
+    # nothing about whether the previous walk finished. The marker does. It
+    # lives inside the clone's .git directory, so it disappears with the
+    # clone, and only remote sources (clones this server owns) get one.
+    # ------------------------------------------------------------------
+
+    _MARKER_NAME = "docserver-indexed-head"
+
+    def _marker_path(self) -> Path:
+        return self.get_repo_path() / ".git" / self._MARKER_NAME
+
+    def head_sha(self) -> str | None:
+        """Return the clone's HEAD commit SHA, or None if it cannot be read."""
+        try:
+            repo = Repo(self.get_repo_path())
+        except Exception:
+            return None
+        try:
+            return repo.head.commit.hexsha
+        except Exception:
+            return None
+        finally:
+            repo.close()
+
+    def read_indexed_head(self) -> str | None:
+        """Return the SHA recorded by the last complete walk, or None."""
+        try:
+            value = self._marker_path().read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return value or None
+
+    def write_indexed_head(self, sha: str) -> None:
+        """Record *sha* as fully indexed. Atomic: write a temp file, then rename."""
+        marker = self._marker_path()
+        tmp = marker.with_name(f"{marker.name}.tmp")
+        tmp.write_text(f"{sha}\n", encoding="utf-8")
+        os.replace(tmp, marker)
+
+    def _reclone(self, repo_path: Path, branch: str) -> bool:
+        """Delete *repo_path* and clone it fresh. Returns True on success."""
+        shutil.rmtree(repo_path, ignore_errors=True)
+        repo_path.mkdir(parents=True, exist_ok=True)
+        try:
+            Repo.clone_from(self.source.path, repo_path, branch=branch)
+        except Exception:
+            display_url = re.sub(r"://[^@]+@", "://<redacted>@", self.source.path)
+            logger.exception(
+                "Re-clone of '%s' from %s (branch: %s) failed. The empty clone "
+                "directory will be removed so the next cycle retries.",
+                self.source.name,
+                display_url,
+                branch,
+                extra={"event": "clone_error", "source": self.source.name, "branch": branch},
+            )
+            shutil.rmtree(repo_path, ignore_errors=True)
+            return False
+        logger.info(
+            "Re-clone complete for '%s' — repo recovered.",
+            self.source.name,
+            extra={"event": "clone_done", "source": self.source.name},
+        )
+        return True
+
+    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
@@ -414,21 +481,19 @@ class RepoManager:
         try:
             repo = Repo(repo_path)
         except InvalidGitRepositoryError:
-            logger.error(
+            logger.warning(
                 "Remote clone directory '%s' for source '%s' exists but is not a valid "
-                "git repository. This can happen if a previous clone was interrupted or "
-                "the directory was corrupted. Try deleting '%s' and restarting the server "
-                "to trigger a fresh clone.",
+                "git repository (an interrupted clone or a corrupted directory). "
+                "Deleting it and re-cloning.",
                 repo_path,
                 self.source.name,
-                repo_path,
                 extra={
                     "event": "invalid_clone",
                     "source": self.source.name,
                     "path": str(repo_path),
                 },
             )
-            return False
+            return self._reclone(repo_path, self.source.branch or "main")
 
         try:
             branch = self.source.branch or "main"
@@ -472,15 +537,7 @@ class RepoManager:
                     },
                 )
                 repo.close()
-                shutil.rmtree(repo_path, ignore_errors=True)
-                repo_path.mkdir(parents=True, exist_ok=True)
-                Repo.clone_from(self.source.path, repo_path, branch=branch)
-                logger.info(
-                    "Re-clone complete for '%s' — repo recovered.",
-                    self.source.name,
-                    extra={"event": "clone_done", "source": self.source.name},
-                )
-                return True
+                return self._reclone(repo_path, branch)
 
             fetch_info = origin.fetch()
             fetch_summary = []
@@ -1191,6 +1248,40 @@ class Ingester:
 
         return count
 
+    def _should_walk(self, source: RepoSource, sync_result: bool | None, force: bool) -> bool:
+        """Decide whether this cycle walks *source*'s files.
+
+        The walk is skipped only when all of these hold: not ``force``; the
+        source is remote; the sync did not fail; the clone's HEAD equals the
+        resume marker (the HEAD of the last walk that finished with no write
+        errors); and the KB holds documents for the source. Every other case
+        walks, which costs hashing per file and re-embeds only what changed.
+
+        The HEAD comparison is what makes a killed walk resumable: the sync
+        moves HEAD before the walk, so "HEAD did not move" alone cannot tell a
+        finished walk from one the supervisor killed part-way.
+        """
+        if force or not source.is_remote or sync_result is None:
+            return True
+        manager = self._managers.get(source.name)
+        if manager is None:
+            return True
+        head = manager.head_sha()
+        if head is None or head != manager.read_indexed_head():
+            return True
+        return not self.kb.get_all_doc_ids_for_source(source.name)
+
+    def _unreadable_remote_head(self, source: RepoSource) -> bool:
+        """True when a remote source has no clone whose HEAD can be read.
+
+        Walking such a source would find no files and prune every document it
+        has in the KB, so callers treat it as a failed sync instead.
+        """
+        if not source.is_remote:
+            return False
+        manager = self._managers.get(source.name)
+        return manager is None or manager.head_sha() is None
+
     def _count_pending_files(
         self,
         targets: list[RepoSource],
@@ -1213,10 +1304,10 @@ class Ingester:
 
         for source in targets:
             sync_result = sync_results.get(source.name)
-            if sync_result is None:
+            if sync_result is None or self._unreadable_remote_head(source):
                 continue
-            if not force and source.is_remote and sync_result is False:
-                # HEAD unchanged — main loop short-circuits the same way.
+            if not self._should_walk(source, sync_result, force):
+                # The main loop short-circuits the same way.
                 continue
             manager = self._managers.get(source.name)
             if manager is None:
@@ -1414,31 +1505,43 @@ class Ingester:
                 source_stats["errors"] += 1
                 continue
 
-            # Short-circuit when a remote source's HEAD did not advance.
-            # _sync_remote returns False only when fetch reported HEAD_UPTODATE
-            # and no files in the working tree could have changed. Local
-            # sources always return False from _sync_local and rely on the
-            # per-file content-hash comparison below, so they MUST NOT be
-            # short-circuited here.
-            #
-            # ``force=True`` (e.g. operator-triggered /rescan or reindex MCP
-            # tool with force) must bypass this short-circuit, otherwise force
-            # is silently a no-op for remote sources whose HEAD has not
-            # advanced — operator intent is "re-embed everything", which
-            # requires walking the files to reach the per-file
-            # content-hash check at the bottom of the loop where ``force``
-            # is honoured.
-            if not force and source.is_remote and sync_results.get(source.name) is False:
-                logger.info(
-                    "HEAD unchanged for '%s', skipping file walk",
+            # A remote with no readable clone (clone or re-clone failed) has no
+            # files to walk; walking it would prune every document it has.
+            if self._unreadable_remote_head(source):
+                logger.warning(
+                    "No readable clone for remote source '%s'; skipping it this cycle "
+                    "and keeping its indexed documents.",
                     source.name,
-                    extra={"event": "skip_unchanged", "source": source.name},
+                    extra={"event": "remote_head_unreadable", "source": source.name},
                 )
+                source_stats["errors"] += 1
                 continue
 
             manager = self._managers.get(source.name)
             if manager is None:
                 continue
+
+            # Short-circuit a remote source whose HEAD was already fully
+            # indexed (see _should_walk). Local sources always walk: the
+            # per-file content-hash comparison is their only change detection.
+            # ``force=True`` (operator /rescan or reindex with force) always
+            # walks, so the per-file check below can honour it.
+            if not self._should_walk(source, sync_results.get(source.name), force):
+                logger.info(
+                    "HEAD unchanged for '%s', skipping file walk",
+                    source.name,
+                    extra={
+                        "event": "skip_unchanged",
+                        "source": source.name,
+                        "head": (manager.head_sha() or "")[:8],
+                    },
+                )
+                continue
+
+            # The HEAD this walk covers. It becomes the resume marker only if
+            # the walk finishes with no write errors.
+            walk_head = manager.head_sha() if source.is_remote else None
+            write_errors = 0
 
             repo_root = manager.get_repo_path()
 
@@ -1507,52 +1610,85 @@ class Ingester:
             # Collect all items for batch upsert to leverage ChromaDB's embedding batching.
             upsert_batch: list[tuple[str, str, dict]] = []
             BATCH_FLUSH_SIZE = 64  # flush every N items to bound memory
-            total_upserted = 0
+
+            def _write_items(
+                items: list[tuple[str, str, dict]],
+                _source: RepoSource = source,
+                _stats: dict[str, int] = source_stats,
+            ) -> set[str]:
+                """Upsert *items* as one batch, falling back to one at a time.
+
+                Returns the doc_ids that could not be written.
+                """
+                nonlocal write_errors
+                if not items:
+                    return set()
+                try:
+                    self.kb.upsert_documents_batch(items)
+                    _stats["upserted"] += len(items)
+                    return set()
+                except Exception:
+                    logger.exception(
+                        "Batch upsert failed for source '%s' (%d items); falling back to individual upserts.",
+                        _source.name,
+                        len(items),
+                        extra={"event": "batch_upsert_error", "source": _source.name},
+                    )
+                failed: set[str] = set()
+                for item_id, item_content, item_meta in items:
+                    try:
+                        self.kb.upsert_document(item_id, item_content, item_meta)
+                        _stats["upserted"] += 1
+                    except Exception:
+                        logger.exception("Failed to upsert '%s'.", item_id)
+                        _stats["errors"] += 1
+                        write_errors += 1
+                        failed.add(item_id)
+                return failed
 
             def _flush_batch(
                 _source: RepoSource = source,
                 _stats: dict[str, int] = source_stats,
             ) -> None:
-                """Flush the current upsert batch to the KB."""
-                nonlocal upsert_batch, total_upserted
+                """Flush the current upsert batch to the KB: chunks first, then parents.
+
+                A parent row carries the content hash that lets the next walk
+                skip its file, so it is written in a separate, later call than
+                its chunks. A kill between the two leaves the file unhashed and
+                the next walk redoes it. A parent whose chunks failed to write
+                is not written at all, for the same reason. A batch always holds
+                whole files: it is flushed only after a file's last chunk.
+                """
+                nonlocal upsert_batch, write_errors
                 if not upsert_batch:
                     return
                 batch_size = len(upsert_batch)
-                chunk_count = sum(1 for _, _, m in upsert_batch if m.get("is_chunk"))
+                chunk_items = [item for item in upsert_batch if item[2].get("is_chunk")]
+                parent_items = [item for item in upsert_batch if not item[2].get("is_chunk")]
                 flush_t0 = time.perf_counter()
-                try:
-                    self.kb.upsert_documents_batch(upsert_batch)
-                    _stats["upserted"] += batch_size
-                    total_upserted += batch_size
-                    logger.info(
-                        "Flushed batch for '%s': %d items (%d chunks), %d total upserted so far",
-                        _source.name,
-                        batch_size,
-                        chunk_count,
-                        total_upserted,
-                        extra={
-                            "event": "batch_flush",
-                            "source": _source.name,
-                            "batch_size": batch_size,
-                            "chunk_count": chunk_count,
-                            "total_upserted": total_upserted,
-                        },
-                    )
-                except Exception:
-                    logger.exception(
-                        "Batch upsert failed for source '%s' (%d items); falling back to individual upserts.",
-                        _source.name,
-                        batch_size,
-                        extra={"event": "batch_upsert_error", "source": _source.name},
-                    )
-                    for item_id, item_content, item_meta in upsert_batch:
-                        try:
-                            self.kb.upsert_document(item_id, item_content, item_meta)
-                            _stats["upserted"] += 1
-                            total_upserted += 1
-                        except Exception:
-                            logger.exception("Failed to upsert '%s'.", item_id)
-                            _stats["errors"] += 1
+
+                failed_chunks = _write_items(chunk_items)
+                failed_parents = {chunk_id.split("#chunk")[0] for chunk_id in failed_chunks}
+                if failed_parents:
+                    # Withheld parents are errors too: their files are not indexed.
+                    _stats["errors"] += len(failed_parents)
+                    write_errors += len(failed_parents)
+                _write_items([item for item in parent_items if item[0] not in failed_parents])
+
+                logger.info(
+                    "Flushed batch for '%s': %d items (%d chunks), %d total upserted so far",
+                    _source.name,
+                    batch_size,
+                    len(chunk_items),
+                    _stats["upserted"],
+                    extra={
+                        "event": "batch_flush",
+                        "source": _source.name,
+                        "batch_size": batch_size,
+                        "chunk_count": len(chunk_items),
+                        "total_upserted": _stats["upserted"],
+                    },
+                )
                 flush_durations.append(time.perf_counter() - flush_t0)
                 upsert_batch = []
 
@@ -1737,14 +1873,40 @@ class Ingester:
                     except Exception:
                         logger.exception("Failed to delete stale doc '%s'.", stale_id)
                         source_stats["errors"] += 1
+                        write_errors += 1
             except Exception:
                 logger.exception(
                     "Failed to retrieve existing doc IDs for source '%s'.",
                     source.name,
                     extra={"event": "ingestion_error", "source": source.name},
                 )
+                write_errors += 1
 
             source_stats["skipped"] = skipped
+
+            # The walk reached its end. Record its HEAD as fully indexed unless
+            # a write failed. Parse errors do not block the marker: the file
+            # would fail the same way next cycle.
+            if walk_head is not None and write_errors == 0:
+                try:
+                    manager.write_indexed_head(walk_head)
+                    logger.info(
+                        "Recorded indexed HEAD %s for '%s'",
+                        walk_head[:8],
+                        source.name,
+                        extra={
+                            "event": "indexed_head_recorded",
+                            "source": source.name,
+                            "head": walk_head[:8],
+                        },
+                    )
+                except OSError:
+                    # Harmless: the next cycle walks again (hashing only).
+                    logger.exception(
+                        "Could not record indexed HEAD for '%s'.",
+                        source.name,
+                        extra={"event": "ingestion_error", "source": source.name},
+                    )
             logger.info(
                 "Ingestion complete for source '%s': files=%d, new=%d, modified=%d, skipped=%d, deleted=%d, errors=%d",
                 source.name,

@@ -42,6 +42,7 @@ from docserver.knowledge_base import (
     SearchOutcome,
     SourceStatus,
     SourceSummary,
+    parent_doc_id,
 )
 from docserver.logging_config import setup_logging
 
@@ -286,6 +287,10 @@ def _safe_int(value: Any, *, default: int, lo: int, hi: int) -> int:  # pyright:
 
 
 _SEARCH_CONTENT_MAX = 300  # Max chars per search result chunk
+
+# The most results search_docs returns: the L1 output size, so asking for more
+# could never return more.
+_SEARCH_DOCS_MAX_RESULTS = 50
 
 _PROC_STATUS = Path("/proc/self/status")
 
@@ -1681,7 +1686,8 @@ def create_mcp(config: Config) -> FastMCP:
 
         Args:
             query: Natural language search query.
-            num_results: Maximum number of results to return (default 10).
+            num_results: Maximum number of results to return (default 10,
+                at most 50).
             source: Optional source name to filter results to a specific
                 repository. Use list_sources to see available source names.
             exclude_types: Comma-separated document types to exclude (e.g.
@@ -1689,7 +1695,7 @@ def create_mcp(config: Config) -> FastMCP:
                 documentation, journal, prompt, not-docs.
         """
         kb = _get_kb()
-        num_results = max(1, min(num_results, 100))
+        num_results = max(1, min(num_results, _SEARCH_DOCS_MAX_RESULTS))
         exclude_list = [t.strip() for t in exclude_types.split(",") if t.strip()] or None
         t0 = time.monotonic()
         outcome = kb.search_detailed(
@@ -1707,11 +1713,14 @@ def create_mcp(config: Config) -> FastMCP:
         output_parts: list[str] = []
         for r in results:
             meta = r.get("metadata", {})
+            chunk_id = r["doc_id"]
             output_parts.append(
                 f"--- {meta.get('title', 'Untitled')} ---\n"
                 + f"Source: {meta.get('source', '?')} | "
                 + f"File: {meta.get('file_path', '?')} | "
-                + f"Score: {r.get('score', '?'):.4f}\n\n"
+                + f"Score: {r.get('score', '?'):.4f}\n"
+                + f"doc_id: {parent_doc_id(chunk_id)} | chunk: {chunk_id} | "
+                + f"section: {meta.get('section_path') or '-'}\n\n"
                 + f"{r.get('content', '')}\n"
             )
 

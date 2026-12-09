@@ -97,7 +97,11 @@ def _ms_since(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 2)
 
 
-def _parent_of(chunk_id: str) -> str:
+def parent_doc_id(chunk_id: str) -> str:
+    """Return the parent doc ID of a chunk ID (``{source}:{path}#chunk{N}``).
+
+    A parent ID is returned unchanged.
+    """
     return chunk_id.split("#chunk")[0] if "#chunk" in chunk_id else chunk_id
 
 
@@ -196,24 +200,48 @@ _RRF_K = 60
 _BM25_TITLE_WEIGHT = 2.0
 _BM25_CONTENT_WEIGHT = 1.0
 
-# Characters that are FTS5 query operators. Stripped from raw user queries so
-# typing a literal `"foo*bar"` does not raise a syntax error.
-_FTS5_OPERATOR_RE = re.compile(r"[\"\'\*\(\)\-:^]")
+# Words too common to help a BM25 match. Dropped from a query unless that
+# would leave nothing.
+_STOP_WORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "by",
+        "for", "with", "from", "as", "is", "are", "was", "were", "be", "been",
+        "do", "does", "did", "how", "what", "which", "who", "when", "where",
+        "why", "this", "that", "these", "those", "it", "its", "i", "we", "you",
+        "can", "there",
+    }
+)  # fmt: skip
+_MAX_FTS_TOKENS = 16
+_EDGE_NON_WORD_RE = re.compile(r"^\W+|\W+$")
 
 
 def _sanitize_fts_query(query: str) -> str:
-    """Convert a free-text query to an FTS5-safe MATCH expression.
+    """Convert a free-text query to an FTS5 MATCH expression: quoted tokens joined by OR.
 
-    Strips FTS5 operators, splits on whitespace, and rejoins as space-separated
-    tokens (implicit AND between tokens in FTS5 default mode is not actually
-    AND — it's "match any token in document"; that's the recall-friendly
-    behaviour we want at L1 since RRF fusion does the precision work).
+    - Split on whitespace; remove ``"`` and any punctuation at either end of a
+      token; drop tokens left with no word character.
+    - Drop English stop-words, unless every token is one.
+    - Keep at most ``_MAX_FTS_TOKENS`` tokens.
+    - Quote each token and join with `` OR ``.
 
-    Empty queries return ``'""'`` which matches nothing without raising.
+    Quoting makes FTS5 read every token as text: punctuation inside a token
+    (``infra.vm``, ``192.168.2.106``, ``a/b``) becomes a phrase of its parts,
+    and keywords such as ``NOT`` or ``NEAR`` are plain words, so no user
+    query can raise a syntax error. OR, not FTS5's implicit AND, because L1
+    wants recall: a chunk matching some of the words is a candidate, and BM25
+    still ranks chunks matching more words higher. RRF and the reranker do
+    the precision work.
+
+    An empty result is ``'""'``, which matches nothing without raising.
     """
-    cleaned = _FTS5_OPERATOR_RE.sub(" ", query)
-    tokens = cleaned.split()
-    return " ".join(tokens) if tokens else '""'
+    tokens: list[str] = []
+    for raw in query.split():
+        token = _EDGE_NON_WORD_RE.sub("", raw.replace('"', ""))
+        if re.search(r"\w", token):
+            tokens.append(token)
+    content = [t for t in tokens if t.lower() not in _STOP_WORDS]
+    kept = (content or tokens)[:_MAX_FTS_TOKENS]
+    return " OR ".join(f'"{t}"' for t in kept) if kept else '""'
 
 
 def _now_iso() -> str:
@@ -725,7 +753,8 @@ class KnowledgeBase:
         # maintain than branching on ``exclude_types``.
         sql = (
             "SELECT chunks_fts.doc_id, chunks_fts.source, chunks_fts.title, "
-            "chunks_fts.content, documents.type, "
+            "chunks_fts.content, documents.type, documents.file_path, "
+            "documents.section_path, documents.chunk_index, documents.total_chunks, "
             "bm25(chunks_fts, ?, ?) AS score "
             "FROM chunks_fts "
             "JOIN documents ON documents.doc_id = chunks_fts.doc_id "
@@ -762,9 +791,15 @@ class KnowledgeBase:
             SearchResult(
                 doc_id=str(row["doc_id"]),
                 content=str(row["content"] or ""),
+                # The same keys the dense leg's Chroma metadata carries, so a
+                # chunk found only by BM25 renders like any other.
                 metadata={
                     "source": str(row["source"] or ""),
+                    "file_path": str(row["file_path"] or ""),
                     "title": str(row["title"] or ""),
+                    "chunk_index": int(row["chunk_index"] or 0),
+                    "total_chunks": int(row["total_chunks"] or 1),
+                    "section_path": str(row["section_path"] or ""),
                     "type": str(row["type"] or "documentation"),
                 },
                 score=float(row["score"]),
@@ -1226,13 +1261,13 @@ class KnowledgeBase:
         l1_top = self._l1_candidates(query, source_filter, exclude_types, timings, degraded)
         reranked = self._rerank_stage(query, l1_top, len(l1_top), timings, degraded)
 
-        parents = self._get_parent_metadata({_parent_of(c["doc_id"]) for c in reranked})
+        parents = self._get_parent_metadata({parent_doc_id(c["doc_id"]) for c in reranked})
         excluded = set(exclude_types or ())
 
         seen_parents: set[str] = set()
         parent_docs: list[dict[str, _Scalar]] = []
         for chunk in reranked:
-            parent_id = _parent_of(chunk["doc_id"])
+            parent_id = parent_doc_id(chunk["doc_id"])
             if parent_id in seen_parents:
                 continue
             seen_parents.add(parent_id)

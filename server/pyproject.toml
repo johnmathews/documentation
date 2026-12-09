@@ -33,10 +33,9 @@ packages = ["src/docserver"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-addopts = "--cov=docserver --cov-report=term-missing"
 
 [tool.coverage.run]
-source = ["src/docserver"]
+source = ["docserver"]
 
 [tool.coverage.report]
 show_missing = true

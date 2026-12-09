@@ -63,8 +63,11 @@ jobs:
       - name: Lint
         run: uv run ruff check src/ tests/
 
+      - name: Format
+        run: uv run ruff format --check src/ tests/
+
       - name: Test
-        run: uv run pytest -v
+        run: uv run pytest -v --cov --cov-report=term-missing
 
   publish:
     needs: test

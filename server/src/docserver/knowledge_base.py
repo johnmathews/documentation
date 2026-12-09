@@ -235,7 +235,8 @@ def _sanitize_fts_query(query: str) -> str:
     An empty result is ``'""'``, which matches nothing without raising.
     """
     tokens: list[str] = []
-    for raw in query.split():
+    # FTS5 rejects a NUL byte even inside a quoted string; treat it as a space.
+    for raw in query.replace("\x00", " ").split():
         token = _EDGE_NON_WORD_RE.sub("", raw.replace('"', ""))
         if re.search(r"\w", token):
             tokens.append(token)

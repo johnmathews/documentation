@@ -64,6 +64,7 @@ The UI connects to the backend via the Docker network at `http://docserver:8080`
 | `npm run build`         | Production build                                      |
 | `npm run preview`       | Preview production build locally                      |
 | `npm test`              | Run test suite (vitest)                               |
+| `npm run test:e2e`      | Run the Playwright end-to-end tests                   |
 | `npm run test:coverage` | Run the tests with a coverage report                  |
 | `npm run check`         | Type and a11y check (svelte-check); fails on warnings |
 | `npm run lint`          | Run ESLint                                            |
@@ -83,4 +84,5 @@ responses, so a contract change fails in `server/` CI as well.
 
 SvelteKit with adapter-node for Docker deployment. Server-side routes proxy all `/api/*` requests to the MCP server
 backend, eliminating CORS concerns and keeping the backend URL as a runtime config. See
-[docs/architecture.md](docs/architecture.md) for full details.
+[docs/architecture.md](docs/architecture.md) for full details, and [docs/development.md](docs/development.md) for local
+setup, the project structure and logs.

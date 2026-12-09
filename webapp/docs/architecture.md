@@ -26,8 +26,8 @@ documentation.
   when it ticks.
   The service navigation bar below the header contains page-level navigation links: Projects and Bookmarks. The
   per-bucket Root Docs / Dev Journal / Learning Journal / Engineering Team views that previously lived here were
-  retired in Stage 2 once per-document type filters made the tree view + filter chips a better surface than
-  filename-substring buckets. The sidebar (file picker) and search panel have mutual exclusion — opening one closes
+  retired in Stage 2: the folder tree and the Search panel's type filter replaced those filename-substring
+  buckets. The sidebar (file picker) and search panel have mutual exclusion — opening one closes
   the other. Keyboard shortcuts: `Cmd/Ctrl+B` toggles Files, `Cmd/Ctrl+K` toggles Search, `Cmd/Ctrl+J` goes to the
   `/chat` page, `Cmd/Ctrl+.` toggles the table of contents, and `?` opens a modal listing all shortcuts (suppressed when focus is in an
   input/textarea/contenteditable so search and chat keep accepting `?` as text). Shortcuts ignore Shift/Alt modifiers to
@@ -211,11 +211,13 @@ an `event` discriminator.
 | `server_start`    | Once on boot                                    | `api_url`, `node_env`, `port`                                 |
 | `request_done`    | Every browser request that completes            | `request_id`, `method`, `path`, `status`, `duration_ms`       |
 | `server_error`    | SvelteKit `handleError` hook fires              | `request_id`, `path`, `error`, `stack`                        |
-| `upstream_call`   | Proxy fetch to backend completed                | `method`, `upstream_path`, `upstream_status`, `duration_ms`   |
+| `upstream_call`   | Proxy call returned 4xx/5xx, or took ≥ 1 s      | `method`, `upstream_path`, `upstream_status`, `duration_ms`   |
 | `upstream_error`  | Proxy fetch threw or timed out                  | `method`, `upstream_path`, `duration_ms`, `error`             |
 
-Severity rules: `request_done` and `upstream_call` log at `info` for 2xx, `warn` for 4xx, `error` for 5xx.
-`upstream_call` also escalates to `warn` when `duration_ms ≥ 1000` (slow-call signal). Failures inside the proxy
+Severity rules: `request_done` logs at `info` for 2xx, `warn` for 4xx, `error` for 5xx. `upstream_call`
+(`logUpstream` in `src/lib/server/api.ts`) logs nothing for a fast 2xx: `error` for 5xx, `warn` for 4xx, and `warn`
+for a 2xx that took `duration_ms ≥ 1000` (slow-call signal). The two routes that call `fetch` directly
+(`DELETE /api/conversations/:id`, `POST /api/chat/stream`) log no upstream events. Failures inside the proxy
 (`upstream_error`) — e.g. backend container down, DNS failure, 90s POST timeout — log at `error` with the underlying
 exception message; previously these were swallowed silently.
 

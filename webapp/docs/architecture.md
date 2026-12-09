@@ -91,7 +91,7 @@ documentation.
     other type, so choosing "Not documentation" shows only those files even with the box ticked. The type list comes
     from `DOC_TYPE_VALUES` in `api.ts`, which the server's contract test compares with the server's own list.
   - **Date filters are client-side.** With any date set, the request asks for `limit=100` and the panel keeps the
-    first 20 matches. The server reranks at most 50 chunks, so about 50 documents come back to filter.
+    first 20 matches. The server reranks at most 50 chunks, so up to 50 documents come back to filter.
   - **Help.** A native `<details>` ("What does this exclude?") under the checkbox explains it, in the GOV.UK Details
     style.
   - Results show source tags, titles, file paths and dates. Search state (query, filters, results) survives closing
@@ -133,8 +133,8 @@ documentation.
 SvelteKit server routes act as a proxy between the browser and the MCP server backend. This eliminates CORS concerns and
 allows runtime configuration of the backend URL.
 
-Routes (one `+server.ts` each under `src/routes/api/`; `src/routes/api/proxy-routes.test.ts` checks this list against
-the files on disk):
+Routes, one `+server.ts` each under `src/routes/api/`. `src/routes/api/proxy-routes.test.ts` holds the same table as test
+cases and fails when a `+server.ts` is added or removed without a matching case:
 
 | Webapp route                           | Backend call                                 |
 | -------------------------------------- | -------------------------------------------- |
@@ -152,10 +152,15 @@ the files on disk):
 | `POST /api/bookmarks/check`            | `POST /api/bookmarks/check`                  |
 | `DELETE /api/bookmarks/:id`            | `DELETE /api/bookmarks/:id`                  |
 
-JSON routes use `proxyGet`, `proxyPost` and `proxyDelete` (`src/lib/server/api.ts`). `/api/files/` uses `proxyGetRaw`,
-which keeps `Content-Type` and `Content-Disposition` and sets `Content-Length`. An unreachable backend gives a 502, and
-a `POST` that runs past 90 s gives a 502 "Request timed out". `/api/chat/stream` returns the upstream body unbuffered
-with `text/event-stream`, so each event reaches the browser as it arrives. The `:id` routes keep the doc-ID colon.
+- **Helpers.** Most routes use `proxyGet`, `proxyPost` or `proxyDelete` (`src/lib/server/api.ts`). `/api/files/` uses
+  `proxyGetRaw`, which keeps `Content-Type` and `Content-Disposition` and sets `Content-Length`. Two routes call
+  `fetch` directly: `DELETE /api/conversations/:id` and `POST /api/chat/stream`.
+- **Errors.** An unreachable backend gives a 502 on every route. Only the `proxyPost` routes (`scan`, `bookmarks`
+  `POST`, `bookmarks/check`) time out, after 90 s, with a 502 "Request timed out". `/api/chat/stream` has no timeout.
+- **Streaming.** `/api/chat/stream` returns the upstream body unbuffered with `text/event-stream`, so each event
+  reaches the browser as it arrives.
+- **IDs.** The doc-ID routes (`documents`, `files`, `bookmarks/:id`) pass the ID through unencoded, so its colon
+  survives. `conversations/:id` and `sources/:name` URL-encode their parameter.
 
 ### Markdown rendering & XSS hardening
 

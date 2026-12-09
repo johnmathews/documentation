@@ -286,8 +286,9 @@ export interface SearchFilters {
 /** How many results the search panel shows. */
 export const SEARCH_RESULT_LIMIT = 20;
 
-/** What to fetch when the date filters narrow results client-side, so the
- * filters pick from a wider pool than the top 20. The server clamps to 100. */
+/** What to ask for when the date filters narrow results client-side, so they
+ * pick from a wider pool than the top 20. The server reranks at most 50
+ * chunks, so in practice this returns up to about 50 documents. */
 const NARROWING_FETCH_LIMIT = 100;
 
 /** The types to leave out on the server. An explicit `docType` wins: it

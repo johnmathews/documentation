@@ -43,13 +43,13 @@
  // Lives here (not inline) so eslint's no-useless-mustaches rule is happy
  // with a string-only `title=` attribute while we still get the \n\n break
  // that browsers honour inside title tooltips.
- const excludeNonDocsHelp =
-  "Hides files the indexer classifies as “Not documentation” — " +
-  "by default that's lock files (*.lock) and .DS_Store, plus anything explicitly " +
-  "flagged in document-types.yml (e.g. notebooks, generated output, vendored assets)." +
-  "\n\nThis is the same set as the “Not documentation” option in the Type " +
-  "dropdown above — just inverted: the checkbox HIDES them; choosing the type " +
-  "from the dropdown SHOWS ONLY them.";
+ const excludeNonDocsHelp = [
+  "It hides files the indexer classifies as “Not documentation”: lock files (*.lock) and " +
+   ".DS_Store by default, plus anything flagged in document-types.yml, such as notebooks, " +
+   "generated output or vendored assets.",
+  "A type chosen in the Type list above wins over this box. Choosing “Not documentation” " +
+   "there shows only those files, even with this box ticked.",
+ ];
 
  // Date filters
  let createdAfterDay = $state("");
@@ -258,14 +258,15 @@
      }}
     />
     <span>Exclude non-documentation files from results</span>
-    <span
-     class="info-icon"
-     tabindex="0"
-     role="img"
-     aria-label="What does this exclude?"
-     title={excludeNonDocsHelp}
-    >?</span>
    </label>
+   <details class="exclude-help">
+    <summary>What does this exclude?</summary>
+    <div class="exclude-help-text">
+     {#each excludeNonDocsHelp as paragraph, i (i)}
+      <p>{paragraph}</p>
+     {/each}
+    </div>
+   </details>
   </fieldset>
  </div>
 
@@ -641,26 +642,69 @@
   accent-color: var(--accent);
  }
 
- .info-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border: 1px solid var(--text-secondary);
-  border-radius: 50%;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 700;
-  line-height: 1;
-  cursor: help;
-  flex-shrink: 0;
+ /* GOV.UK Details: a link-styled summary, and text set off by a left rule. */
+ .exclude-help {
+  margin-top: 5px;
+  font-size: 16px;
+  line-height: 20px;
  }
 
- .info-icon:hover,
- .info-icon:focus-visible {
-  color: var(--text);
-  border-color: var(--text);
+ .exclude-help summary {
+  position: relative;
+  display: inline-block;
+  min-height: 44px;
+  padding: 12px 0 0 25px;
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 0.1578em;
+  cursor: pointer;
+ }
+
+ .exclude-help summary::-webkit-details-marker {
+  display: none;
+ }
+
+ /* GOV.UK's disclosure triangle: points right when closed, down when open. */
+ .exclude-help summary::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  margin: auto;
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-color: transparent;
+  border-width: 7px 0 7px 12.124px;
+  border-left-color: inherit;
+  clip-path: polygon(0% 0%, 100% 50%, 0% 100%);
+ }
+
+ .exclude-help[open] > summary::before {
+  border-width: 12.124px 7px 0 7px;
+  border-color: transparent;
+  border-top-color: inherit;
+  clip-path: polygon(0% 0%, 50% 100%, 100% 0%);
+ }
+
+ .exclude-help summary:hover {
+  color: var(--link-hover);
+ }
+
+ .exclude-help-text {
+  margin-top: 5px;
+  padding: 5px 0 5px 15px;
+  border-left: 5px solid var(--border);
+  color: var(--text-secondary);
+ }
+
+ .exclude-help-text p {
+  margin: 0 0 10px;
+ }
+
+ .exclude-help-text p:last-child {
+  margin-bottom: 0;
  }
 
  /* Filter section */

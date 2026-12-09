@@ -1820,6 +1820,30 @@ def test_search_documents_excludes_chunk_with_no_chroma_type(kb):
     assert all(r["type"] != "documentation" for r in results)
 
 
+def test_search_excludes_chunk_with_no_chroma_type(kb):
+    """Chunk search (search_docs) also treats SQLite's type as the authority."""
+    _seed_typed_doc(
+        kb,
+        "src:docs/strava.md",
+        "docs/strava.md",
+        "Strava Docs",
+        "documentation",
+        "Strava integration documentation and setup",
+    )
+    _seed_typed_doc(
+        kb,
+        "src:journal/ride.md",
+        "journal/ride.md",
+        "Ride",
+        "journal",
+        "Strava activity sync notes for today's ride",
+    )
+    _strip_chroma_type(kb, "src:docs/strava.md#chunk0")
+
+    results = kb.search("strava", exclude_types=["documentation"])
+    assert [r["doc_id"] for r in results] == ["src:journal/ride.md#chunk0"]
+
+
 # ---- W4: search stage telemetry ------------------------------------------
 
 _TIMING_MS_FIELDS = ("embed_ms", "dense_ms", "bm25_ms", "fuse_ms", "rerank_ms", "total_ms")

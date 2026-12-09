@@ -1908,3 +1908,103 @@ def test_search_detailed_reports_degraded_stages(kb):
         outcome = kb.search_detailed("prometheus", n_results=5)
     assert "rerank" in outcome.degraded
     assert outcome.results
+
+
+# ---- W5: BM25 query correctness ------------------------------------------
+
+
+def _seed_chunk(kb, doc_id: str, text: str, **meta) -> None:
+    file_path = doc_id.split(":", 1)[1].split("#")[0]
+    kb.upsert_document(
+        doc_id,
+        text,
+        {
+            "source": "src",
+            "file_path": file_path,
+            "title": meta.pop("title", "Doc"),
+            "chunk_index": meta.pop("chunk_index", 0),
+            "total_chunks": meta.pop("total_chunks", 1),
+            "is_chunk": True,
+            **meta,
+        },
+    )
+
+
+def test_bm25_or_semantics(kb):
+    """A chunk matching only some query words is still a BM25 candidate."""
+    _seed_chunk(kb, "src:prom.md#chunk0", "Prometheus scrapes every target each 30 seconds.")
+
+    hits = kb._bm25_search_chunks("how is prometheus configured")
+    assert [h["doc_id"] for h in hits] == ["src:prom.md#chunk0"]
+
+
+def test_bm25_or_semantics_ranks_more_matches_first(kb):
+    _seed_chunk(kb, "src:a.md#chunk0", "Prometheus is the metrics server.")
+    _seed_chunk(kb, "src:b.md#chunk0", "Prometheus is configured in prometheus.yml.")
+
+    hits = kb._bm25_search_chunks("how is prometheus configured")
+    assert hits[0]["doc_id"] == "src:b.md#chunk0"
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("what port does prometheus use?", "src:p.md#chunk0"),
+        ("infra.vm", "src:vm.md#chunk0"),
+        ("docker a/b networks", "src:net.md#chunk0"),
+        ("192.168.2.106", "src:ip.md#chunk0"),
+        ("NOT backups", "src:bk.md#chunk0"),
+    ],
+)
+def test_bm25_question_mark_and_punctuation(kb, caplog, query: str, expected: str):
+    """Punctuation and FTS5 keywords in a query neither raise nor log a failure."""
+    _seed_chunk(kb, "src:p.md#chunk0", "Prometheus listens on port 9090.")
+    _seed_chunk(kb, "src:vm.md#chunk0", "The infra.vm host runs the monitoring stack.")
+    _seed_chunk(kb, "src:net.md#chunk0", "Docker networks a and b are bridged.")
+    _seed_chunk(kb, "src:ip.md#chunk0", "The NAS is at 192.168.2.106 on the LAN.")
+    _seed_chunk(kb, "src:bk.md#chunk0", "Nightly backups go to the NAS.")
+
+    degraded: list[str] = []
+    with caplog.at_level("ERROR", logger="docserver.knowledge_base"):
+        hits = kb._bm25_search_chunks(query, degraded=degraded)
+
+    assert degraded == []
+    assert not [r for r in caplog.records if getattr(r, "event", None) == "bm25_search_failed"]
+    assert expected in [h["doc_id"] for h in hits]
+
+
+def test_bm25_stopword_only_query_falls_back(kb):
+    """A query of only stop-words keeps its words rather than matching nothing."""
+    from docserver.knowledge_base import _sanitize_fts_query
+
+    assert _sanitize_fts_query("how is it") == '"how" OR "is" OR "it"'
+    _seed_chunk(kb, "src:it.md#chunk0", "How it works: the scheduler is simple.")
+    assert [h["doc_id"] for h in kb._bm25_search_chunks("how is it")] == ["src:it.md#chunk0"]
+
+
+def test_sanitize_fts_query_shape():
+    from docserver.knowledge_base import _sanitize_fts_query
+
+    assert _sanitize_fts_query("How is Prometheus configured?") == ('"Prometheus" OR "configured"')
+    assert _sanitize_fts_query('say "hi" -- ?? ...') == '"say" OR "hi"'
+    assert _sanitize_fts_query("") == '""'
+    assert _sanitize_fts_query("?? -- ...") == '""'
+    long_query = " ".join(f"word{i}" for i in range(30))
+    assert _sanitize_fts_query(long_query).count(" OR ") == 15
+
+
+def test_bm25_hit_metadata_has_file_path(kb):
+    _seed_chunk(
+        kb,
+        "src:docs/guide.md#chunk2",
+        "Grafana reads from Prometheus.",
+        title="Guide",
+        chunk_index=2,
+        total_chunks=3,
+        section_path="Guide > Grafana",
+    )
+    hit = kb._bm25_search_chunks("grafana")[0]
+    assert hit["metadata"]["file_path"] == "docs/guide.md"
+    assert hit["metadata"]["section_path"] == "Guide > Grafana"
+    assert hit["metadata"]["chunk_index"] == 2
+    assert hit["metadata"]["total_chunks"] == 3

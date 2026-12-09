@@ -1,5 +1,7 @@
 # Bug: Tracked files silently reverted during long Claude Code sessions
 
+**Status:** superseded — resolved in 2026-03; the investigation is in [journal/260329-bug-investigation-file-reverts.md](../../journal/260329-bug-investigation-file-reverts.md) and the upstream report is [anthropics/claude-code#40710](https://github.com/anthropics/claude-code/issues/40710) (archived 2026-12-09).
+
 **Date:** 2026-03-29
 **Status:** RESOLVED — root cause identified and verified
 **Severity:** Critical — Claude Code performs `git reset --hard origin/main` every 10 minutes

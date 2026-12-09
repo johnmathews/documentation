@@ -140,11 +140,6 @@ describe("route table", () => {
 		const tested = new Set(CASES.map((c) => c.route));
 		expect([...tested].sort()).toEqual(Object.keys(routes).sort());
 	});
-
-	it("has no deleted routes", () => {
-		expect(Object.keys(routes)).not.toContain("./tree/+server.ts");
-		expect(Object.keys(routes)).not.toContain("./chat/+server.ts");
-	});
 });
 
 describe.each(CASES)("$method $route", (c) => {
@@ -168,6 +163,10 @@ describe.each(CASES)("$method $route", (c) => {
 		const handler = await handlerFor(c.route, c.method);
 		const res = await handler(eventFor(c));
 		expect(res.status).toBe(502);
+		const text = await res.text();
+		// JSON routes answer {"error": ...}; the binary files route answers plain text.
+		const message = res.headers.get("Content-Type") === "application/json" ? JSON.parse(text).error : text;
+		expect(message).toBe("Backend unavailable");
 	});
 });
 
@@ -183,6 +182,29 @@ describe("chat/stream", () => {
 		expect(res.headers.get("Content-Type")).toBe("text/event-stream");
 		expect(res.headers.get("Cache-Control")).toBe("no-cache");
 		expect(await res.text()).toBe(sse);
+	});
+
+	it("forwards each event as it arrives, without waiting for the stream to end", async () => {
+		const first = 'event: status\ndata: {"status":"thinking"}\n\n';
+		let upstreamController!: ReadableStreamDefaultController<Uint8Array>;
+		const upstreamBody = new ReadableStream<Uint8Array>({
+			start(controller) {
+				upstreamController = controller;
+				controller.enqueue(new TextEncoder().encode(first));
+				// ...and the upstream stays open, as it does while the model thinks.
+			},
+		});
+		stubFetch(() => new Response(upstreamBody, { headers: { "Content-Type": "text/event-stream" } }));
+		const handler = await handlerFor(c.route, "POST");
+		const res = await handler(eventFor(c));
+
+		const reader = res.body!.getReader();
+		const chunk = await reader.read();
+		expect(chunk.done).toBe(false);
+		expect(new TextDecoder().decode(chunk.value)).toBe(first);
+
+		upstreamController.close();
+		expect((await reader.read()).done).toBe(true);
 	});
 
 	it("passes an upstream error status through as JSON", async () => {

@@ -1,0 +1,106 @@
+name: Server CI and publish
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "server/**"
+      # For the planned web contract test (W15), which will read the webapp's hand-written types.
+      - "webapp/src/lib/api.ts"
+      - ".github/workflows/server.yml"
+      # Prose never reaches the image or the tests, so it must not rebuild :latest.
+      - "!server/docs/**"
+      - "!server/journal/**"
+      - "!**/*.md"
+  pull_request:
+    branches: [main]
+    paths:
+      - "server/**"
+      - "webapp/src/lib/api.ts"
+      - ".github/workflows/server.yml"
+      - "!server/docs/**"
+      - "!server/journal/**"
+      - "!**/*.md"
+  workflow_dispatch:
+
+concurrency:
+  group: server-${{ github.ref }}
+  # Never cancel a run on main: a cancelled publish loses that commit's sha-* rollback tag.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+# Every `run:` step executes inside server/. Action inputs (Docker context)
+# are workspace-relative and set explicitly below.
+defaults:
+  run:
+    working-directory: server
+
+env:
+  REGISTRY: ghcr.io
+  # Kept from the old repo so the production compose file needs no change.
+  IMAGE_NAME: johnmathews/unified-documentation-server
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: server/uv.lock
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --group dev --frozen
+
+      - name: Lint
+        run: uv run ruff check src/ tests/
+
+      - name: Format
+        run: uv run ruff format --check src/ tests/
+
+      - name: Test
+        run: uv run pytest -v --cov --cov-report=term-missing
+
+  publish:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The source label points at this repo; the title is set explicitly
+      # because the repo name no longer matches the image name.
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.title=unified-documentation-server
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: server
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

@@ -1,0 +1,78 @@
+name: Dependency audit
+
+# Weekly dependency audit for both parts. An advisory shows up as a red
+# scheduled run (GitHub emails the owner) instead of blocking an unrelated
+# deploy: this workflow builds and publishes nothing, and no other workflow
+# waits on it. Dependabot opens the fixes.
+#
+# Both audits exit non-zero on any advisory, fixable or not, so their exit
+# codes cannot be the gate. Each step reads the JSON report instead, lists
+# every advisory, and fails only on those that have a fix it may take:
+#   - server: any advisory with a fixed release (chromadb's have none);
+#   - webapp: high or critical advisories in production dependencies whose
+#     fix stays within the current major. Fixes that need a major (SvelteKit 3)
+#     are tracked as a separate issue.
+#
+# GitHub disables scheduled workflows in a public repo after 60 days with no
+# repository activity. Re-enable it in the Actions tab if that happens.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: pip-audit (uv.lock)
+        run: |
+          uv export --frozen --no-hashes --all-groups --no-emit-project > "$RUNNER_TEMP/requirements.txt"
+          uvx pip-audit==2.10.1 -r "$RUNNER_TEMP/requirements.txt" --no-deps --disable-pip \
+            --progress-spinner off -f json -o "$RUNNER_TEMP/pip-audit.json" || true
+          jq -r '.dependencies[] | select((.vulns // []) | length > 0) | .name as $n | .version as $v | .vulns[]
+            | "\($n) \($v) \(.id) fix: \(.fix_versions | join(", ") | if . == "" then "none" else . end)"' \
+            "$RUNNER_TEMP/pip-audit.json"
+          fixable=$(jq '[.dependencies[] | (.vulns // [])[] | select(.fix_versions | length > 0)] | length' "$RUNNER_TEMP/pip-audit.json")
+          if [ "$fixable" -gt 0 ]; then
+            echo "::error::pip-audit: $fixable advisories have a fixed release"
+            exit 1
+          fi
+
+  webapp:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: webapp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: webapp/.nvmrc
+
+      - name: npm audit (production dependencies)
+        run: |
+          npm audit --omit=dev --json > "$RUNNER_TEMP/npm-audit.json" || true
+          jq -e '.metadata.vulnerabilities' "$RUNNER_TEMP/npm-audit.json" > /dev/null
+          jq -r '.vulnerabilities[]
+            | "\(.name) \(.severity) fix: \(.fixAvailable | if type == "object" then "\(.name)@\(.version)\(if .isSemVerMajor then " (major)" else "" end)" else tostring end)"' \
+            "$RUNNER_TEMP/npm-audit.json"
+          fixable=$(jq '[.vulnerabilities[]
+            | select(.severity == "high" or .severity == "critical")
+            | select(.fixAvailable == true or (.fixAvailable | type == "object" and .isSemVerMajor == false))] | length' \
+            "$RUNNER_TEMP/npm-audit.json")
+          if [ "$fixable" -gt 0 ]; then
+            echo "::error::npm audit: $fixable high or critical advisories have a fix within the current major"
+            exit 1
+          fi

@@ -1,0 +1,27 @@
+# Root ignores for the documentation monorepo. Each part keeps its own
+# .gitignore (server/.gitignore, webapp/.gitignore) for its build output.
+
+# Secrets. Only the bare .env: a .env.* pattern would hide webapp/.env.example.
+.env
+*.key
+*.pem
+*.secret
+credentials.json
+vault_password
+
+# Claude Code: per-user settings and worktrees, at any depth.
+**/.claude/settings.local.json
+**/.claude/worktrees/
+
+# Engineering-team run state (plans, status files, gate files). Working state,
+# never a deliverable.
+.engineering-team/
+
+# Local tool scratch at the workspace root.
+.playwright-mcp/
+.relay/
+.superpowers/
+/*.png
+
+# OS
+.DS_Store

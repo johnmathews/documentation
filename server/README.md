@@ -133,12 +133,22 @@ This endpoint is used by the Docker health check configured in `docker-compose.y
 
 ## Quick Start
 
+Run these from `server/` in [`johnmathews/documentation`](https://github.com/johnmathews/documentation).
+
 ### 1. Configure sources
 
 ```bash
 cp config/sources.example.yaml config/sources.yaml
 # Edit config/sources.yaml to add your documentation repos
+
+# Optional: doc-type classifier rules. Without this file every doc is
+# classified by the built-in defaults.
+cp config/document-types.example.yml config/document-types.yml
 ```
+
+If `config/document-types.yml` is an empty directory (left by Docker under the old single-file mount), remove it with
+`rmdir config/document-types.yml` first. Until then the server logs `doc_types_config_is_directory` and uses the
+defaults. A `document-types.yaml` works too: when the `.yml` file is missing the server uses its `.yaml` sibling.
 
 ### 2. Set required secrets
 

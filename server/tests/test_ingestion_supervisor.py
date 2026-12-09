@@ -56,9 +56,7 @@ def supervisor_factory(monkeypatch, tmp_path, small_config):
         # by prepending tmp_path to PYTHONPATH for both this process and any
         # subprocess that inherits the env.
         existing = os.environ.get("PYTHONPATH", "")
-        new_pp = (
-            f"{tmp_path}{os.pathsep}{existing}" if existing else str(tmp_path)
-        )
+        new_pp = f"{tmp_path}{os.pathsep}{existing}" if existing else str(tmp_path)
         monkeypatch.setenv("PYTHONPATH", new_pp)
         return IngesterSupervisor(
             small_config,
@@ -191,9 +189,7 @@ def test_concurrent_cycle_rejected(supervisor_factory):
 # ---------------------------------------------------------------------------
 
 
-def test_real_worker_via_supervisor_classifies_doc_types(
-    tmp_path: Path, monkeypatch
-):
+def test_real_worker_via_supervisor_classifies_doc_types(tmp_path: Path, monkeypatch):
     """Spawn the *real* ``docserver.ingestion_worker`` as a subprocess
     through the supervisor and verify that doc-type classification crossed
     the process boundary.
@@ -215,9 +211,7 @@ def test_real_worker_via_supervisor_classifies_doc_types(
     (journal_dir / "260515-entry.md").write_text("# Entry\n\nBody.")
 
     sources_path = tmp_path / "sources.yaml"
-    sources_path.write_text(
-        f"sources:\n  - name: repo-end-to-end\n    path: {repo}\n"
-    )
+    sources_path.write_text(f"sources:\n  - name: repo-end-to-end\n    path: {repo}\n")
 
     doc_types_path = tmp_path / "document-types.yml"
     doc_types_path.write_text(

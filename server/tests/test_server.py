@@ -74,6 +74,33 @@ def app(tmp_path):
     kb.close()
 
 
+# Contract C2: per-file fields of /api/sources/tree and /api/sources/{name}/tree.
+_TREE_FILE_FIELDS = {
+    "doc_id",
+    "source",
+    "file_path",
+    "title",
+    "created_at",
+    "modified_at",
+    "size_bytes",
+    "type",
+    "line_count",
+}
+
+# Contract C1: per-row fields of GET /api/search.
+_SEARCH_ROW_FIELDS = {
+    "doc_id",
+    "source",
+    "file_path",
+    "title",
+    "created_at",
+    "modified_at",
+    "score",
+    "snippet",
+    "type",
+}
+
+
 def _call_tool(mcp, name: str, **kwargs) -> str:
     """Call a tool function by name from the MCP server."""
     tool = mcp._tool_manager.get_tool(name)
@@ -166,9 +193,7 @@ class TestReindex:
 
     def test_reindex_unknown_source(self, app):
         sup = server_module._get_supervisor()
-        with patch.object(
-            sup, "run_subprocess_cycle", return_value={"docs": {"upserted": 1}}
-        ):
+        with patch.object(sup, "run_subprocess_cycle", return_value={"docs": {"upserted": 1}}):
             result = _call_tool(app, "reindex", source="nonexistent")
         assert "not found" in result.lower()
 
@@ -246,9 +271,7 @@ class TestHealthEndpoint:
             # repo_url/branch let the webapp render a "View on GitHub" link.
             # Always present; repo_url is None for local-path sources.
             assert "repo_url" in src
-            assert src["repo_url"] is None or src["repo_url"].startswith(
-                "https://github.com/"
-            )
+            assert src["repo_url"] is None or src["repo_url"].startswith("https://github.com/")
             assert "branch" in src
 
     def test_health_last_ingestion_after_cycle(self, app) -> None:
@@ -551,9 +574,7 @@ class TestHealthEndpoint:
         client = TestClient(starlette_app)
 
         kb = server_module._get_kb()
-        with patch.object(
-            kb, "ping_chroma", return_value=(False, "ConnectionError: refused")
-        ):
+        with patch.object(kb, "ping_chroma", return_value=(False, "ConnectionError: refused")):
             response = client.get("/health")
         assert response.status_code == 200
         body = response.json()
@@ -745,9 +766,7 @@ class TestInventoryCache:
 
     def test_cache_hits_avoid_kb_calls(self, app) -> None:
         kb = server_module._get_kb()
-        with patch.object(
-            kb, "get_document_tree", wraps=kb.get_document_tree
-        ) as mock_tree:
+        with patch.object(kb, "get_document_tree", wraps=kb.get_document_tree) as mock_tree:
             _ = server_module._get_cached_inventory(kb)
             _ = server_module._get_cached_inventory(kb)
             _ = server_module._get_cached_inventory(kb)
@@ -756,9 +775,7 @@ class TestInventoryCache:
 
     def test_invalidation_forces_rebuild(self, app) -> None:
         kb = server_module._get_kb()
-        with patch.object(
-            kb, "get_document_tree", wraps=kb.get_document_tree
-        ) as mock_tree:
+        with patch.object(kb, "get_document_tree", wraps=kb.get_document_tree) as mock_tree:
             _ = server_module._get_cached_inventory(kb)
             server_module._invalidate_inventory_cache()
             _ = server_module._get_cached_inventory(kb)
@@ -931,10 +948,7 @@ class TestBookmarkEndpoints:
         starlette_app = app.streamable_http_app()
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:diary.md"})
-        bm = next(
-            b for b in client.get("/api/bookmarks").json()
-            if b["doc_id"] == "docs:diary.md"
-        )
+        bm = next(b for b in client.get("/api/bookmarks").json() if b["doc_id"] == "docs:diary.md")
         assert bm["type"] == "journal"
 
     def test_list_type_is_none_for_orphan_bookmark(self, app) -> None:
@@ -944,8 +958,7 @@ class TestBookmarkEndpoints:
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:missing.md"})
         bm = next(
-            b for b in client.get("/api/bookmarks").json()
-            if b["doc_id"] == "docs:missing.md"
+            b for b in client.get("/api/bookmarks").json() if b["doc_id"] == "docs:missing.md"
         )
         assert bm["title"] is None
         assert bm["type"] is None
@@ -1021,6 +1034,10 @@ class TestSourcesTreeEndpoints:
             assert paths == ["a.md", "sub/b.md"]
             assert body["files"][0]["doc_id"] == "docs:a.md"
             assert body["files"][0]["title"] == "A"
+            # Contract C2: every file carries the full field set.
+            for f in body["files"]:
+                assert set(f) == _TREE_FILE_FIELDS
+            assert body["files"][0]["source"] == "docs"
         finally:
             kb.close()
 
@@ -1078,10 +1095,14 @@ class TestSourcesTreeEndpoints:
         kb = server_module._get_kb()
         try:
             kb.upsert_document(
-                "a:one.md", "", {"source": "a", "file_path": "one.md", "is_chunk": False},
+                "a:one.md",
+                "",
+                {"source": "a", "file_path": "one.md", "is_chunk": False},
             )
             kb.upsert_document(
-                "b:two.md", "", {"source": "b", "file_path": "two.md", "is_chunk": False},
+                "b:two.md",
+                "",
+                {"source": "b", "file_path": "two.md", "is_chunk": False},
             )
 
             client = TestClient(mcp.streamable_http_app())
@@ -1094,12 +1115,18 @@ class TestSourcesTreeEndpoints:
             by_name = {s["source"]: s for s in body["sources"]}
             assert [f["file_path"] for f in by_name["a"]["files"]] == ["one.md"]
             assert [f["file_path"] for f in by_name["b"]["files"]] == ["two.md"]
+            # Contract C2: the bulk tree returns the same per-file fields.
+            for entry in body["sources"]:
+                for f in entry["files"]:
+                    assert set(f) == _TREE_FILE_FIELDS
         finally:
             kb.close()
 
     def test_bulk_tree_empty_when_no_sources(self, tmp_path: Path) -> None:
         config = Config(
-            sources=[], data_dir=str(tmp_path / "data"), poll_interval_seconds=9999,
+            sources=[],
+            data_dir=str(tmp_path / "data"),
+            poll_interval_seconds=9999,
         )
         mcp = server_module.init_app(config)
         kb = server_module._get_kb()
@@ -1112,7 +1139,8 @@ class TestSourcesTreeEndpoints:
             kb.close()
 
     def test_bulk_tree_includes_configured_but_unindexed_source(
-        self, tmp_path: Path,
+        self,
+        tmp_path: Path,
     ) -> None:
         # A configured source that has no documents indexed yet should still
         # appear in the bulk response so the sidebar can show it.
@@ -1151,7 +1179,9 @@ class TestSourcesTreeEndpoints:
                     "title": "Today",
                     "is_chunk": False,
                     "type": classify_doc_type(
-                        "journal/2026-05-18.md", "docs", cfg,
+                        "journal/2026-05-18.md",
+                        "docs",
+                        cfg,
                     ),
                 },
             )
@@ -1233,3 +1263,88 @@ class TestSourcesTreeEndpoints:
             assert b_file["type"] == "documentation"
         finally:
             kb.close()
+
+
+class TestApiSearchEndpoint:
+    """GET /api/search: contract C1 (type filters, type field, limit validation)."""
+
+    @pytest.fixture
+    def client(self, app):
+        kb = server_module._get_kb()
+        # A journal doc that also matches "port", next to the fixture's
+        # documentation doc (docs:setup.md, type defaults to documentation).
+        kb.upsert_document(
+            "docs:journal/day.md",
+            "",
+            {
+                "source": "docs",
+                "file_path": "journal/day.md",
+                "title": "Day",
+                "is_chunk": False,
+                "total_chunks": 1,
+                "type": "journal",
+            },
+        )
+        kb.upsert_document(
+            "docs:journal/day.md#chunk0",
+            "Changed the SSH port on the server today.",
+            {
+                "source": "docs",
+                "file_path": "journal/day.md",
+                "title": "Day",
+                "chunk_index": 0,
+                "total_chunks": 1,
+                "is_chunk": True,
+                "type": "journal",
+            },
+        )
+        return TestClient(app.streamable_http_app())
+
+    def _ids(self, response) -> set[str]:
+        assert response.status_code == 200, response.text
+        return {row["doc_id"] for row in response.json()}
+
+    def test_unfiltered_returns_both_types(self, client) -> None:
+        ids = self._ids(client.get("/api/search", params={"q": "port"}))
+        assert ids == {"docs:setup.md", "docs:journal/day.md"}
+
+    def test_rows_carry_type_and_contract_fields(self, client) -> None:
+        rows = client.get("/api/search", params={"q": "port"}).json()
+        assert rows
+        for row in rows:
+            assert set(row) == _SEARCH_ROW_FIELDS
+        types = {row["doc_id"]: row["type"] for row in rows}
+        assert types == {"docs:setup.md": "documentation", "docs:journal/day.md": "journal"}
+
+    def test_exclude_types_comma_separated(self, client) -> None:
+        response = client.get(
+            "/api/search", params={"q": "port", "exclude_types": "journal, prompt"}
+        )
+        assert self._ids(response) == {"docs:setup.md"}
+
+    def test_exclude_type_repeated(self, client) -> None:
+        """The webapp's current form: one exclude_type param per type."""
+        response = client.get("/api/search?q=port&exclude_type=journal&exclude_type=prompt")
+        assert self._ids(response) == {"docs:setup.md"}
+
+    def test_both_forms_merge(self, client) -> None:
+        response = client.get(
+            "/api/search?q=port&exclude_types=prompt&exclude_type=journal&exclude_type=%20journal%20"
+        )
+        assert self._ids(response) == {"docs:setup.md"}
+
+    @pytest.mark.parametrize("limit", ["0", "-5"])
+    def test_non_positive_limit_is_clamped_to_one(self, client, limit: str) -> None:
+        response = client.get("/api/search", params={"q": "port", "limit": limit})
+        assert response.status_code == 200
+        assert len(response.json()) == 1
+
+    def test_limit_above_100_is_capped(self, client) -> None:
+        with patch.object(server_module._get_kb(), "search_documents", return_value=[]) as search:
+            client.get("/api/search", params={"q": "port", "limit": "500"})
+        assert search.call_args.kwargs["n_results"] == 100
+
+    def test_non_integer_limit_returns_400(self, client) -> None:
+        response = client.get("/api/search", params={"q": "port", "limit": "abc"})
+        assert response.status_code == 400
+        assert "limit" in response.json()["error"]

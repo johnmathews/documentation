@@ -159,8 +159,7 @@ class IngesterSupervisor:
 
         # mode == "interval"
         logger.info(
-            "Starting ingestion supervisor "
-            "(interval=%ds, immediate=%s, timeout=%.0fs).",
+            "Starting ingestion supervisor (interval=%ds, immediate=%s, timeout=%.0fs).",
             interval,
             immediate,
             self._timeout,
@@ -230,9 +229,7 @@ class IngesterSupervisor:
         if rc == 0 and payload is not None:
             cycle_metrics = payload.get("metrics")
             stats = payload.get("stats")
-            self._last_ingestion = (
-                cycle_metrics if isinstance(cycle_metrics, dict) else None
-            )
+            self._last_ingestion = cycle_metrics if isinstance(cycle_metrics, dict) else None
             self._last_stats = stats if isinstance(stats, dict) else None
             self._last_failure = None
             if self._on_cycle_success is not None:
@@ -311,9 +308,7 @@ class IngesterSupervisor:
         except Exception:
             logger.exception("Unhandled error in ingestion supervisor cycle.")
 
-    def _build_worker_argv(
-        self, *, sources: list[str] | None, force: bool
-    ) -> list[str]:
+    def _build_worker_argv(self, *, sources: list[str] | None, force: bool) -> list[str]:
         argv = [sys.executable, "-m", self._worker_module]
         if sources:
             for s in sources:
@@ -341,9 +336,7 @@ class IngesterSupervisor:
 
         with self._proc_lock:
             if self._current_proc is not None and self._current_proc.poll() is None:
-                raise IngestionAlreadyRunning(
-                    "another ingestion cycle is already in flight"
-                )
+                raise IngestionAlreadyRunning("another ingestion cycle is already in flight")
             proc = subprocess.Popen(
                 argv,
                 env=env,
@@ -387,13 +380,8 @@ class IngesterSupervisor:
                     # Live progress event — surface latest to /health.
                     with contextlib.suppress(json.JSONDecodeError):
                         parsed = json.loads(line)
-                        if (
-                            isinstance(parsed, dict)
-                            and parsed.get("event") == "scan_progress"
-                        ):
-                            payload_dict = {
-                                k: v for k, v in parsed.items() if k != "event"
-                            }
+                        if isinstance(parsed, dict) and parsed.get("event") == "scan_progress":
+                            payload_dict = {k: v for k, v in parsed.items() if k != "event"}
                             with self._progress_lock:
                                 self._current_progress = payload_dict
             rc = proc.wait()
@@ -405,9 +393,7 @@ class IngesterSupervisor:
                     self._current_proc = None
 
         if timed_out.is_set():
-            raise IngestionTimeout(
-                f"worker exceeded {timeout:.0f}s and was killed"
-            )
+            raise IngestionTimeout(f"worker exceeded {timeout:.0f}s and was killed")
 
         return rc, metrics_payload
 

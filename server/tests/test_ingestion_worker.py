@@ -46,9 +46,7 @@ def test_main_returns_zero_on_success(small_config, capsys):
 
     assert rc == 0
     captured = capsys.readouterr()
-    metrics_lines = [
-        ln for ln in captured.out.splitlines() if '"ingestion_cycle_complete"' in ln
-    ]
+    metrics_lines = [ln for ln in captured.out.splitlines() if '"ingestion_cycle_complete"' in ln]
     assert len(metrics_lines) == 1, f"expected exactly one metrics line, got {captured.out!r}"
     payload = json.loads(metrics_lines[0])
     assert payload["event"] == "ingestion_cycle_complete"
@@ -65,8 +63,9 @@ def test_main_returns_one_when_config_load_fails():
 
 
 def test_main_returns_one_when_kb_open_fails(small_config):
-    with patch.object(worker_module, "load_config", return_value=small_config), patch.object(
-        worker_module, "KnowledgeBase", side_effect=RuntimeError("disk full")
+    with (
+        patch.object(worker_module, "load_config", return_value=small_config),
+        patch.object(worker_module, "KnowledgeBase", side_effect=RuntimeError("disk full")),
     ):
         rc = worker_module.main(argv=[])
     assert rc == 1
@@ -76,9 +75,11 @@ def test_main_returns_one_when_run_once_raises(small_config):
     fake_kb = MagicMock()
     fake_ingester = MagicMock()
     fake_ingester.run_once.side_effect = RuntimeError("ingest crash")
-    with patch.object(worker_module, "load_config", return_value=small_config), patch.object(
-        worker_module, "KnowledgeBase", return_value=fake_kb
-    ), patch.object(worker_module, "Ingester", return_value=fake_ingester):
+    with (
+        patch.object(worker_module, "load_config", return_value=small_config),
+        patch.object(worker_module, "KnowledgeBase", return_value=fake_kb),
+        patch.object(worker_module, "Ingester", return_value=fake_ingester),
+    ):
         rc = worker_module.main(argv=[])
 
     assert rc == 1
@@ -91,9 +92,11 @@ def test_main_passes_source_and_force_flags(small_config):
     fake_ingester = MagicMock()
     fake_ingester.run_once.return_value = {"x": {"upserted": 0}}
     fake_ingester._last_ingestion = {"duration_s": 0.1}
-    with patch.object(worker_module, "load_config", return_value=small_config), patch.object(
-        worker_module, "KnowledgeBase", return_value=fake_kb
-    ), patch.object(worker_module, "Ingester", return_value=fake_ingester):
+    with (
+        patch.object(worker_module, "load_config", return_value=small_config),
+        patch.object(worker_module, "KnowledgeBase", return_value=fake_kb),
+        patch.object(worker_module, "Ingester", return_value=fake_ingester),
+    ):
         rc = worker_module.main(argv=["--source", "x", "--force"])
 
     assert rc == 0
@@ -175,8 +178,20 @@ def test_main_returns_one_when_doc_types_config_invalid(small_config, tmp_path, 
 def test_nice_env_var_applied(small_config, monkeypatch):
     """DOCSERVER_INGEST_NICE should be passed to os.nice."""
     monkeypatch.setenv("DOCSERVER_INGEST_NICE", "10")
-    with patch.object(worker_module, "load_config", return_value=small_config), patch.object(
-        worker_module.os, "nice"
-    ) as mock_nice:
+    with (
+        patch.object(worker_module, "load_config", return_value=small_config),
+        patch.object(worker_module.os, "nice") as mock_nice,
+    ):
         _ = worker_module.main(argv=[])
     mock_nice.assert_called_once_with(10)
+
+
+def test_main_succeeds_when_doc_types_path_is_directory(small_config, tmp_path, monkeypatch):
+    """A directory at the doc-types path (Docker's missing-file mount) falls back
+    to the defaults instead of failing every ingestion pass (F10, F15)."""
+    directory = tmp_path / "document-types.yml"
+    directory.mkdir()
+    monkeypatch.setenv("DOCSERVER_DOCUMENT_TYPES_CONFIG", str(directory))
+    with patch.object(worker_module, "load_config", return_value=small_config):
+        rc = worker_module.main(argv=[])
+    assert rc == 0

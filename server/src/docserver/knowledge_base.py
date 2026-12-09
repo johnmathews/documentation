@@ -142,7 +142,7 @@ _BM25_CONTENT_WEIGHT = 1.0
 
 # Characters that are FTS5 query operators. Stripped from raw user queries so
 # typing a literal `"foo*bar"` does not raise a syntax error.
-_FTS5_OPERATOR_RE = re.compile(r'[\"\'\*\(\)\-:^]')
+_FTS5_OPERATOR_RE = re.compile(r"[\"\'\*\(\)\-:^]")
 
 
 def _sanitize_fts_query(query: str) -> str:
@@ -380,8 +380,7 @@ class KnowledgeBase:
                 # its data, so DELETE-then-INSERT is the upsert pattern.
                 _ = conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
                 _ = conn.execute(
-                    "INSERT INTO chunks_fts (title, content, doc_id, source) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT INTO chunks_fts (title, content, doc_id, source) VALUES (?, ?, ?, ?)",
                     (
                         str(metadata.get("title") or ""),
                         content,
@@ -478,12 +477,9 @@ class KnowledgeBase:
             )
             if fts_chunk_rows:
                 fts_doc_ids = [(row[2],) for row in fts_chunk_rows]
+                _ = conn.executemany("DELETE FROM chunks_fts WHERE doc_id = ?", fts_doc_ids)
                 _ = conn.executemany(
-                    "DELETE FROM chunks_fts WHERE doc_id = ?", fts_doc_ids
-                )
-                _ = conn.executemany(
-                    "INSERT INTO chunks_fts (title, content, doc_id, source) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT INTO chunks_fts (title, content, doc_id, source) VALUES (?, ?, ?, ?)",
                     fts_chunk_rows,
                 )
 
@@ -546,9 +542,7 @@ class KnowledgeBase:
 
     def get_all_doc_ids_for_source(self, source_name: str) -> set[str]:
         """Return all doc_ids belonging to a source."""
-        rows = self._fetchall(
-            "SELECT doc_id FROM documents WHERE source = ?", (source_name,)
-        )
+        rows = self._fetchall("SELECT doc_id FROM documents WHERE source = ?", (source_name,))
         return {str(row["doc_id"]) for row in rows}
 
     def _dense_search(
@@ -683,7 +677,8 @@ class KnowledgeBase:
 
     @staticmethod
     def _rrf_fuse(
-        ranked_lists: list[list[SearchResult]], k: int = _RRF_K,
+        ranked_lists: list[list[SearchResult]],
+        k: int = _RRF_K,
     ) -> list[tuple[str, float]]:
         """Reciprocal Rank Fusion of multiple ranked candidate lists.
 
@@ -846,9 +841,7 @@ class KnowledgeBase:
         )
 
         if rows:
-            doc["content"] = "\n\n".join(
-                str(row["content"]) for row in rows if row["content"]
-            )
+            doc["content"] = "\n\n".join(str(row["content"]) for row in rows if row["content"])
 
         return doc
 
@@ -867,7 +860,8 @@ class KnowledgeBase:
         Returns the number of documents migrated.
         """
         rows = self._fetchall(
-            "SELECT doc_id, is_chunk FROM documents WHERE source = ?", (old_name,),
+            "SELECT doc_id, is_chunk FROM documents WHERE source = ?",
+            (old_name,),
         )
 
         if not rows:
@@ -998,7 +992,17 @@ class KnowledgeBase:
                 category = "root_docs"
 
             if source not in sources:
-                sources[source] = {"root_docs": [], "docs": [], "journal": [], "engineering_team": [], "pdf": [], "learning_journal": [], "research": [], "skills": [], "runbooks": []}
+                sources[source] = {
+                    "root_docs": [],
+                    "docs": [],
+                    "journal": [],
+                    "engineering_team": [],
+                    "pdf": [],
+                    "learning_journal": [],
+                    "research": [],
+                    "skills": [],
+                    "runbooks": [],
+                }
             sources[source][category].append(doc)
 
         def _sort_key_title(d: dict[str, _Scalar]) -> str:
@@ -1018,7 +1022,9 @@ class KnowledgeBase:
                     "journal": sorted(cats["journal"], key=_sort_key_created, reverse=True),
                     "engineering_team": sorted(cats["engineering_team"], key=_sort_key_title),
                     "pdf": sorted(cats["pdf"], key=_sort_key_title),
-                    "learning_journal": sorted(cats["learning_journal"], key=_sort_key_created, reverse=True),
+                    "learning_journal": sorted(
+                        cats["learning_journal"], key=_sort_key_created, reverse=True
+                    ),
                     "research": sorted(cats["research"], key=_sort_key_created, reverse=True),
                     "skills": sorted(cats["skills"], key=_sort_key_title),
                     "runbooks": sorted(cats["runbooks"], key=_sort_key_title),
@@ -1031,6 +1037,7 @@ class KnowledgeBase:
         query: str,
         n_results: int = 20,
         source_filter: str | None = None,
+        exclude_types: list[str] | None = None,
     ) -> list[dict[str, _Scalar]]:
         """Hybrid parent-doc search: BM25 + dense + RRF, deduplicated to parents.
 
@@ -1043,12 +1050,28 @@ class KnowledgeBase:
 
         The returned ``score`` field is the RRF score (higher = better) — a
         contract change from the legacy ChromaDB-distance scale.
+
+        ``exclude_types`` drops docs whose ``type`` is listed (exact,
+        case-sensitive names). Both legs filter, and the parent's SQLite
+        ``type`` is checked again before a row is returned: Chroma's ``$nin``
+        keeps chunks that have no ``type`` key, and chunks embedded before
+        type sync have none. Each row carries the parent's metadata
+        (contract C1):
+        ``doc_id, source, file_path, title, created_at, modified_at, score,
+        snippet, type``. Parent metadata comes from one metadata-only SELECT,
+        so a parent's content is never loaded.
         """
         dense = self._dense_search(
-            query, n_results=_RRF_CANDIDATE_K, source_filter=source_filter,
+            query,
+            n_results=_RRF_CANDIDATE_K,
+            source_filter=source_filter,
+            exclude_types=exclude_types,
         )
         bm25 = self._bm25_search_chunks(
-            query, n_results=_RRF_CANDIDATE_K, source_filter=source_filter,
+            query,
+            n_results=_RRF_CANDIDATE_K,
+            source_filter=source_filter,
+            exclude_types=exclude_types,
         )
 
         by_id: dict[str, SearchResult] = {r["doc_id"]: r for r in bm25}
@@ -1075,17 +1098,25 @@ class KnowledgeBase:
         # chunk per parent.
         reranked = _rerank(query, l1_top, top_k=len(l1_top))
 
+        def _parent_of(chunk_id: str) -> str:
+            return chunk_id.split("#chunk")[0] if "#chunk" in chunk_id else chunk_id
+
+        parents = self._get_parent_metadata({_parent_of(c["doc_id"]) for c in reranked})
+        excluded = set(exclude_types or ())
+
         seen_parents: set[str] = set()
         parent_docs: list[dict[str, _Scalar]] = []
         for chunk in reranked:
-            doc_id = chunk["doc_id"]
-            parent_id = doc_id.split("#chunk")[0] if "#chunk" in doc_id else doc_id
+            parent_id = _parent_of(chunk["doc_id"])
             if parent_id in seen_parents:
                 continue
             seen_parents.add(parent_id)
 
-            doc = self.get_document(parent_id)
+            doc = parents.get(parent_id)
             if doc is None:
+                continue
+            doc_type = str(doc["type"] or "documentation")
+            if doc_type in excluded:
                 continue
             parent_docs.append(
                 {
@@ -1097,12 +1128,33 @@ class KnowledgeBase:
                     "modified_at": doc["modified_at"],
                     "score": chunk["score"],
                     "snippet": str(chunk["content"])[:200],
+                    "type": doc_type,
                 }
             )
             if len(parent_docs) >= n_results:
                 break
 
         return parent_docs
+
+    def _get_parent_metadata(self, parent_ids: set[str]) -> dict[str, dict[str, _Scalar]]:
+        """Return search-result metadata for *parent_ids*, keyed by doc_id.
+
+        Selects only the columns a search row needs, never ``content``.
+        """
+        if not parent_ids:
+            return {}
+        ids = sorted(parent_ids)
+        # Only "?" placeholders are interpolated; the ids are bound parameters.
+        placeholders = ",".join("?" * len(ids))
+        rows = self._fetchall(
+            f"""
+            SELECT doc_id, source, file_path, title, created_at, modified_at, type
+            FROM documents
+            WHERE doc_id IN ({placeholders})
+            """,
+            tuple(ids),
+        )
+        return {str(row["doc_id"]): _row_to_dict(row) for row in rows}
 
     def get_sources_summary(self) -> list[SourceSummary]:
         """Return per-source summary: source, file_count, chunk_count, last_indexed."""
@@ -1136,13 +1188,17 @@ class KnowledgeBase:
         are excluded — only one row per source file is returned. The
         ``type`` field (W2.5) lets the webapp render badges and apply the
         type-filter inline without a second roundtrip.
+
+        Contract C2: each row is ``doc_id, source, file_path, title,
+        created_at, modified_at, size_bytes, type, line_count``.
         """
         # line_count is derived from the stored parent-doc content so the
         # webapp's per-source table can show it without a second roundtrip.
         # Newlines + 1; NULL/empty content (e.g. PDFs) → 0.
         rows = self._fetchall(
             """
-            SELECT doc_id, file_path, title, modified_at, type,
+            SELECT doc_id, source, file_path, title, created_at, modified_at,
+                   size_bytes, type,
                    CASE
                        WHEN content IS NULL OR content = '' THEN 0
                        ELSE LENGTH(content)
@@ -1211,7 +1267,9 @@ class KnowledgeBase:
             )
 
     def backfill_types_if_needed(
-        self, doc_types_config: DocTypesConfig, config_path: str | None,
+        self,
+        doc_types_config: DocTypesConfig,
+        config_path: str | None,
     ) -> int:
         """Reclassify every doc when ``document-types.yml`` changes; otherwise no-op.
 
@@ -1247,9 +1305,7 @@ class KnowledgeBase:
             extra={"event": "doc_types_backfill_start"},
         )
 
-        rows = self._fetchall(
-            "SELECT doc_id, source, file_path, type FROM documents"
-        )
+        rows = self._fetchall("SELECT doc_id, source, file_path, type FROM documents")
         sqlite_updates: list[tuple[str, str]] = []
         chroma_updates: dict[str, str] = {}
         for row in rows:
@@ -1326,7 +1382,10 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
 
     def update_source_check(
-        self, source: str, *, error: str | None = None,
+        self,
+        source: str,
+        *,
+        error: str | None = None,
     ) -> None:
         """Record the result of a scan attempt for *source*.
 

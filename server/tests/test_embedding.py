@@ -130,12 +130,16 @@ class TestUnload:
         assert ef.unload() is True
         assert ef.unload() is False
 
-    def test_unload_logs_event(self, ef: OnnxEmbeddingFunction, caplog: pytest.LogCaptureFixture) -> None:
+    def test_unload_logs_event(
+        self, ef: OnnxEmbeddingFunction, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """unload() should log when it actually unloads."""
         ef(["trigger load"])
         with caplog.at_level("INFO", logger="docserver.embedding"):
             ef.unload()
-        assert any("model_unloaded" in r.message or "unloaded" in r.message for r in caplog.records)
+        assert any(
+            "model_unloaded" in r.message or "unloaded" in r.message for r in caplog.records
+        )
 
 
 class TestModelDownload:
@@ -173,9 +177,10 @@ class TestDefaultModelDir:
 
         env = os.environ.copy()
         env.pop("DOCSERVER_MODEL_DIR", None)
-        with patch.dict("os.environ", env, clear=True), patch(
-            "docserver.embedding.Path"
-        ) as MockPath:
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch("docserver.embedding.Path") as MockPath,
+        ):
             # Simulate /data existing (container environment)
             mock_parent = MagicMock()
             mock_parent.parent.exists.return_value = True
@@ -189,9 +194,10 @@ class TestDefaultModelDir:
 
         env = os.environ.copy()
         env.pop("DOCSERVER_MODEL_DIR", None)
-        with patch.dict("os.environ", env, clear=True), patch(
-            "docserver.embedding.Path"
-        ) as MockPath:
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch("docserver.embedding.Path") as MockPath,
+        ):
             # Simulate /data not existing (local dev)
             mock_container = MagicMock()
             mock_container.parent.parent.exists.return_value = False

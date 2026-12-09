@@ -1,7 +1,8 @@
 # Documentation UI
 
 A web interface for browsing, searching, and chatting with documentation indexed by the
-[documentation MCP server](https://github.com/johnmathews/documentation-mcp-server). Built with SvelteKit and styled
+[documentation MCP server](../server/README.md), which lives beside it in `server/` of
+[`johnmathews/documentation`](https://github.com/johnmathews/documentation). Built with SvelteKit and styled
 after the GOV.UK Design System.
 
 ## Features
@@ -37,9 +38,10 @@ API_URL=http://localhost:8080
 
 ## Docker Deployment
 
-Both services run in the same docker-compose stack:
+Both services run in the one compose stack, `server/docker-compose.yml`:
 
 ```bash
+cd ../server
 docker compose up -d
 ```
 

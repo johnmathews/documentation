@@ -63,16 +63,17 @@ services:
       # vectors live in the chroma-data volume mounted on the chroma
       # service above.
       - docserver-data:/data
-      # Configuration. Edit config/sources.yaml on the host (start from
-      # config/sources.example.yaml).
-      - ./config/sources.yaml:/config/sources.yaml:ro
-      # Doc-type classifier rules. Edit config/document-types.yml on the
-      # host (start from config/document-types.example.yml). Missing file
-      # is non-fatal — every doc falls back to type='documentation'.
-      # Editing this file and restarting triggers a one-shot
+      # Configuration: the whole config folder, read-only. It holds
+      # sources.yaml (required; start from config/sources.example.yaml) and,
+      # optionally, document-types.yml (start from
+      # config/document-types.example.yml). Mounting the folder rather than
+      # each file means a missing document-types.yml stays missing, so every
+      # doc falls back to type='documentation'. A single-file bind mount of a
+      # missing file made Docker create a directory in its place (F10).
+      # Editing document-types.yml and restarting triggers a one-shot
       # reclassification of every existing doc (SHA256-gated on the
       # ``meta`` table).
-      - ./config/document-types.yml:/config/document-types.yml:ro
+      - ./config:/config:ro
       # Optional: bind-mount a host directory you want indexed as a local
       # source. Add a matching entry under `sources:` in
       # config/sources.yaml whose `path:` is the container-side path

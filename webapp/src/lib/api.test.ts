@@ -138,6 +138,7 @@ describe("searchDocuments with filters", () => {
    "fetch",
    vi.fn().mockResolvedValue({
     ok: true,
+    headers: new Headers(),
     json: () => Promise.resolve(mockResults),
    }),
   );
@@ -151,13 +152,13 @@ describe("searchDocuments with filters", () => {
 
  it("returns all results when no filters are applied", async () => {
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test");
+  const { results } = await searchDocuments("test");
   expect(results).toHaveLength(3);
  });
 
  it("filters by createdAfter", async () => {
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test", { createdAfter: "2025-03-01" });
+  const { results } = await searchDocuments("test", { createdAfter: "2025-03-01" });
   expect(results).toHaveLength(2);
   expect(results.map((r) => r.doc_id)).toContain("repo:docs/b.md");
   expect(results.map((r) => r.doc_id)).toContain("other:docs/c.md");
@@ -165,7 +166,7 @@ describe("searchDocuments with filters", () => {
 
  it("filters by createdBefore", async () => {
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test", { createdBefore: "2025-03-01" });
+  const { results } = await searchDocuments("test", { createdBefore: "2025-03-01" });
   expect(results).toHaveLength(2);
   expect(results.map((r) => r.doc_id)).toContain("repo:docs/a.md");
   expect(results.map((r) => r.doc_id)).toContain("other:docs/c.md");
@@ -173,19 +174,19 @@ describe("searchDocuments with filters", () => {
 
  it("filters by modifiedAfter", async () => {
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test", { modifiedAfter: "2025-05-01" });
+  const { results } = await searchDocuments("test", { modifiedAfter: "2025-05-01" });
   expect(results).toHaveLength(2);
  });
 
  it("filters by modifiedBefore", async () => {
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test", { modifiedBefore: "2025-05-01" });
+  const { results } = await searchDocuments("test", { modifiedBefore: "2025-05-01" });
   expect(results).toHaveLength(2);
  });
 
  it("combines multiple date filters", async () => {
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test", {
+  const { results } = await searchDocuments("test", {
    createdAfter: "2025-02-01",
    createdBefore: "2025-12-01",
   });
@@ -195,7 +196,7 @@ describe("searchDocuments with filters", () => {
 
  it("passes documents with null dates through date filters", async () => {
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test", {
+  const { results } = await searchDocuments("test", {
    createdAfter: "2025-01-01",
    modifiedBefore: "2025-12-31",
   });
@@ -233,7 +234,7 @@ describe("searchDocuments with filters", () => {
 
  it("explicit docType wins over excludeNotDocs", async () => {
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test", {
+  const { results } = await searchDocuments("test", {
    docType: "not-docs",
    excludeTypes: ["not-docs"],
   });
@@ -250,16 +251,16 @@ describe("searchDocuments with filters", () => {
   }));
   vi.stubGlobal(
    "fetch",
-   vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(many) }),
+   vi.fn().mockResolvedValue({ ok: true, headers: new Headers(), json: () => Promise.resolve(many) }),
   );
   const { searchDocuments } = await import("$lib/api");
 
-  const narrowed = await searchDocuments("test", { createdAfter: "2025-01-01" });
+  const { results: narrowed } = await searchDocuments("test", { createdAfter: "2025-01-01" });
   expect(searchUrl().searchParams.get("limit")).toBe("100");
   expect(narrowed).toHaveLength(20);
 
   vi.mocked(fetch).mockClear();
-  const plain = await searchDocuments("test", { source: "repo", excludeTypes: ["not-docs"] });
+  const { results: plain } = await searchDocuments("test", { source: "repo", excludeTypes: ["not-docs"] });
   expect(searchUrl().searchParams.has("limit")).toBe(false);
   expect(plain).toHaveLength(20);
  });
@@ -272,11 +273,43 @@ describe("searchDocuments with filters", () => {
   ];
   vi.stubGlobal(
    "fetch",
-   vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(rows) }),
+   vi.fn().mockResolvedValue({ ok: true, headers: new Headers(), json: () => Promise.resolve(rows) }),
   );
   const { searchDocuments } = await import("$lib/api");
-  const results = await searchDocuments("test", { docType: "documentation" });
+  const { results } = await searchDocuments("test", { docType: "documentation" });
   expect(results.map((r) => r.doc_id)).toEqual(["repo:docs/a.md"]);
+ });
+
+ function degradedFetch(header: string | null) {
+  const headers = new Headers();
+  if (header !== null) headers.set("X-Search-Degraded", header);
+  vi.stubGlobal(
+   "fetch",
+   vi.fn().mockResolvedValue({ ok: true, headers, json: () => Promise.resolve(mockResults) }),
+  );
+ }
+
+ it("reports no degraded stages when the header is absent", async () => {
+  degradedFetch(null);
+  const { searchDocuments } = await import("$lib/api");
+  const { results, degraded } = await searchDocuments("test");
+  expect(results).toHaveLength(3);
+  expect(degraded).toEqual([]);
+ });
+
+ it("reads one degraded stage from X-Search-Degraded", async () => {
+  degradedFetch("dense");
+  const { searchDocuments } = await import("$lib/api");
+  const { results, degraded } = await searchDocuments("test");
+  expect(results).toHaveLength(3);
+  expect(degraded).toEqual(["dense"]);
+ });
+
+ it("reads two degraded stages from X-Search-Degraded", async () => {
+  degradedFetch("dense, rerank");
+  const { searchDocuments } = await import("$lib/api");
+  const { degraded } = await searchDocuments("test");
+  expect(degraded).toEqual(["dense", "rerank"]);
  });
 });
 

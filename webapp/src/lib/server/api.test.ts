@@ -114,6 +114,28 @@ describe("proxyGet", () => {
 		expect(logger.warn).not.toHaveBeenCalled();
 		expect(logger.error).not.toHaveBeenCalled();
 	});
+
+	it("passes a listed upstream header and drops an unlisted one", async () => {
+		mockFetch(async () =>
+			upstream("[]", { headers: { "X-Search-Degraded": "dense", "X-Internal": "secret" } }),
+		);
+		const res = await proxyGet("/api/search?q=x", ["X-Search-Degraded"]);
+		expect(res.headers.get("X-Search-Degraded")).toBe("dense");
+		expect(res.headers.get("X-Internal")).toBeNull();
+		expect(res.headers.get("Content-Type")).toBe("application/json");
+	});
+
+	it("leaves out a listed header the upstream did not send", async () => {
+		mockFetch(async () => upstream("[]"));
+		const res = await proxyGet("/api/search?q=x", ["X-Search-Degraded"]);
+		expect(res.headers.has("X-Search-Degraded")).toBe(false);
+	});
+
+	it("passes no upstream headers when none are listed", async () => {
+		mockFetch(async () => upstream("[]", { headers: { "X-Search-Degraded": "dense" } }));
+		const res = await proxyGet("/api/search?q=x");
+		expect(res.headers.has("X-Search-Degraded")).toBe(false);
+	});
 });
 
 describe("proxyGetRaw", () => {

@@ -217,6 +217,24 @@ describe("chat/stream", () => {
 	});
 });
 
+describe("search", () => {
+	const c = CASES.find((x) => x.route === "./search/+server.ts")!;
+
+	it("forwards X-Search-Degraded from the docs server", async () => {
+		stubFetch(() => new Response("[]", { headers: { "X-Search-Degraded": "dense,rerank" } }));
+		const handler = await handlerFor(c.route, "GET");
+		const res = await handler(eventFor(c));
+		expect(res.headers.get("X-Search-Degraded")).toBe("dense,rerank");
+	});
+
+	it("sends no X-Search-Degraded when the search was healthy", async () => {
+		stubFetch(() => new Response("[]"));
+		const handler = await handlerFor(c.route, "GET");
+		const res = await handler(eventFor(c));
+		expect(res.headers.has("X-Search-Degraded")).toBe(false);
+	});
+});
+
 describe("conversations/[id] DELETE", () => {
 	it("passes a 404 through", async () => {
 		stubFetch(() => new Response('{"error":"Not found"}', { status: 404 }));

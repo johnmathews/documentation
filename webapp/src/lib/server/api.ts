@@ -34,16 +34,23 @@ function logUpstreamFailure(method: string, path: string, duration_ms: number, e
  });
 }
 
-export async function proxyGet(path: string): Promise<Response> {
+/**
+ * GET a JSON endpoint on the docs server. Upstream headers are dropped,
+ * except those named in `passHeaders`, which are copied when present, so
+ * nothing reaches the browser by accident.
+ */
+export async function proxyGet(path: string, passHeaders: string[] = []): Promise<Response> {
  const start = performance.now();
  try {
   const res = await fetch(`${getApiBase()}${path}`);
   const duration_ms = Math.round(performance.now() - start);
   logUpstream("GET", path, res.status, duration_ms);
-  return new Response(res.body, {
-   status: res.status,
-   headers: { "Content-Type": "application/json" },
-  });
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  for (const name of passHeaders) {
+   const value = res.headers.get(name);
+   if (value !== null) headers[name] = value;
+  }
+  return new Response(res.body, { status: res.status, headers });
  } catch (err) {
   logUpstreamFailure("GET", path, Math.round(performance.now() - start), err);
   return new Response(JSON.stringify({ error: "Backend unavailable" }), {

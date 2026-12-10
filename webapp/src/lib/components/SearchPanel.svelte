@@ -25,6 +25,8 @@
 
  let searchQuery = $state("");
  let searchResults: SearchResult[] = $state([]);
+ // Search stages the server reports as failed for the shown results.
+ let degraded: string[] = $state([]);
  let searching = $state(false);
  let searchTimeout: ReturnType<typeof setTimeout> | undefined;
  let hasSearched = $state(false);
@@ -114,41 +116,52 @@
    (modifiedBeforeYear ? 1 : 0),
  );
 
+ // Each search and each clear takes a new id. A response that returns after
+ // a newer one started, or after the box was cleared, is stale and is dropped.
+ let latestRequest = 0;
+
+ async function runSearch() {
+  const request = ++latestRequest;
+  searching = true;
+  hasSearched = true;
+  try {
+   const response = await searchDocuments(searchQuery, buildFilters());
+   if (request === latestRequest) applyResults(response.results, response.degraded);
+  } catch {
+   if (request === latestRequest) applyResults([]);
+  } finally {
+   if (request === latestRequest) searching = false;
+  }
+ }
+
+ // The one place a fresh response lands in component state.
+ function applyResults(results: SearchResult[], failedStages: string[] = []) {
+  searchResults = results;
+  degraded = failedStages;
+ }
+
  function handleSearch() {
   clearTimeout(searchTimeout);
   if (!searchQuery.trim()) {
+   latestRequest++;
+   searching = false;
    searchResults = [];
+   degraded = [];
    hasSearched = false;
    return;
   }
+  // Typing supersedes any search in flight, even before the debounce fires.
+  latestRequest++;
   searching = true;
   hasSearched = true;
-  searchTimeout = setTimeout(async () => {
-   try {
-    searchResults = await searchDocuments(searchQuery, buildFilters());
-   } catch {
-    searchResults = [];
-   } finally {
-    searching = false;
-   }
-  }, 300);
+  searchTimeout = setTimeout(runSearch, 300);
  }
 
  function handleSubmit(e: SubmitEvent) {
   e.preventDefault();
   clearTimeout(searchTimeout);
   if (!searchQuery.trim()) return;
-  searching = true;
-  hasSearched = true;
-  (async () => {
-   try {
-    searchResults = await searchDocuments(searchQuery, buildFilters());
-   } catch {
-    searchResults = [];
-   } finally {
-    searching = false;
-   }
-  })();
+  runSearch();
  }
 
  function clearFilters() {
@@ -502,6 +515,15 @@
  </div>
 
  <div class="search-results">
+  <!-- The live region stays in the DOM so screen readers announce the notice when it appears. -->
+  <div role="status">
+   {#if !searching && degraded.length > 0}
+    <p id="search-degraded-notice" class="degraded-notice">
+     Part of the search service did not respond, so these results come from a reduced search. Some
+     relevant documents may be missing or ranked lower than usual. Try again in a few minutes.
+    </p>
+   {/if}
+  </div>
   {#if searching}
    <div class="search-msg">Searching...</div>
   {:else if hasSearched && searchResults.length === 0}
@@ -915,6 +937,16 @@
   background: var(--focus);
   color: var(--focus-text);
   text-decoration: none;
+ }
+
+ /* GOV.UK inset text: a notice set off by a thick left rule. */
+ .degraded-notice {
+  margin: 15px;
+  padding: 10px 15px;
+  border-left: 5px solid var(--border);
+  font-size: 16px;
+  line-height: 20px;
+  color: var(--text);
  }
 
  /* Results */

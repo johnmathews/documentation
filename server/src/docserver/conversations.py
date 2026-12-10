@@ -6,13 +6,17 @@ and used to improve the chat experience over time.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import sqlite3
 import uuid
 from datetime import UTC, datetime
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +84,19 @@ class ConversationStore:
         self.max_conversations = max(1, max_conversations)
         self._init_db()
 
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a connection, commit on success, roll back on error, always close."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.row_factory = sqlite3.Row
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_db(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversations (
@@ -108,7 +123,7 @@ class ConversationStore:
         now = datetime.now(UTC).isoformat()
         title = _generate_title(messages)
 
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 "INSERT INTO conversations (id, title, created_at, updated_at, page_context, messages) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -162,7 +177,7 @@ class ConversationStore:
     ) -> bool:
         """Update conversation messages. Returns False if not found."""
         now = datetime.now(UTC).isoformat()
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.execute(
                 "UPDATE conversations SET messages = ?, updated_at = ?, page_context = COALESCE(?, page_context) "
                 "WHERE id = ?",
@@ -177,8 +192,7 @@ class ConversationStore:
 
     def get(self, conv_id: str) -> Conversation | None:
         """Get a conversation by ID."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT id, title, created_at, updated_at, page_context, messages "
                 "FROM conversations WHERE id = ?",
@@ -197,8 +211,7 @@ class ConversationStore:
 
     def list_all(self, limit: int = 50) -> list[ConversationSummary]:
         """List conversations, most recent first."""
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
+        with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, title, created_at, updated_at, messages "
                 "FROM conversations ORDER BY updated_at DESC LIMIT ?",
@@ -230,7 +243,7 @@ class ConversationStore:
 
     def delete(self, conv_id: str) -> bool:
         """Delete a conversation. Returns False if not found."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
             return cursor.rowcount > 0
 

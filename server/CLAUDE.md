@@ -27,7 +27,10 @@ how the server and webapp connect, the three databases, and how changes ship.
 ## Key Commands
 
 - `uv sync --group dev` - Install dependencies
-- `uv run pytest tests/ -v` - Run tests (coverage is opt-in: add `--cov --cov-report=term-missing`, as CI does)
+- `uv run pytest tests/ -v` - Run tests (coverage is opt-in: add `--cov --cov-report=term-missing`, as CI does). A
+  leaked SQLite connection fails the suite (`filterwarnings` in `pyproject.toml`): open connections only through the
+  `_connect()` context managers in `knowledge_base.py`, `conversations.py` and `bookmarks.py`, and in tests use
+  `with closing(sqlite3.connect(p)) as conn, conn:`
 - `uv run ruff check src tests && uv run ruff format --check src tests` - Lint and format, as CI
 - `git config blame.ignoreRevsFile .git-blame-ignore-revs` - Once per clone, so blame skips the ruff-format baseline
 - `uv run python -m docserver` - Run server locally

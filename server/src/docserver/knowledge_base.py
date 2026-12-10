@@ -37,6 +37,8 @@ from docserver.embedding import OnnxEmbeddingFunction
 from docserver.reranker import rerank_detailed, reranker_is_loaded
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from chromadb.api.types import Metadata, Where
 
 logger = logging.getLogger(__name__)
@@ -304,6 +306,40 @@ def _require_iso_date(name: str, value: str) -> None:
         )
 
 
+def to_utc_iso(value: str | None) -> str | None:
+    """Return *value*, an ISO 8601 timestamp, as UTC in the stored form.
+
+    ``2026-12-01T23:30:00-05:00`` and ``2026-12-02T04:30:00Z`` both become
+    ``2026-12-02T04:30:00+00:00``, the form ``modified_at`` already uses. A
+    naive timestamp is taken as UTC. None stays None, and a value that is
+    not ISO 8601 comes back unchanged, so a bad value is never lost. So does
+    one whose UTC instant falls outside years 1-9999, such as
+    ``9999-12-31T23:59:59-05:00``: as a query bound it still works as an
+    open-ended limit.
+    """
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
+    except (ValueError, OverflowError):
+        return value
+
+
+def _utc_bound(value: str) -> str:
+    """Convert a validated date bound that carries an offset (or ``Z``) to UTC.
+
+    Bare dates and naive times stay as they are: they compare as prefixes of
+    the stored UTC timestamps, which is already right.
+    """
+    match = _ISO_EXTENDED.fullmatch(value)
+    if match is None or match.group(4) is None:
+        return value
+    return to_utc_iso(value) or value
+
+
 def _escape_like(text: str) -> str:
     """Escape LIKE's wildcards so *text* matches itself (with ESCAPE '\\')."""
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -435,7 +471,7 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
 
     def _init_sqlite(self) -> None:
-        with sqlite3.connect(self._db_path) as conn:
+        with self._connect() as conn:
             # WAL mode lets the ingestion worker write to documents.db while
             # the server reads from it concurrently. This is a per-database
             # persistent setting (stored in the file header) so it survives
@@ -446,6 +482,55 @@ class KnowledgeBase:
             _ = conn.executescript(_SCHEMA)
             self._run_migrations(conn)
             self._backfill_fts(conn)
+            self._backfill_created_utc(conn)
+
+    @staticmethod
+    def _backfill_created_utc(conn: sqlite3.Connection) -> int:
+        """Rewrite every ``created_at`` that is not yet UTC to ``+00:00`` (issue 26).
+
+        Before 2026-12-10 the ingester stored git's ``%aI``, which keeps each
+        author's offset, so string sorting and bounds misplaced documents.
+        Only candidate rows are read (non-NULL, not ending ``+00:00``), so once
+        the database is clean this is one cheap query. NULL stays NULL. A value
+        that won't parse is left as it was and named in one warning; it stays a
+        candidate, so the warning repeats on each init until a re-ingest
+        replaces it. Parent and chunk rows are both converted; Chroma metadata
+        has no ``created_at``. Returns the number of rows changed.
+        """
+        rows = conn.execute(
+            """
+            SELECT doc_id, created_at FROM documents
+            WHERE created_at IS NOT NULL AND created_at NOT LIKE '%+00:00'
+            """
+        ).fetchall()
+        updates: list[tuple[str, str]] = []
+        unparseable: list[str] = []
+        for doc_id, created_at in rows:
+            converted = to_utc_iso(created_at)
+            if converted is None or converted == created_at:
+                unparseable.append(str(doc_id))
+            else:
+                updates.append((converted, doc_id))
+        if updates:
+            _ = conn.executemany("UPDATE documents SET created_at = ? WHERE doc_id = ?", updates)
+        if unparseable:
+            logger.warning(
+                "created_at: %d value(s) are not ISO 8601 and were left as they are: %s",
+                len(unparseable),
+                ", ".join(unparseable[:10]),
+                extra={"event": "created_at_utc_unparseable", "unparseable": len(unparseable)},
+            )
+        logger.log(
+            logging.INFO if rows else logging.DEBUG,
+            "created_at UTC backfill: %d row(s) converted",
+            len(updates),
+            extra={
+                "event": "created_at_utc_backfill",
+                "updated": len(updates),
+                "unparseable": len(unparseable),
+            },
+        )
+        return len(updates)
 
     @staticmethod
     def _backfill_fts(conn: sqlite3.Connection) -> None:
@@ -468,14 +553,24 @@ class KnowledgeBase:
             """
         )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a connection, commit on success, roll back on error, always close.
+
+        ``with sqlite3.connect(...)`` only ends the transaction; it never closes
+        the connection, so each call leaked one until garbage collection.
+        """
         conn = sqlite3.connect(self._db_path)
-        conn.row_factory = sqlite3.Row
-        # Re-assert busy timeout per connection — WAL still serialises writers,
-        # so a 5s wait gives concurrent transactions room before we surface
-        # SQLITE_BUSY to the caller.
-        _ = conn.execute("PRAGMA busy_timeout=5000")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            # Re-assert busy timeout per connection — WAL still serialises writers,
+            # so a 5s wait gives concurrent transactions room before we surface
+            # SQLITE_BUSY to the caller.
+            _ = conn.execute("PRAGMA busy_timeout=5000")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     @staticmethod
     def _run_migrations(conn: sqlite3.Connection) -> None:
@@ -1097,13 +1192,14 @@ class KnowledgeBase:
         first for the dates, A-Z for ``path``.
 
         Dates must be ISO 8601 (``2026-12-01``, ``2026-12-01T08:00``,
-        ``2026-12-01T08:00:00+00:00``) and are compared as strings with the
-        stored timestamps. So a bare date includes its whole day in
-        ``*_after`` and excludes it in ``*_before`` (``[after, before)`` by
-        day); a full timestamp bound is inclusive. Stored timestamps keep the
-        offset they were written with. ``modified_at`` is the mtime of the
-        file in the server's clone, so it moves when a pull rewrites the file,
-        not only when someone edits it.
+        ``2026-12-01T08:00:00+00:00``). Every stored timestamp is UTC
+        (``+00:00``), and a bound that carries an offset or ``Z`` is converted
+        to UTC first; bare dates and naive times are read as UTC. Bounds are
+        then compared as strings with the stored timestamps, so a bare date
+        includes its whole day in ``*_after`` and excludes it in ``*_before``
+        (``[after, before)`` by day); a full timestamp bound is inclusive.
+        ``modified_at`` is the mtime of the file in the server's clone, so it
+        moves when a pull rewrites the file, not only when someone edits it.
 
         Raises:
             ValueError: ``order_by`` is not one of ``QUERY_ORDERS``, or a date
@@ -1121,6 +1217,10 @@ class KnowledgeBase:
         ):
             if value:
                 _require_iso_date(name, value)
+        created_after = _utc_bound(created_after) if created_after else created_after
+        created_before = _utc_bound(created_before) if created_before else created_before
+        modified_after = _utc_bound(modified_after) if modified_after else modified_after
+        modified_before = _utc_bound(modified_before) if modified_before else modified_before
         conditions: list[str] = ["(is_chunk = FALSE OR chunk_index IS NULL)"]
         params: list[str | int] = []
 

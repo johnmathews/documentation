@@ -1702,6 +1702,80 @@ class TestBulkGitCreatedAt:
 
 
 # ---------------------------------------------------------------------------
+# Created dates are stored in UTC (issue 26)
+# ---------------------------------------------------------------------------
+
+
+def _commit_with_author_date(repo_dir: Path, name: str, author_date: str) -> Path:
+    """Commit *name* with a fixed author date, offset included."""
+    file_path = repo_dir / name
+    file_path.write_text(f"# {name}")
+    env = {**os.environ, "GIT_AUTHOR_DATE": author_date, "GIT_COMMITTER_DATE": author_date}
+    subprocess.run(["git", "add", name], cwd=repo_dir, capture_output=True, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", f"add {name}"],
+        cwd=repo_dir,
+        capture_output=True,
+        check=True,
+        env=env,
+    )
+    return file_path
+
+
+@pytest.fixture
+def offset_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A repo whose two files were added by authors at -05:00 and +01:00."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init"], cwd=repo_dir, capture_output=True, check=True)
+    for key, value in (("user.email", "test@test.com"), ("user.name", "Test")):
+        subprocess.run(
+            ["git", "config", key, value], cwd=repo_dir, capture_output=True, check=True
+        )
+    early = _commit_with_author_date(repo_dir, "early.md", "2026-12-01T23:30:00-05:00")
+    late = _commit_with_author_date(repo_dir, "late.md", "2026-12-02T01:00:00+01:00")
+    return repo_dir, early, late
+
+
+class TestCreatedAtIsUtc:
+    """git's %aI keeps the author's offset; the parser stores UTC."""
+
+    def test_per_file_lookup_returns_utc(self, offset_repo):
+        repo_dir, early, late = offset_repo
+        assert DocumentParser._git_created_at(early, repo_dir) == "2026-12-02T04:30:00+00:00"
+        assert DocumentParser._git_created_at(late, repo_dir) == "2026-12-02T00:00:00+00:00"
+
+    def test_bulk_lookup_returns_utc(self, offset_repo):
+        repo_dir, early, late = offset_repo
+        result = DocumentParser._bulk_git_created_at([early, late], repo_dir)
+        assert result == {
+            early: "2026-12-02T04:30:00+00:00",
+            late: "2026-12-02T00:00:00+00:00",
+        }
+
+    def test_parsed_document_carries_utc_created_at(self, offset_repo):
+        repo_dir, early, _late = offset_repo
+        doc = DocumentParser().parse_markdown(early, "src", repo_dir)
+        assert doc["metadata"]["created_at"] == "2026-12-02T04:30:00+00:00"
+
+    def test_ingested_rows_sort_and_filter_by_instant(self, offset_repo, tmp_path):
+        """The issue's two rows, parsed from git and stored after init (no backfill)."""
+        repo_dir, early, late = offset_repo
+        kb = KnowledgeBase(str(tmp_path / "data"))
+        try:
+            parser = DocumentParser()
+            for path in (early, late):
+                doc = parser.parse_markdown(path, "src", repo_dir)
+                kb.upsert_document(doc["doc_id"], "", {**doc["metadata"], "is_chunk": False})
+            by_created = kb.query_documents(order_by="created")
+            after = kb.query_documents(created_after="2026-12-02T02:00:00+00:00")
+        finally:
+            kb.close()
+        assert [d["doc_id"] for d in by_created] == ["src:early.md", "src:late.md"]
+        assert [d["doc_id"] for d in after] == ["src:early.md"]
+
+
+# ---------------------------------------------------------------------------
 # Batch ingestion integration tests
 # ---------------------------------------------------------------------------
 

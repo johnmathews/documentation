@@ -33,6 +33,14 @@ packages = ["src/docserver"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# A leaked SQLite connection fails the suite. Python ignores ResourceWarning by
+# default, so the first filter makes "unclosed database" raise inside __del__; pytest
+# reports that as an unraisable exception, and the second filter turns that into a
+# test failure. Unclosed files stay ignored.
+filterwarnings = [
+    "error:unclosed database:ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
 
 [tool.coverage.run]
 source = ["docserver"]

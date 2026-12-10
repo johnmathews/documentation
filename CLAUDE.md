@@ -146,8 +146,8 @@ reflect real UI behaviour. This applies to every form of frontend-only check, in
 - `conversations.db` and `bookmarks.db` are separate from `documents.db`, and unlike it they cannot be rebuilt (see
   *The three databases*).
 - The doc-ID colon must not be url-encoded away by router or fetch code.
-- `config/sources.yaml` is bind-mounted read-only in Docker; editing requires `docker compose restart docserver` to take
-  effect. `config/sources.local.yaml` is the gitignored local-dev variant.
+- `server/config/` is bind-mounted read-only at `/config` in Docker (`sources.yaml`, optional `document-types.yml`);
+  editing either requires `docker compose restart docserver` to take effect. `config/sources.local.yaml` is the gitignored local-dev variant.
 - Never run `git add` from a parent folder that still holds nested `.git` folders: git records gitlinks instead of
   files.
 

@@ -392,13 +392,14 @@ For a more atomic snapshot, stop the stack first (`docker compose stop`) so neit
 
 ### Restore
 
-Stop the stack, restore both volumes, then start:
+Stop the stack, restore both volumes, then start. Compose prefixes volume names with the project name, which is the
+folder name (`server`) unless `COMPOSE_PROJECT_NAME` is set; `docker volume ls` shows the real names.
 
 ```bash
 docker compose down
-docker run --rm -v unified-documentation-server_docserver-data:/data \
+docker run --rm -v server_docserver-data:/data \
   -v /backup/docserver-data:/backup busybox sh -c 'cp -a /backup/. /data/'
-docker run --rm -v unified-documentation-server_chroma-data:/chroma-data \
+docker run --rm -v server_chroma-data:/chroma-data \
   -v /backup/chroma-data:/backup busybox sh -c 'cp -a /backup/. /chroma-data/'
 docker compose up -d
 ```
@@ -418,7 +419,7 @@ nuke just that volume and the SQLite metadata will tell the worker to re-embed e
 
 ```bash
 docker compose down
-docker volume rm unified-documentation-server_chroma-data
+docker volume rm server_chroma-data
 docker compose up -d
 ```
 

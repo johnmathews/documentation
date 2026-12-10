@@ -1040,12 +1040,15 @@ class KnowledgeBase:
         if doc.get("content"):
             return doc
 
-        # Reassemble from chunks ordered by chunk_index.
+        # Reassemble from chunks ordered by chunk_index. Match the exact
+        # "<doc_id>#chunk" prefix: with LIKE, "_" and "%" in a path would be
+        # wildcards and ASCII case would be ignored.
+        prefix = f"{doc_id}#chunk"
         rows = self._fetchall(
             "SELECT content FROM documents "
-            + "WHERE doc_id LIKE ? AND is_chunk = TRUE "
+            + "WHERE is_chunk = TRUE AND substr(doc_id, 1, ?) = ? "
             + "ORDER BY chunk_index",
-            (f"{doc_id}#chunk%",),
+            (len(prefix), prefix),
         )
 
         if rows:

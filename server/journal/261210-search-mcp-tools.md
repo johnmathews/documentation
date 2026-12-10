@@ -1,0 +1,84 @@
+# W7: one tool implementation for chat and MCP, get_document paging
+
+> Purpose: record why the chat agent and the MCP server now share one implementation of each tool, what changed in
+> their output, and what was measured. Unit W7 of run `manual-20261209T221649Z`, lane a.
+
+## 1. The problem
+
+The five tools (`search_docs`, `query_docs`, `get_document`, `list_sources`, `get_bookmarks`) existed twice in
+`server.py`:
+
+- `_execute_chat_tool` served the chat agent;
+- the MCP tool bodies served MCP clients.
+
+The two copies had drifted apart. Search had two formats (`[source:path] title (score:0.95)` against
+`--- title --- / Source: ... | File: ...`). `get_document` read the raw row, so a PDF parent, whose own row is empty,
+came back with no text. The MCP version returned the whole document whatever its size, and the chat version cut
+it at 6 000 characters with no way to read further.
+
+## 2. What changed
+
+1. **`docserver/tools.py`.** The module holds:
+   - `run_search_docs`, `run_query_docs`, `run_get_document`, `run_list_sources` and `run_get_bookmarks`;
+   - `ToolCaps`, which sets what differs per caller: `CHAT_CAPS` (3 results by default, 10 at most; 300-character
+     snippets; 6 000-character pages; 20 `query_docs` rows) and `MCP_CAPS` (10 and 50; full chunks; 20 000 default
+     and 100 000 max page; 100 rows);
+   - `ToolError` and its subclass `DocumentNotFound`.
+
+   The `search` log line, `search_log_extra` and `_process_memory_mb` moved here from `server.py`. The log line keeps
+   its message text but is now logged by `docserver.tools`.
+2. **Both callers use it.**
+   - `_execute_chat_tool` coerces the model's input and dispatches, and turns a `ToolError` back into the text the
+     model read before (`Document 'x' not found.`).
+   - The MCP tool bodies call the same functions. There, a missing document raises, and FastMCP returns
+     `isError=true`.
+3. **One search format:**
+
+   ```text
+   [n] title — source:path § section
+   doc_id: <parent> | chunk: <chunk id> | score: 0.00
+   <text>
+   ```
+
+   The chat tool-call summary now counts `^\[\d+\] ` headers. It used to count blank lines, which miscounted
+   snippets with paragraphs.
+4. **`get_document` pages.**
+   - It reads `kb.get_full_document`, so a PDF parent is rebuilt from its chunks.
+   - It returns JSON: the metadata plus `total_chars`, `offset`, `returned_chars`, `next_offset` and `content`, with a
+     `note` when more follows.
+   - MCP gains `offset` and `max_chars`; the chat schema gains `offset`.
+5. **Chunk reassembly fixed.** `get_full_document` matched chunks with `LIKE '<doc_id>#chunk%'`.
+   - `_` and `%` in a path acted as wildcards: `docs:a_b.md` also collected `docs:axb.md`'s chunks.
+   - LIKE ignores ASCII case: `README.md` collected `readme.md`'s chunks.
+   - It now compares the exact prefix with `substr`. Red tests were in `708fb41`; the fix is `819f394`.
+
+## 3. Evidence
+
+These ran against the local corpus on port 8093, using a real MCP client (`mcp.client.streamable_http`).
+
+- **Confirmed:** `get_document` on `pi-harness:packages/coding-agent/CHANGELOG.md` (365 145 characters) returned 19
+  pages: 18 × 20 000 plus 5 145. Each page carried `next_offset` and a note. The joined pages equal the stored
+  document exactly.
+- **Confirmed:** `get_document` on `nope:missing.md` returned `isError = True`, with the text
+  `Document 'nope:missing.md' not found.`
+- **Confirmed:** `grep -n "def .*format.*search\|--- {" server/src/docserver/server.py` finds nothing.
+- **Confirmed:** the full suite passes (656 tests) and ruff is clean. Red tests were in `8d284f9`, and the green change
+  is `65ee6f0`.
+
+## 4. Correction to the W6 entry
+
+[`261210-search-mcp-async.md`](261210-search-mcp-async.md) §2.2 says the `/rescan` event names are unchanged. One is
+new: `_start_background_cycle` logs an unexpected exception with `event=rescan_failed`. The old code logged the
+exception with no event.
+
+## 5. What is deliberately not done
+
+- **`query_docs` filters still use LIKE.** `file_path_contains` and `title_contains` treat `_` and `%` as wildcards.
+  These filters only over-match, so the impact is small, and W8 reworks them. Fix it there.
+- **Chunk overlap repeats in rebuilt documents.** A document rebuilt from chunks repeats each chunk's ~100-character
+  overlap. This predates W7; `get_full_document` behaved this way for the webapp already. Markdown parents store
+  their own text and are unaffected.
+- **A literal `[n] ` line can miscount.** A snippet line starting with `[n] ` would count as an extra result in the
+  chat tool-call summary. The summary is display-only.
+- **Some chat output changed.** Chat `list_sources` and `query_docs` output is unchanged. Chat search output changed
+  format, and chat `get_document` now returns a page object.

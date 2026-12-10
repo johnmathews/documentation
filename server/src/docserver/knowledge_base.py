@@ -281,15 +281,27 @@ QUERY_ORDERS: dict[str, str] = {
 _CHROMA_RECONCILE_PAGE = 500
 
 
+# The extended ISO 8601 form the stored timestamps use, so bounds compare
+# correctly as strings. fromisoformat alone also takes "20261201", week dates
+# and a space separator, which would compare wrongly.
+_ISO_EXTENDED = re.compile(
+    r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?"
+)
+
+
 def _require_iso_date(name: str, value: str) -> None:
-    """Raise ValueError unless *value* parses as an ISO 8601 date or datetime."""
-    try:
-        datetime.fromisoformat(value)
-    except ValueError:
+    """Raise ValueError unless *value* is an extended-form ISO 8601 date or datetime."""
+    valid = _ISO_EXTENDED.fullmatch(value) is not None
+    if valid:
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            valid = False
+    if not valid:
         raise ValueError(
             f"{name} must be an ISO 8601 date such as 2026-12-01 or "
             f"2026-12-01T08:00:00+00:00; got {value!r}"
-        ) from None
+        )
 
 
 def _escape_like(text: str) -> str:

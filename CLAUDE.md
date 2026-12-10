@@ -5,8 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 This is the **documentation monorepo** (`johnmathews/documentation`). It holds both halves of the unified documentation
 system, each in its own folder with its own `CLAUDE.md`, toolchain, docs and journal:
 
-- `server/` — Python backend (FastMCP + REST). Read `server/CLAUDE.md`. Its decisions in force: `server/docs/adr/in-force.md`;
-  its production deploy: `server/docs/operations.md` → *Production deploy*.
+- `server/` — Python backend (FastMCP + REST). Read `server/CLAUDE.md`. Its decisions in force:
+  `server/docs/adr/in-force.md`; its production deploy: `server/docs/operations.md` → *Production deploy*.
 - `webapp/` — SvelteKit frontend. Read `webapp/CLAUDE.md`.
 
 Until 2026-12-09 these were two repos, `johnmathews/unified-documentation-server` and
@@ -117,8 +117,10 @@ One repo, two parts. A change that spans both lands as one branch.
 CI is split by part: `.github/workflows/server.yml` and `webapp.yml` each run only when their folder changes, and a
 change to prose alone (`**/*.md`, `docs/`, `journal/`) runs neither. `server.yml` also runs when
 `webapp/src/lib/api.ts` changes, because the web contract test reads it. Each runs its tests, then publishes its image.
-`audit.yml` runs pip-audit and npm audit every Monday. It blocks no merge, but a run goes red when an advisory has a fixed release. The ruff-format baseline commit is listed in
-`.git-blame-ignore-revs`; run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once to make blame skip it.
+`audit.yml` runs pip-audit and npm audit every Monday. It blocks no merge. The server job goes red when any advisory
+has a fixed release; the webapp job only for a high or critical production advisory with a fix in the current major.
+The ruff-format baseline commit is listed in `.git-blame-ignore-revs`; run
+`git config blame.ignoreRevsFile .git-blame-ignore-revs` once to make blame skip it.
 
 ## Local frontend always needs a local backend
 
@@ -147,7 +149,8 @@ reflect real UI behaviour. This applies to every form of frontend-only check, in
   *The three databases*).
 - The doc-ID colon must not be url-encoded away by router or fetch code.
 - `server/config/` is bind-mounted read-only at `/config` in Docker (`sources.yaml`, optional `document-types.yml`);
-  editing either requires `docker compose restart docserver` to take effect. `config/sources.local.yaml` is the gitignored local-dev variant.
+  editing either requires `docker compose restart docserver` to take effect. `config/sources.local.yaml` is the
+  gitignored local-dev variant.
 - Never run `git add` from a parent folder that still holds nested `.git` folders: git records gitlinks instead of
   files.
 

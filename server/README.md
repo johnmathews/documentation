@@ -338,7 +338,7 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_INGEST_ON_START`       | `true`                 | Run a cycle at startup. `0` skips it.                                                                |
 | `DOCSERVER_INGEST_TIMEOUT`        | `3600`                 | Total seconds one ingestion worker may run before it is killed. `0` disables.                        |
 | `DOCSERVER_INGEST_STALL_TIMEOUT`  | `300`                  | Seconds a worker may print nothing (outside its git sync) before it is killed. `0` disables.         |
-| `DOCSERVER_DOCUMENT_TYPES_CONFIG` | `/config/document-types.yml` | Doc-type classifier rules. Optional; without the file every doc is `documentation`.            |
+| `DOCSERVER_DOCUMENT_TYPES_CONFIG` | `/config/document-types.yml` | Doc-type classifier rules. Optional; without the file built-in rules apply (journal/, prompts/, lock files) and the rest is `documentation`. |
 | `DOCSERVER_MAX_CONVERSATIONS`     | `1000`                 | Chat conversations kept; older ones are pruned.                                                    |
 | `DOCSERVER_MODEL_DIR`             | `/data/models/all-mpnet-base-v2` | Embedding model directory.                                                               |
 | `DOCSERVER_RERANKER_MODEL_DIR`    | `/data/models/ms-marco-MiniLM-L6-v2` | Reranker model directory.                                                            |

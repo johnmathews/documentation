@@ -541,7 +541,7 @@ Set in `docker-compose.yml` under `environment`, or in a `.env` file alongside `
 | `DOCSERVER_EMBEDDING_BATCH_SIZE` | `8` | Chunks per ONNX forward pass. The transient activation tensor during inference is roughly proportional to `batch_size × seq_len × hidden_dim × num_layers × bytes_per_value`; on the infra VM (Linux x86-64, int8 quantised AVX2 model) we measured peaks of ~430 MB at batch=4, ~580 MB at batch=8, ~750 MB at batch=16, and ~810 MB at batch=32. The default of 8 was sized for the old 768 MB container `mem_limit` (now 1024 MB); raise on hosts with more headroom. Per-chunk inference time is roughly equal across batch=4..16. |
 | `DOCSERVER_INGEST_TIMEOUT` | `3600` | Total seconds one ingestion worker may run before the supervisor kills it. YAML key `ingest_timeout`. `0` disables. See *Ingestion limits*. |
 | `DOCSERVER_INGEST_STALL_TIMEOUT` | `300` | Seconds a worker may print no output (outside its git sync) before the supervisor kills it. YAML key `ingest_stall_timeout`. `0` disables. See *Ingestion limits*. |
-| `DOCSERVER_DOCUMENT_TYPES_CONFIG` | `/config/document-types.yml` | Doc-type classifier rules. When the `.yml` file is missing the server tries its `.yaml` sibling; when neither exists every doc is `documentation`. A directory at that path (left by an old single-file mount) logs `doc_types_config_is_directory` and falls back to the defaults. |
+| `DOCSERVER_DOCUMENT_TYPES_CONFIG` | `/config/document-types.yml` | Doc-type classifier rules. When the `.yml` file is missing the server tries its `.yaml` sibling; when neither exists the built-in rules apply (`**/journal/**` → `journal`, `**/prompts/**` → `prompt`, `*.lock` and `.DS_Store` → `not-docs`) and every other doc is `documentation`. A directory at that path (left by an old single-file mount) logs `doc_types_config_is_directory` and falls back to the defaults. |
 | `DOCSERVER_MAX_CONVERSATIONS` | `1000` | Chat conversations kept in `conversations.db`; the oldest beyond this are pruned. Invalid values log `conversations_max_invalid` and use the default. |
 | `DOCSERVER_MODEL_DIR` | `/data/models/all-mpnet-base-v2` in Docker | Where the query/ingestion embedding model (all-mpnet-base-v2, ONNX) lives. Seeded from the image (`/app/models-cache`) on first start. Local dev falls back to `~/.cache/docserver/onnx_models/all-mpnet-base-v2`. |
 | `DOCSERVER_RERANKER_MODEL_DIR` | `/data/models/ms-marco-MiniLM-L6-v2` in Docker | Where the reranker model lives. Seeded from the image (`/app/reranker-cache`) when empty. Local dev falls back to `~/.cache/docserver/onnx_models/ms-marco-MiniLM-L6-v2`. |
@@ -597,8 +597,10 @@ Locally, coverage is opt-in: `uv run pytest --cov --cov-report=term-missing`.
 Production runs on the infra VM from a compose file that Ansible renders in the home-server repo:
 
 - **Compose file:** `/srv/infra/docker-compose.yml`, rendered from
-  `proxmox-setup/roles/infra_vm/templates/docker-compose.yml.j2`. That template is where the production env vars live,
-  for example `DOCSERVER_INGEST_TIMEOUT` and `DOCSERVER_INGEST_STALL_TIMEOUT`. Change them there, not by hand on the VM.
+  `proxmox-setup/roles/infra_vm/templates/docker-compose.yml.j2`. That template holds the production env vars; change
+  or add them there, not by hand on the VM. It does not set `DOCSERVER_INGEST_TIMEOUT` or
+  `DOCSERVER_INGEST_STALL_TIMEOUT`, so production runs on the defaults (3600 s and 300 s); add them to the template to
+  change either.
 - **Services:** `documentation-server` (`unified-documentation-server:latest`), `documentation-webapp`
   (`unified-documentation-webapp`, tag `infra_vm_documentation_ui_version`, default `latest`) and
   `documentation-chroma`. Neither image sets a `pull_policy`.

@@ -2326,3 +2326,46 @@ def test_query_documents_bare_date_bounds(kb):
     assert [d["doc_id"] for d in kb.query_documents(modified_before="2026-12-02")] == [
         "src:day.md"
     ]
+
+
+def test_sync_chroma_types_batches(kb, monkeypatch):
+    """Large type changes go to Chroma in batches, not one oversized call (W9 gate N2)."""
+    import docserver.knowledge_base as kb_module
+
+    monkeypatch.setattr(kb_module, "_CHROMA_RECONCILE_PAGE", 2)
+    updates = {}
+    for n in range(5):
+        doc_id = f"src:journal/b{n}.md#chunk0"
+        kb.upsert_document(
+            doc_id,
+            f"Entry {n}.",
+            {
+                "source": "src",
+                "file_path": f"journal/b{n}.md",
+                "title": "B",
+                "chunk_index": 0,
+                "total_chunks": 1,
+                "is_chunk": True,
+                "type": "documentation",
+            },
+        )
+        updates[doc_id] = "journal"
+
+    real_get, real_update = kb._collection.get, kb._collection.update
+    sizes: list[int] = []
+
+    def get(*args, **kwargs):
+        sizes.append(len(kwargs["ids"]))
+        return real_get(*args, **kwargs)
+
+    def update(*args, **kwargs):
+        sizes.append(len(kwargs["ids"]))
+        return real_update(*args, **kwargs)
+
+    with (
+        patch.object(kb._collection, "get", side_effect=get),
+        patch.object(kb._collection, "update", side_effect=update),
+    ):
+        assert kb._sync_chroma_types(updates) is True
+    assert max(sizes) <= 2
+    assert {_chroma_type(kb, i) for i in updates} == {"journal"}

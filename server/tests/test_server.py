@@ -1898,6 +1898,44 @@ class TestSearchDegradation:
         assert client.get("/health").json()["status"] == "healthy"
 
 
+def _age_last_degradation(minutes: float) -> None:
+    """Pretend the last (degraded) search finished *minutes* ago."""
+    from datetime import UTC, datetime, timedelta
+
+    kb = server_module._get_kb()
+    stamp = (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat()
+    with kb._search_health_lock:
+        kb._search_health["last_search_at"] = stamp
+        kb._search_health["last_degraded_at"] = stamp
+
+
+class TestSearchDegradedWindow:
+    """/health counts a degraded last search only for a while (W9 gate N1)."""
+
+    def _degrade(self, app) -> TestClient:
+        server_module._get_kb().update_source_check("docs")
+        client = TestClient(app.streamable_http_app())
+        with _chroma_down():
+            client.get("/api/search", params={"q": "port"})
+        return client
+
+    def test_recent_degradation_counts(self, app):
+        client = self._degrade(app)
+        _age_last_degradation(server_module._SEARCH_DEGRADED_WINDOW_S / 60 - 1)
+        assert client.get("/health").json()["status"] == "degraded"
+
+    def test_old_degradation_expires(self, app):
+        client = self._degrade(app)
+        _age_last_degradation(server_module._SEARCH_DEGRADED_WINDOW_S / 60 + 1)
+        body = client.get("/health").json()
+        assert body["status"] == "healthy"
+        assert body["search"]["last_search_degraded"] is True
+        assert body["search"]["last_degraded_at"] is not None, "still reported"
+
+    def test_window_is_fifteen_minutes(self):
+        assert server_module._SEARCH_DEGRADED_WINDOW_S == 15 * 60
+
+
 class TestNoCors:
     def test_no_cors_headers(self, app):
         client = TestClient(app.streamable_http_app())

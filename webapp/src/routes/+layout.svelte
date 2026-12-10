@@ -12,6 +12,7 @@
  import { goto } from "$app/navigation";
  import { MediaQuery } from "svelte/reactivity";
  import { onMount } from "svelte";
+ import { MAX_PANEL_WIDTH, MIN_PANEL_WIDTH, splitter, storedWidth } from "$lib/resize";
 
  let { children } = $props();
 
@@ -34,53 +35,25 @@
  let searchWidth = $state(SEARCH_DEFAULT_WIDTH);
  let isSearchResizing = $state(false);
 
- function handleResizeStart(e: MouseEvent) {
-  e.preventDefault();
-  isResizing = true;
-  const startX = e.clientX;
-  const startWidth = sidebarWidth;
-
-  function onMove(ev: MouseEvent) {
-   sidebarWidth = Math.max(250, Math.min(800, startWidth + (ev.clientX - startX)));
-  }
-
-  function onUp() {
-   isResizing = false;
-   document.removeEventListener("mousemove", onMove);
-   document.removeEventListener("mouseup", onUp);
-   localStorage.setItem("sidebar-width", String(sidebarWidth));
-  }
-
-  document.addEventListener("mousemove", onMove);
-  document.addEventListener("mouseup", onUp);
- }
-
- function handleSearchResizeStart(e: MouseEvent) {
-  e.preventDefault();
-  isSearchResizing = true;
-  const startX = e.clientX;
-  const startWidth = searchWidth;
-
-  function onMove(ev: MouseEvent) {
-   searchWidth = Math.max(250, Math.min(800, startWidth + (ev.clientX - startX)));
-  }
-
-  function onUp() {
-   isSearchResizing = false;
-   document.removeEventListener("mousemove", onMove);
-   document.removeEventListener("mouseup", onUp);
-   localStorage.setItem("search-width", String(searchWidth));
-  }
-
-  document.addEventListener("mousemove", onMove);
-  document.addEventListener("mouseup", onUp);
- }
-
  let touchStartX = 0;
  let touchStartY = 0;
  let touchStartTime = 0;
  const SWIPE_THRESHOLD = 50;
  const EDGE_ZONE = 30;
+
+ // Edge-swipe gestures for phones. Attached as an action rather than
+ // template handlers: a swipe is a pointer shortcut with keyboard
+ // equivalents (⌘B, the Files button), not a control in its own right.
+ function swipe(node: HTMLElement) {
+  node.addEventListener("touchstart", handleTouchStart, { passive: true });
+  node.addEventListener("touchend", handleTouchEnd, { passive: true });
+  return {
+   destroy() {
+    node.removeEventListener("touchstart", handleTouchStart);
+    node.removeEventListener("touchend", handleTouchEnd);
+   },
+  };
+ }
 
  function handleTouchStart(e: TouchEvent) {
   touchStartX = e.touches[0].clientX;
@@ -116,13 +89,13 @@
   }
   const saved = localStorage.getItem("sidebar-width");
   if (saved) {
-   sidebarWidth = Math.max(250, Math.min(800, parseInt(saved, 10) || DEFAULT_WIDTH));
+   sidebarWidth = storedWidth(saved, DEFAULT_WIDTH);
   } else if (isLargeScreen.current) {
    sidebarWidth = LARGE_DEFAULT_WIDTH;
   }
   const savedSearch = localStorage.getItem("search-width");
   if (savedSearch) {
-   searchWidth = Math.max(250, Math.min(800, parseInt(savedSearch, 10) || SEARCH_DEFAULT_WIDTH));
+   searchWidth = storedWidth(savedSearch, SEARCH_DEFAULT_WIDTH);
   } else if (isLargeScreen.current) {
    searchWidth = SEARCH_LARGE_DEFAULT_WIDTH;
   }
@@ -401,8 +374,7 @@
   ></button>
  {/if}
 
- <!-- svelte-ignore a11y_no_static_element_interactions -->
- <div class="main-area" ontouchstart={handleTouchStart} ontouchend={handleTouchEnd}>
+ <div class="main-area" use:swipe>
   <main class="content">
    {@render children()}
   </main>
@@ -411,6 +383,7 @@
 
 <!-- Panels outside the layout flow — fixed overlays at viewport level -->
 <aside
+ id="sidebar-panel"
  class="sidebar"
  class:open={sidebarOpen}
  class:resizing={isResizing}
@@ -423,12 +396,30 @@
   }}
  />
  {#if !isMobile.current}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="sidebar-resize-handle" onmousedown={handleResizeStart}></div>
+  <div
+   class="sidebar-resize-handle"
+   role="separator"
+   aria-orientation="vertical"
+   aria-label="Resize the files panel"
+   aria-controls="sidebar-panel"
+   aria-valuemin={MIN_PANEL_WIDTH}
+   aria-valuemax={MAX_PANEL_WIDTH}
+   aria-valuenow={sidebarWidth}
+   use:splitter={{
+    getWidth: () => sidebarWidth,
+    setWidth: (w) => (sidebarWidth = w),
+    onDragStart: () => (isResizing = true),
+    onCommit: (w) => {
+     isResizing = false;
+     localStorage.setItem("sidebar-width", String(w));
+    },
+   }}
+  ></div>
  {/if}
 </aside>
 
 <aside
+ id="search-panel"
  class="search-panel"
  class:open={searchOpen}
  class:resizing={isSearchResizing}
@@ -442,8 +433,25 @@
   }}
  />
  {#if !isMobile.current}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="search-resize-handle" onmousedown={handleSearchResizeStart}></div>
+  <div
+   class="search-resize-handle"
+   role="separator"
+   aria-orientation="vertical"
+   aria-label="Resize the search panel"
+   aria-controls="search-panel"
+   aria-valuemin={MIN_PANEL_WIDTH}
+   aria-valuemax={MAX_PANEL_WIDTH}
+   aria-valuenow={searchWidth}
+   use:splitter={{
+    getWidth: () => searchWidth,
+    setWidth: (w) => (searchWidth = w),
+    onDragStart: () => (isSearchResizing = true),
+    onCommit: (w) => {
+     isSearchResizing = false;
+     localStorage.setItem("search-width", String(w));
+    },
+   }}
+  ></div>
  {/if}
 </aside>
 
@@ -795,6 +803,8 @@
   width: 6px;
   height: 100%;
   cursor: col-resize;
+  /* Pointer drags must not scroll or zoom on touch and pen. */
+  touch-action: none;
   z-index: 201;
  }
 
@@ -811,6 +821,8 @@
   width: 6px;
   height: 100%;
   cursor: col-resize;
+  /* Pointer drags must not scroll or zoom on touch and pen. */
+  touch-action: none;
   z-index: 201;
  }
 

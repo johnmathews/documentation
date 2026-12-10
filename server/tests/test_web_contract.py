@@ -175,7 +175,7 @@ def client(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TestClient]:
         [{"role": "user", "content": "Which port?"}, {"role": "assistant", "content": "8080."}],
         page_context={"source": "docs", "category": "guides"},
     )
-    yield TestClient(mcp.streamable_http_app())
+    yield TestClient(server_module.build_app(mcp))
 
 
 def _ok(response: Any) -> Any:

@@ -9,9 +9,10 @@ drift apart. A :class:`ToolCaps` sets what differs between them:
   fewer results, short snippets and small document pages;
 - MCP clients get full chunks and pages of up to 100 000 characters.
 
-A caller mistake raises :class:`ToolError`. The MCP server lets it propagate
-(FastMCP turns it into an error result); the chat agent turns it back into
-the plain text the model reads.
+A caller mistake raises :class:`ToolError`. The MCP server re-raises it as
+mcp's own ``ToolError`` (in ``server._run_tool``), which the client gets as an
+error result with this text; the chat agent turns it back into the plain text
+the model reads.
 """
 
 from __future__ import annotations

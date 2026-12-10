@@ -612,7 +612,7 @@ def test_forced_stall_reported_in_health(tmp_path, monkeypatch):
     with pytest.raises(IngestionTimeout):
         _ = supervisor.run_subprocess_cycle()
 
-    body = TestClient(mcp.streamable_http_app()).get("/health").json()
+    body = TestClient(server_module.build_app(mcp)).get("/health").json()
     assert "stalled" in body["last_ingestion_failure"]["reason"]
 
 

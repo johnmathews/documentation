@@ -21,7 +21,7 @@ Git Repos (local/remote)
   [Knowledge Base]      SQLite (metadata) + ChromaDB (vector embeddings)
         |
         v
-  [MCP Server]          FastMCP, stateless streamable HTTP; tools in tools.py
+  [MCP Server]          mcp MCPServer, stateless streamable HTTP; tools in tools.py
 ```
 
 ## Ingestion Layer
@@ -314,12 +314,17 @@ database. The backfill is idempotent and runs in a single
 
 ## MCP Server
 
-**Modules:** `src/docserver/server.py` (FastMCP wiring, REST routes, chat agent) and
+**Modules:** `src/docserver/server.py` (MCPServer wiring, REST routes, chat agent) and
 `src/docserver/tools.py` (the tool logic)
 
-Built with FastMCP, exposes seven tools over streamable HTTP at `/mcp`. The
+Built with the mcp SDK's `MCPServer` (mcp 2.x), exposes seven tools over streamable HTTP at `/mcp`. The
 transport is stateless (`stateless_http=True`): the server issues no
-`mcp-session-id` and each POST stands alone. The server `instructions` field
+`mcp-session-id` and each POST stands alone. `build_app()` in `server.py` builds the one Starlette app that holds
+`/mcp` and every REST route (`/health`, `/rescan`, `/api/*`), and `run_server()` serves it with uvicorn on
+`DOCSERVER_HOST:DOCSERVER_PORT`. mcp enables DNS-rebinding protection only when that host is a loopback address
+(`127.0.0.1`, `localhost`, `::1`), and then accepts only loopback `Host` headers; production binds `0.0.0.0`.
+A caller mistake in a tool (unknown doc ID or source, bad argument) reaches the client as an error result with its
+message; any other exception reaches it only as "Error executing tool <name>". The server `instructions` field
 provides domain context (home server infrastructure, project types, indexed
 source names) so that MCP clients can determine when these tools are relevant:
 

@@ -17,7 +17,7 @@ Git Repos (local/remote)
         |               ChromaDB sidecar (HTTP) for vector embeddings
         |
         v
-  [MCP Server]          FastMCP, stateless streamable HTTP. Long-running,
+  [MCP Server]          MCPServer, stateless streamable HTTP. Long-running,
         |               isolated from ingestion's memory + GIL pressure.
         |
         v
@@ -384,6 +384,6 @@ uv run ruff check src tests && uv run ruff format --check src tests
    then dedup-to-parent picks the best chunk per parent. Both models are pre-baked into the Docker image so cold
    start avoids any network download.
 
-6. **Serving.** The FastMCP server exposes seven tools over stateless streamable HTTP. Agents can search
+6. **Serving.** The MCP server (the mcp SDK's `MCPServer`, served by uvicorn) exposes seven tools over stateless streamable HTTP. Agents can search
    hybrid-style, query by metadata, or retrieve specific documents a page at a time. A `/health` endpoint returns indexing status (including the most recent
    worker cycle's RSS / duration) for container orchestration and operator visibility.

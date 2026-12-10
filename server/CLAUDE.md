@@ -14,7 +14,7 @@ how the server and webapp connect, the three databases, and how changes ship.
   - `embedding.py` - ONNX bi-encoder (all-mpnet-base-v2): embeds chunks at ingestion and the query for the dense leg of L1; owns `INFERENCE_SLOT`
   - `reranker.py` - ONNX cross-encoder for L2 reranking
   - `tools.py` - The tool logic, shared by MCP and the chat agent; `MCP_CAPS` / `CHAT_CAPS` set what each may return
-  - `server.py` - FastMCP wiring of the seven tools, REST routes, agentic chat endpoint
+  - `server.py` - MCPServer wiring of the seven tools, REST routes, agentic chat endpoint; `build_app()` returns the one ASGI app (`/mcp` + REST) that `run_server()` serves with uvicorn
   - `conversations.py` - Server-side conversation persistence (SQLite)
   - `bookmarks.py` - Document bookmarks/favourites persistence (SQLite)
   - `logging_config.py` - Structured JSON logging for Docker

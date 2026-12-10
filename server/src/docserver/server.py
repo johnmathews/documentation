@@ -1,4 +1,4 @@
-"""MCP server exposing documentation search and query tools via FastMCP."""
+"""MCP server exposing documentation search and query tools via the mcp SDK's MCPServer."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote
 
 import anthropic
+import uvicorn
 from anthropic.types import MessageParam, TextBlock, ToolUseBlock
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError as MCPToolError
 from mcp.types import ToolAnnotations
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from starlette.responses import FileResponse, JSONResponse
@@ -32,6 +34,7 @@ from docserver.conversations import ConversationStore
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from starlette.applications import Starlette
     from starlette.requests import Request
 from docserver import tools
 from docserver.ingestion import Ingester
@@ -159,13 +162,13 @@ CHAT_SYSTEM_INSTRUCTIONS = (
 
 
 def _read_tool(title: str) -> dict[str, Any]:
-    """FastMCP tool() arguments for a tool that only reads the corpus."""
+    """MCPServer tool() arguments for a tool that only reads the corpus."""
     hints = ToolAnnotations(title=title, readOnlyHint=True, openWorldHint=False)
     return {"title": title, "annotations": hints}
 
 
 def _reindex_tool(title: str) -> dict[str, Any]:
-    """FastMCP tool() arguments for reindex: it changes the index from the
+    """MCPServer tool() arguments for reindex: it changes the index from the
     sources' git remotes, adds nothing destructive, and repeats safely."""
     hints = ToolAnnotations(
         title=title,
@@ -773,8 +776,13 @@ async def _run_tool[**P](
 
     The bodies make blocking calls (SQLite, Chroma, ONNX inference). Run on
     the event loop, one slow search stalls every other request, /health
-    included. A failure is logged and re-raised; FastMCP turns it into an
+    included. A failure is logged and re-raised; MCPServer turns it into an
     error result for the client.
+
+    A :class:`~docserver.tools.ToolError` (a caller mistake: bad ID, unknown
+    name) is re-raised as mcp's own ``ToolError``. mcp 2 passes only that
+    class's text to the client; anything else reaches it as a bare "Error
+    executing tool <name>", and the calling model could not correct itself.
 
     Cancellation counts as a failure too: when a client drops a slow call,
     the handler is cancelled (``asyncio.CancelledError``, a BaseException)
@@ -785,6 +793,9 @@ async def _run_tool[**P](
     error: BaseException | None = None
     try:
         return await asyncio.to_thread(fn, *args, **kwargs)
+    except tools.ToolError as exc:
+        error = exc
+        raise MCPToolError(str(exc)) from exc
     except BaseException as exc:
         error = exc
         raise
@@ -872,12 +883,12 @@ def _start_background_cycle(
     return {"status": "started", "force": force, "sources": sources or "all"}
 
 
-def create_mcp(config: Config) -> FastMCP:
-    """Create and return the FastMCP server instance with all tools registered."""
+def create_mcp(config: Config) -> MCPServer:
+    """Create and return the MCPServer instance with all tools registered."""
     source_names = [s.name for s in config.sources]
     source_list = ", ".join(source_names) if source_names else "none configured yet"
 
-    server = FastMCP(
+    server = MCPServer(
         "Documentation Server",
         instructions=(
             "Personal documentation server for John's home server infrastructure "
@@ -894,12 +905,6 @@ def create_mcp(config: Config) -> FastMCP:
             "Start with search_docs for natural language questions, or list_sources "
             "to see what documentation is available."
         ),
-        host=config.server_host,
-        port=config.server_port,
-        # No MCP session state: each POST stands alone. Nothing here needs a
-        # session, and a stateful session's standalone SSE stream logged
-        # "Error in standalone SSE writer" on every client disconnect.
-        stateless_http=True,
     )
 
     # ---- Health endpoint ------------------------------------------------
@@ -1734,7 +1739,7 @@ def create_mcp(config: Config) -> FastMCP:
     #
     # Each tool is an async shell that hands its sync ``_<tool>_body`` to _run_tool,
     # which runs it on a worker thread and logs an mcp_tool_call event. The
-    # shells carry the signatures and docstrings FastMCP publishes to
+    # shells carry the signatures and docstrings MCPServer publishes to
     # clients; the bodies do the blocking work.
 
     def _search_docs_body(query: str, num_results: int, source: str, exclude_types: str) -> str:
@@ -1939,7 +1944,7 @@ def create_mcp(config: Config) -> FastMCP:
     def _reindex_body(source: str, force: bool) -> str:
         configured = [s.name for s in config.sources]
         if source and source not in configured:
-            raise ValueError(
+            raise tools.ToolError(
                 f"Unknown source {source!r}. Configured sources: "
                 + (", ".join(configured) or "none")
                 + "."
@@ -1987,7 +1992,7 @@ def create_mcp(config: Config) -> FastMCP:
     return server
 
 
-def init_app(config: Config | None = None) -> FastMCP:
+def init_app(config: Config | None = None) -> MCPServer:
     """Initialize the application: KB, ingester, conversation store, and MCP server.
 
     Useful for testing — pass a custom Config to avoid touching real state.
@@ -2026,6 +2031,32 @@ def init_app(config: Config | None = None) -> FastMCP:
     _bookmarks = BookmarkStore(config.data_dir)
 
     return create_mcp(config)
+
+
+def build_app(mcp: MCPServer, config: Config | None = None) -> Starlette:
+    """Return the ASGI app the server runs: ``/mcp`` and every custom route, on one port.
+
+    This is the one place the HTTP app is built; :func:`run_server` serves it
+    with uvicorn and the tests drive it with a ``TestClient``, so both see the
+    same transport options. Wrap the returned app here to add HTTP middleware
+    that must cover ``/mcp`` and the REST routes alike. Its lifespan runs the
+    MCP session manager, so a wrapper must pass lifespan events through.
+
+    ``stateless_http=True``: no MCP session state, each POST stands alone (no
+    ``mcp-session-id``). Nothing here needs a session, and a stateful session's
+    standalone SSE stream logged "Error in standalone SSE writer" on every
+    client disconnect.
+
+    ``host`` is the bind address. mcp turns on DNS-rebinding protection only
+    for a loopback bind (``127.0.0.1``, ``localhost``, ``::1``), and then
+    accepts only loopback ``Host`` headers. Production binds ``0.0.0.0``.
+
+    *config* defaults to the one :func:`init_app` loaded.
+    """
+    cfg = config if config is not None else _config
+    if cfg is None:
+        raise RuntimeError("build_app() needs a config: call init_app() first or pass one")
+    return mcp.streamable_http_app(stateless_http=True, host=cfg.server_host)
 
 
 def _check_port(host: str, port: int) -> None:
@@ -2124,8 +2155,9 @@ def run_server() -> None:
     supervisor = _supervisor
     supervisor.start()
 
+    app = build_app(mcp, cfg)
     try:
-        mcp.run(transport="streamable-http")
+        uvicorn.run(app, host=cfg.server_host, port=cfg.server_port, log_level="info")
     finally:
         supervisor.stop()
         ingester.stop()  # no-op if Ingester.start() was never called

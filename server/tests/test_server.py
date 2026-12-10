@@ -11,7 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
 import docserver.server as server_module
@@ -110,7 +111,7 @@ _SEARCH_ROW_FIELDS = {
 
 
 def _call_tool(mcp, name: str, **kwargs) -> str:
-    """Call a tool by name the way FastMCP does: through ``Tool.run``.
+    """Call a tool by name the way MCPServer does: through ``Tool.run``.
 
     ``Tool.run`` awaits an async tool, so this works whether the tool is a
     plain function or an async shell. A failure inside the tool comes back
@@ -118,7 +119,7 @@ def _call_tool(mcp, name: str, **kwargs) -> str:
     """
     tool = mcp._tool_manager.get_tool(name)
     assert tool is not None, f"Tool '{name}' not found"
-    return asyncio.run(tool.run(kwargs))
+    return asyncio.run(tool.run(kwargs, Context(mcp_server=mcp)))
 
 
 @pytest.fixture
@@ -226,7 +227,7 @@ class TestSearchTelemetryLog:
         assert "rerank_cold" in line and "ingestion_running" in line
 
     def test_api_search_logs_api_search_event(self, app, caplog) -> None:
-        client = TestClient(app.streamable_http_app())
+        client = TestClient(server_module.build_app(app))
         with caplog.at_level(logging.INFO, logger="docserver.server"):
             response = client.get("/api/search", params={"q": "port"})
         assert response.status_code == 200
@@ -285,13 +286,13 @@ class TestToolContract:
             assert tool.annotations.title == tool.title
         for name in _READ_TOOLS:
             hints = tools[name].annotations
-            assert hints.readOnlyHint is True, name
-            assert hints.openWorldHint is False, name
+            assert hints.read_only_hint is True, name
+            assert hints.open_world_hint is False, name
         reindex = tools["reindex"].annotations
-        assert reindex.readOnlyHint is False
-        assert reindex.destructiveHint is False
-        assert reindex.idempotentHint is True
-        assert reindex.openWorldHint is True
+        assert reindex.read_only_hint is False
+        assert reindex.destructive_hint is False
+        assert reindex.idempotent_hint is True
+        assert reindex.open_world_hint is True
 
     def test_query_docs_modified_after_newest_first(self, app):
         kb = server_module._get_kb()
@@ -399,7 +400,7 @@ class TestGetDocument:
             "method": "tools/call",
             "params": {"name": "get_document", "arguments": {"doc_id": "nope:nope.md"}},
         }
-        with TestClient(app.streamable_http_app()) as client:
+        with TestClient(server_module.build_app(app)) as client:
             response = client.post(
                 "/mcp",
                 json=call,
@@ -630,12 +631,14 @@ class TestEventLoopNotBlocked:
             return SearchOutcome(results=[], timings=SearchTimings())
 
         tool = app._tool_manager.get_tool("search_docs")
-        transport = httpx.ASGITransport(app=app.streamable_http_app())
+        transport = httpx.ASGITransport(app=server_module.build_app(app))
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             assert (await client.get("/health")).status_code == 200  # warm up
             with patch.object(kb, "search_detailed", side_effect=slow_search):
                 t0 = time.monotonic()
-                task = asyncio.create_task(tool.run({"query": "anything"}))
+                task = asyncio.create_task(
+                    tool.run({"query": "anything"}, Context(mcp_server=app))
+                )
                 while not entered.is_set():
                     await asyncio.sleep(0.005)
                 response = await client.get("/health")
@@ -661,7 +664,7 @@ class TestStatelessMcp:
                 "clientInfo": {"name": "test", "version": "0"},
             },
         }
-        with TestClient(app.streamable_http_app()) as client:
+        with TestClient(server_module.build_app(app)) as client:
             response = client.post(
                 "/mcp",
                 json=initialize,
@@ -699,7 +702,7 @@ class TestToolCallEvent:
             caplog.at_level(logging.INFO, logger="docserver.server"),
             patch.object(kb, "search_detailed", side_effect=slow_search),
         ):
-            task = asyncio.create_task(tool.run({"query": "anything"}))
+            task = asyncio.create_task(tool.run({"query": "anything"}, Context(mcp_server=app)))
             while not entered.is_set():
                 await asyncio.sleep(0.005)
             task.cancel()
@@ -721,13 +724,13 @@ class TestToolCallEvent:
         assert len(events) == 1
         assert events[0].tool == "reindex"
         assert events[0].ok is False
-        assert events[0].error_type == "ValueError"
+        assert events[0].error_type == "ToolError"
 
 
 class TestHealthEndpoint:
     def test_health_returns_ok(self, app) -> None:
         """GET /health should return JSON with overall and per-source status."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         response = client.get("/health")
         assert response.status_code == 200
@@ -764,7 +767,7 @@ class TestHealthEndpoint:
     def test_health_last_ingestion_after_cycle(self, app) -> None:
         """/health should expose the most recent ingestion cycle metrics
         from the supervisor."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         supervisor = server_module._get_supervisor()
@@ -791,7 +794,7 @@ class TestHealthEndpoint:
 
     def test_health_last_ingestion_failure(self, app) -> None:
         """/health surfaces last_ingestion_failure when the supervisor records one."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         supervisor = server_module._get_supervisor()
@@ -808,7 +811,7 @@ class TestHealthEndpoint:
 
     def test_health_exposes_last_stats(self, app) -> None:
         """/health surfaces per-source last_stats so the UI can render a scan summary."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         supervisor = server_module._get_supervisor()
@@ -839,7 +842,7 @@ class TestHealthEndpoint:
         """/health surfaces ingestion_running so the UI can poll for completion."""
         from unittest.mock import MagicMock
 
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         supervisor = server_module._get_supervisor()
@@ -859,7 +862,7 @@ class TestHealthEndpoint:
     def test_health_exposes_current_progress(self, app) -> None:
         """/health surfaces the supervisor's current_progress so the webapp
         can render live scan progress."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         supervisor = server_module._get_supervisor()
@@ -894,7 +897,7 @@ class TestHealthEndpoint:
 
     def test_health_reflects_chat_model_invalid(self, app) -> None:
         """/health should expose chat_model_valid=False when probe failed."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         original_valid = server_module._chat_model_valid
@@ -913,7 +916,7 @@ class TestHealthEndpoint:
 
     def test_health_includes_last_checked(self, app) -> None:
         """GET /health should include last_checked from ingester check times."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         # Simulate the ingester having recorded a check time for the "docs" source.
@@ -930,7 +933,7 @@ class TestHealthEndpoint:
 
     def test_health_last_checked_null_when_not_synced(self, app) -> None:
         """last_checked should be null for sources that haven't been synced yet."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         # Ensure no check times are set.
@@ -947,7 +950,7 @@ class TestHealthEndpoint:
 
     def test_health_returns_503_on_error(self, app) -> None:
         """GET /health should return 503 when KB raises."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         with patch.object(
@@ -961,7 +964,7 @@ class TestHealthEndpoint:
 
     def test_health_source_status_healthy_after_check(self, app) -> None:
         """A source with a recent successful check should be 'healthy'."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         # Record a successful check for the source.
@@ -978,7 +981,7 @@ class TestHealthEndpoint:
 
     def test_health_source_status_warning_on_one_failure(self, app) -> None:
         """A source with 1 consecutive failure should be 'warning'."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         kb = server_module._get_kb()
@@ -994,7 +997,7 @@ class TestHealthEndpoint:
 
     def test_health_source_status_error_on_two_failures(self, app) -> None:
         """A source with 2+ consecutive failures should be 'error'."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         kb = server_module._get_kb()
@@ -1010,7 +1013,7 @@ class TestHealthEndpoint:
 
     def test_health_overall_degraded(self, app) -> None:
         """Overall status should be 'degraded' when some sources have issues."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         kb = server_module._get_kb()
@@ -1025,7 +1028,7 @@ class TestHealthEndpoint:
 
     def test_health_source_recovers_after_success(self, app) -> None:
         """A source should recover to 'healthy' after a successful check."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         kb = server_module._get_kb()
@@ -1045,7 +1048,7 @@ class TestHealthEndpoint:
 
     def test_health_includes_chroma_alive_true(self, app) -> None:
         """/health should ping Chroma on every call and surface the result."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         response = client.get("/health")
         body = response.json()
@@ -1057,7 +1060,7 @@ class TestHealthEndpoint:
     def test_health_degrades_when_chroma_down(self, app) -> None:
         """A failing Chroma heartbeat must downgrade overall status to
         'degraded' and surface chroma_error."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         kb = server_module._get_kb()
@@ -1077,7 +1080,7 @@ class TestHealthEndpoint:
         the call is dispatched to a worker thread, not the event loop."""
         import threading
 
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         kb = server_module._get_kb()
@@ -1106,7 +1109,7 @@ class TestRescanEndpoint:
         a subprocess (which would shell out to ``python -m docserver.ingestion_worker``
         and add ~5s to the test).
         """
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         with patch.object(
@@ -1124,7 +1127,7 @@ class TestRescanEndpoint:
         import logging
         from unittest.mock import MagicMock
 
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
 
         # Pretend the supervisor already has a running worker — the
@@ -1179,7 +1182,7 @@ class TestFilesEndpoint:
         )
 
         try:
-            starlette_app = mcp.streamable_http_app()
+            starlette_app = server_module.build_app(mcp)
             client = TestClient(starlette_app)
             response = client.get("/api/files/my-docs:report.pdf")
             assert response.status_code == 200
@@ -1199,7 +1202,7 @@ class TestFilesEndpoint:
         kb = server_module._get_kb()
 
         try:
-            starlette_app = mcp.streamable_http_app()
+            starlette_app = server_module.build_app(mcp)
             client = TestClient(starlette_app)
             response = client.get("/api/files/nope:nope.pdf")
             assert response.status_code == 404
@@ -1232,7 +1235,7 @@ class TestFilesEndpoint:
         )
 
         try:
-            starlette_app = mcp.streamable_http_app()
+            starlette_app = server_module.build_app(mcp)
             client = TestClient(starlette_app)
             response = client.get("/api/files/docs:../../etc/passwd")
             assert response.status_code in (400, 404)
@@ -1339,14 +1342,14 @@ class TestBookmarkEndpoints:
     """Tests for the /api/bookmarks REST endpoints."""
 
     def test_list_empty(self, app) -> None:
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         response = client.get("/api/bookmarks")
         assert response.status_code == 200
         assert response.json() == []
 
     def test_add_bookmark(self, app) -> None:
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         response = client.post("/api/bookmarks", json={"doc_id": "docs:setup.md"})
         assert response.status_code == 201
@@ -1356,13 +1359,13 @@ class TestBookmarkEndpoints:
         assert "created_at" in body
 
     def test_add_bookmark_missing_doc_id(self, app) -> None:
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         response = client.post("/api/bookmarks", json={})
         assert response.status_code == 400
 
     def test_list_after_add(self, app) -> None:
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:setup.md"})
         response = client.get("/api/bookmarks")
@@ -1376,7 +1379,7 @@ class TestBookmarkEndpoints:
         assert bm["file_path"] == "setup.md"
 
     def test_delete_bookmark(self, app) -> None:
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:setup.md"})
         response = client.delete("/api/bookmarks/docs:setup.md")
@@ -1386,13 +1389,13 @@ class TestBookmarkEndpoints:
         assert client.get("/api/bookmarks").json() == []
 
     def test_delete_nonexistent(self, app) -> None:
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         response = client.delete("/api/bookmarks/nope:nope.md")
         assert response.status_code == 404
 
     def test_bulk_check(self, app) -> None:
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:setup.md"})
         response = client.post(
@@ -1406,7 +1409,7 @@ class TestBookmarkEndpoints:
 
     def test_list_enriched_with_doc_metadata(self, app) -> None:
         """Bookmarks list should include document metadata from KB."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:setup.md"})
         response = client.get("/api/bookmarks")
@@ -1435,7 +1438,7 @@ class TestBookmarkEndpoints:
                 "is_chunk": False,
             },
         )
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:diary.md"})
         bm = next(b for b in client.get("/api/bookmarks").json() if b["doc_id"] == "docs:diary.md")
@@ -1444,7 +1447,7 @@ class TestBookmarkEndpoints:
     def test_list_type_is_none_for_orphan_bookmark(self, app) -> None:
         """A bookmark whose doc has been deleted from KB still lists, with
         every enriched field (including type) reported as None."""
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:missing.md"})
         bm = next(
@@ -1454,7 +1457,7 @@ class TestBookmarkEndpoints:
         assert bm["type"] is None
 
     def test_bookmark_with_custom_user_id(self, app) -> None:
-        starlette_app = app.streamable_http_app()
+        starlette_app = server_module.build_app(app)
         client = TestClient(starlette_app)
         client.post("/api/bookmarks", json={"doc_id": "docs:setup.md", "user_id": "alice"})
         # Default user should see nothing
@@ -1515,7 +1518,7 @@ class TestSourcesTreeEndpoints:
                 },
             )
 
-            client = TestClient(mcp.streamable_http_app())
+            client = TestClient(server_module.build_app(mcp))
             response = client.get("/api/sources/docs/tree")
             assert response.status_code == 200
             body = response.json()
@@ -1551,7 +1554,7 @@ class TestSourcesTreeEndpoints:
                 },
             )
 
-            client = TestClient(mcp.streamable_http_app())
+            client = TestClient(server_module.build_app(mcp))
             response = client.get("/api/sources/docs/tree")
             assert response.status_code == 200
             assert len(response.json()["files"]) == 1
@@ -1561,7 +1564,7 @@ class TestSourcesTreeEndpoints:
     def test_single_source_tree_unknown_source(self, tmp_path: Path) -> None:
         mcp, kb = self._make_app(tmp_path)
         try:
-            client = TestClient(mcp.streamable_http_app())
+            client = TestClient(server_module.build_app(mcp))
             response = client.get("/api/sources/nonexistent/tree")
             assert response.status_code == 404
         finally:
@@ -1595,7 +1598,7 @@ class TestSourcesTreeEndpoints:
                 {"source": "b", "file_path": "two.md", "is_chunk": False},
             )
 
-            client = TestClient(mcp.streamable_http_app())
+            client = TestClient(server_module.build_app(mcp))
             response = client.get("/api/sources/tree")
             assert response.status_code == 200
             body = response.json()
@@ -1621,7 +1624,7 @@ class TestSourcesTreeEndpoints:
         mcp = server_module.init_app(config)
         kb = server_module._get_kb()
         try:
-            client = TestClient(mcp.streamable_http_app())
+            client = TestClient(server_module.build_app(mcp))
             response = client.get("/api/sources/tree")
             assert response.status_code == 200
             assert response.json() == {"sources": []}
@@ -1636,7 +1639,7 @@ class TestSourcesTreeEndpoints:
         # appear in the bulk response so the sidebar can show it.
         mcp, kb = self._make_app(tmp_path, source_name="freshly-added")
         try:
-            client = TestClient(mcp.streamable_http_app())
+            client = TestClient(server_module.build_app(mcp))
             response = client.get("/api/sources/tree")
             assert response.status_code == 200
             body = response.json()
@@ -1687,7 +1690,7 @@ class TestSourcesTreeEndpoints:
                 },
             )
 
-            client = TestClient(mcp.streamable_http_app())
+            client = TestClient(server_module.build_app(mcp))
             response = client.get("/api/sources/docs/tree")
             assert response.status_code == 200
             by_path = {f["file_path"]: f for f in response.json()["files"]}
@@ -1741,7 +1744,7 @@ class TestSourcesTreeEndpoints:
                 },
             )
 
-            client = TestClient(mcp.streamable_http_app())
+            client = TestClient(server_module.build_app(mcp))
             response = client.get("/api/sources/tree")
             assert response.status_code == 200
             by_name = {s["source"]: s for s in response.json()["sources"]}
@@ -1788,7 +1791,7 @@ class TestApiSearchEndpoint:
                 "type": "journal",
             },
         )
-        return TestClient(app.streamable_http_app())
+        return TestClient(server_module.build_app(app))
 
     def _ids(self, response) -> set[str]:
         assert response.status_code == 200, response.text
@@ -1871,7 +1874,7 @@ class TestSearchDegradation:
         assert result.startswith("[1] ")
 
     def test_api_search_degraded_header(self, app):
-        client = TestClient(app.streamable_http_app())
+        client = TestClient(server_module.build_app(app))
         with _chroma_down():
             response = client.get("/api/search", params={"q": "port"})
         assert response.status_code == 200
@@ -1881,7 +1884,7 @@ class TestSearchDegradation:
 
     def test_health_reports_search(self, app):
         server_module._get_kb().update_source_check("docs")  # the source itself is fine
-        client = TestClient(app.streamable_http_app())
+        client = TestClient(server_module.build_app(app))
         body = client.get("/health").json()
         assert body["status"] == "healthy"
         assert body["search"]["searches"] == 0
@@ -1914,7 +1917,7 @@ class TestSearchDegradedWindow:
 
     def _degrade(self, app) -> TestClient:
         server_module._get_kb().update_source_check("docs")
-        client = TestClient(app.streamable_http_app())
+        client = TestClient(server_module.build_app(app))
         with _chroma_down():
             client.get("/api/search", params={"q": "port"})
         return client
@@ -1938,7 +1941,7 @@ class TestSearchDegradedWindow:
 
 class TestNoCors:
     def test_no_cors_headers(self, app):
-        client = TestClient(app.streamable_http_app())
+        client = TestClient(server_module.build_app(app))
         responses = [
             client.get("/health"),
             client.get("/api/search", params={"q": "port"}),
@@ -1954,7 +1957,7 @@ class TestNoCors:
 
     @pytest.mark.parametrize("path", ["/api/chat", "/api/chat/stream", "/api/conversations/abc"])
     def test_options_not_allowed(self, app, path):
-        response = TestClient(app.streamable_http_app()).options(path)
+        response = TestClient(server_module.build_app(app)).options(path)
         assert response.status_code == 405
         assert "access-control-allow-origin" not in response.headers
 
@@ -1984,7 +1987,7 @@ def test_invalid_api_key_does_not_crash_startup(tmp_path, monkeypatch):
     mcp = server_module.init_app(config)
     server_module._probe_chat_model("claude-x")  # as run_server() does
     try:
-        client = TestClient(mcp.streamable_http_app())
+        client = TestClient(server_module.build_app(mcp))
         body = client.get("/health").json()
         assert body["chat_available"] is False
         assert body["chat_model_valid"] is False

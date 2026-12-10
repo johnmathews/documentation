@@ -91,7 +91,7 @@ def app(tmp_path):
 @pytest.fixture
 def client(app):
     """Starlette TestClient for HTTP endpoint tests."""
-    return TestClient(app.streamable_http_app())
+    return TestClient(server_module.build_app(app))
 
 
 # ---------------------------------------------------------------------------
@@ -388,7 +388,7 @@ class TestChatDoesNotBlockLoop:
 
         mock_client = MagicMock()
         mock_client.messages.create.side_effect = slow_create
-        transport = httpx.ASGITransport(app=app.streamable_http_app())
+        transport = httpx.ASGITransport(app=server_module.build_app(app))
         with patch("docserver.server.anthropic.Anthropic", MagicMock(return_value=mock_client)):
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 assert (await client.get("/health")).status_code == 200  # warm up

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
@@ -14,6 +13,8 @@ from docserver.reranker import OnnxCrossEncoder, get_reranker, rerank
 from tests.test_embedding import _Concurrency, _fake_embedding_fn, _FakeOrt, _run_in_threads
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from docserver.knowledge_base import SearchResult
 
 
@@ -175,3 +176,23 @@ class TestThreadSafety:
         errors = _run_in_threads(4, lambda: calls[next(counter) % 2]())
         assert errors == []
         assert gate.max_inside == 1
+
+    def test_concurrent_get_reranker_builds_one_instance(self, monkeypatch) -> None:
+        import time
+
+        import docserver.reranker as reranker_module
+
+        built: list[object] = []
+
+        class SlowCrossEncoder:
+            def __init__(self) -> None:
+                time.sleep(0.1)
+                built.append(self)
+
+        monkeypatch.setattr(reranker_module, "_reranker", None)
+        monkeypatch.setattr(reranker_module, "OnnxCrossEncoder", SlowCrossEncoder)
+        seen: list[object] = []
+        errors = _run_in_threads(4, lambda: seen.append(reranker_module.get_reranker()))
+        assert errors == []
+        assert len(built) == 1
+        assert all(r is built[0] for r in seen)

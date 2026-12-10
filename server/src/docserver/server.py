@@ -795,12 +795,17 @@ async def _run_tool[**P](
     the event loop, one slow search stalls every other request, /health
     included. A failure is logged and re-raised; FastMCP turns it into an
     error result for the client.
+
+    Cancellation counts as a failure too: when a client drops a slow call,
+    the handler is cancelled (``asyncio.CancelledError``, a BaseException)
+    and the event says ``ok=false``. The worker thread itself cannot be
+    stopped and runs to the end of its body.
     """
     t0 = time.monotonic()
-    error: Exception | None = None
+    error: BaseException | None = None
     try:
         return await asyncio.to_thread(fn, *args, **kwargs)
-    except Exception as exc:
+    except BaseException as exc:
         error = exc
         raise
     finally:

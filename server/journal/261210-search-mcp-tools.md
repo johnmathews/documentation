@@ -82,3 +82,41 @@ exception with no event.
   chat tool-call summary. The summary is display-only.
 - **Some chat output changed.** Chat `list_sources` and `query_docs` output is unchanged. Chat search output changed
   format, and chat `get_document` now returns a page object.
+
+## 6. W8: tool annotations and query_docs date filters
+
+Added later the same day, after W7 landed on `main` at `3166715`.
+
+### 6.1 What changed
+
+1. **Annotations.** Every MCP tool has a `title` and `ToolAnnotations` carrying the same title.
+   - The six read tools: `readOnlyHint=True`, `openWorldHint=False`.
+   - `reindex`: `readOnlyHint=False`, `destructiveHint=False`, `idempotentHint=True`, `openWorldHint=True`. It fetches from the sources' git remotes.
+2. **`query_documents`** gains `modified_after`, `modified_before` and `order_by`.
+   - `order_by` takes `indexed` (default), `modified` or `created` (newest first), or `path` (A-Z).
+   - `QUERY_ORDERS` maps each value to a fixed SQL fragment, so the caller's string never builds SQL.
+   - Any other value raises `ValueError`. MCP returns it as an error result; chat returns it as text.
+   - MCP `query_docs` and the chat schema expose the new arguments. The chat schema gives `order_by` as an enum.
+3. **The contains filters now match literally.** `file_path_contains` and `title_contains` escape `_`, `%` and `\` and use `LIKE … ESCAPE '\'`. This closes the item §5 deferred to W8. They still ignore ASCII case, which suits a substring search by hand.
+4. **Gate notes from W7, folded in here:**
+   - **N2:** a JSON null from the chat model became the string `"None"`. It searched a source named `None`, rejected `order_by='None'`, and looked up a document called `None`. `_str_arg` now treats a missing key and a null the same way. The red tests came first.
+   - **N4:** tests pin `get_document` paging at its edges: a negative offset, an offset at and past the end, an empty document, and a string or junk offset in chat. **These passed on the existing code**, so they pin behaviour and fix nothing.
+
+5. **W8 gate notes, folded in before landing.**
+   - **N2:** a date that is not ISO 8601 (such as `"yesterday"`) used to compare as a string. `modified_after` then returned nothing and `modified_before` returned everything. All four date arguments now raise `ValueError`, which surfaces as a tool error or as chat text. Red `8dde128`, fix `ed5fd54`.
+   - **N1:** the docstrings now say a bare date includes its day in `*_after` and excludes it in `*_before`. A test pins this; it passed before the change.
+   - **Not taken:** N3 (`created_at` carries mixed git offsets) and N4 (tests for a backslash, the `indexed` tie-break and a boundary day). Only the boundary-day test was added, with N1.
+
+### 6.2 Evidence
+
+These ran against the local corpus on port 8093, using a real MCP client.
+
+- **Confirmed:** `tools/list` shows the title and hints above on all 7 tools.
+- **Confirmed:** the corpus was cloned on 2026-05-19/20, so `query_docs(order_by="modified", modified_after="2026-12-01")` returns "No matching documents found." With `modified_after="2026-05-20T08:00"` it returns 16 documents, newest first. A direct SQL count gives the same 16.
+- **Confirmed:** `query_docs(order_by="size")` returns `isError=True`, with the allowed values listed.
+- **Confirmed:** the full suite passes (674 tests) and ruff is clean. After the N1/N2 fix, and with `main` `8b532fb` (lane b's W10/W11) in the history, it passes 747.
+
+### 6.3 Not done
+
+- **`modified_at` is the clone's mtime.** A fresh clone or a pull that rewrites a file moves it. The docstrings say so. A git-log date would need a change to ingestion, which is out of scope.
+- **Chat summary.** The W7 gate's N1 (a "not found" result reads as "No results" in the chat summary) and N3 (silent clamps are not in the docstrings) are left as they are.

@@ -2071,3 +2071,86 @@ def test_bm25_hit_metadata_has_file_path(kb):
     assert hit["metadata"]["section_path"] == "Guide > Grafana"
     assert hit["metadata"]["chunk_index"] == 2
     assert hit["metadata"]["total_chunks"] == 3
+
+
+def _seed_dated(
+    kb, doc_id: str, modified_at: str, created_at: str = "2024-01-01T00:00:00"
+) -> None:
+    source, path = doc_id.split(":", 1)
+    kb.upsert_document(
+        doc_id,
+        "",
+        {
+            "source": source,
+            "file_path": path,
+            "title": path,
+            "is_chunk": False,
+            "created_at": created_at,
+            "modified_at": modified_at,
+        },
+    )
+
+
+def test_query_documents_modified_after(kb):
+    _seed_dated(kb, "src:old.md", "2026-11-01T00:00:00+00:00")
+    _seed_dated(kb, "src:new.md", "2026-12-05T00:00:00+00:00")
+    docs = kb.query_documents(modified_after="2026-12-01")
+    assert [d["doc_id"] for d in docs] == ["src:new.md"]
+    docs = kb.query_documents(modified_before="2026-12-01")
+    assert [d["doc_id"] for d in docs] == ["src:old.md"]
+
+
+def test_query_documents_order_by_modified(kb):
+    _seed_dated(kb, "src:b.md", "2026-12-03T00:00:00+00:00", created_at="2022-01-01T00:00:00")
+    _seed_dated(kb, "src:a.md", "2026-12-09T00:00:00+00:00", created_at="2020-01-01T00:00:00")
+    _seed_dated(kb, "src:c.md", "2026-12-06T00:00:00+00:00", created_at="2021-01-01T00:00:00")
+    by_modified = kb.query_documents(order_by="modified")
+    assert [d["doc_id"] for d in by_modified] == ["src:a.md", "src:c.md", "src:b.md"]
+    by_created = kb.query_documents(order_by="created")  # created: b 2022, c 2021, a 2020
+    assert [d["doc_id"] for d in by_created] == ["src:b.md", "src:c.md", "src:a.md"]
+    by_path = kb.query_documents(order_by="path")
+    assert [d["doc_id"] for d in by_path] == ["src:a.md", "src:b.md", "src:c.md"]
+
+
+def test_query_documents_bad_order_by(kb):
+    with pytest.raises(ValueError, match="order_by"):
+        kb.query_documents(order_by="size; DROP TABLE documents")
+
+
+def test_query_documents_contains_filters_are_literal(kb):
+    """'_' and '%' in a contains filter match themselves, not any character."""
+    _seed_dated(kb, "src:my_notes.md", "2026-12-01T00:00:00+00:00")
+    _seed_dated(kb, "src:myxnotes.md", "2026-12-01T00:00:00+00:00")
+    _seed_dated(kb, "src:100%.md", "2026-12-01T00:00:00+00:00")
+    _seed_dated(kb, "src:1000.md", "2026-12-01T00:00:00+00:00")
+    assert [d["doc_id"] for d in kb.query_documents(file_path_contains="my_notes")] == [
+        "src:my_notes.md"
+    ]
+    assert [d["doc_id"] for d in kb.query_documents(title_contains="100%")] == ["src:100%.md"]
+
+
+@pytest.mark.parametrize(
+    "arg", ["created_after", "created_before", "modified_after", "modified_before"]
+)
+@pytest.mark.parametrize("value", ["yesterday", "2026-13-01", "12/01/2026", "2026-12-01 junk"])
+def test_query_documents_rejects_bad_dates(kb, arg, value):
+    """A loose date would compare as a string and silently filter wrong (W8 gate N2)."""
+    with pytest.raises(ValueError, match=arg):
+        kb.query_documents(**{arg: value})
+
+
+@pytest.mark.parametrize(
+    "value", ["2026-12-01", "2026-12-01T08:00", "2026-12-01T08:00:00+00:00", "2026-12-01T08:00Z"]
+)
+def test_query_documents_accepts_iso_dates(kb, value):
+    kb.query_documents(modified_after=value)
+
+
+def test_query_documents_bare_date_bounds(kb):
+    """A bare date includes its day in *_after and excludes it in *_before (W8 gate N1)."""
+    _seed_dated(kb, "src:day.md", "2026-12-01T09:30:00+00:00")
+    assert [d["doc_id"] for d in kb.query_documents(modified_after="2026-12-01")] == ["src:day.md"]
+    assert kb.query_documents(modified_before="2026-12-01") == []
+    assert [d["doc_id"] for d in kb.query_documents(modified_before="2026-12-02")] == [
+        "src:day.md"
+    ]

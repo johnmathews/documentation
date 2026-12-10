@@ -81,3 +81,17 @@ existence query would need a change to `knowledge_base.py`, which belongs to the
 The first cycle after this ships walks every remote source once, because no markers exist yet. Unchanged files are
 only hashed, not re-embedded. The acceptance check for production runs after W21: `family-finances` reaches its
 `git ls-tree` file count with no new push (`list_sources` against `git ls-tree -r --name-only origin/main`).
+
+## 6. Merged with main
+
+Lanes a and c landed first (main `b135411`). Merging it into this branch needed no hand edits. At the merged head
+`78a4527` the full suite is 666 passed, `ruff check` and `ruff format --check` are clean, and the coordinator's
+integration check in a scratch clone gave the same result.
+
+## 7. What is deliberately not done
+
+- `docs/operations.md` and `README.md` do not yet describe the marker, the new log events (`indexed_head_recorded`,
+  `invalid_clone`, `remote_head_unreadable`, `unsafe_clone_path`) or the source-name rule. Those files belong to
+  W19, the docs refresh, which lands after W9.
+- A remote whose HEAD cannot be read is skipped and counted as an error, not re-cloned. Re-cloning on that signal
+  could delete a clone that is only briefly locked.

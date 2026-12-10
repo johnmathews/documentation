@@ -68,3 +68,18 @@ because the orphan held the pipe.
   reaped worker.
 - The existing timeout, progress-clearing and stop tests pass unchanged. Full suite: 600 passed. `ruff check` and
   `ruff format --check` are clean.
+
+## 6. Merged with main
+
+Lanes a and c landed first (main `b135411`). Merging it needed no hand edits. At the merged head `78a4527` the full
+suite is 666 passed, and `ruff check` and `ruff format --check` are clean. The coordinator's integration check in a
+scratch clone agreed.
+
+## 7. What is deliberately not done
+
+- The default total stays at 600 s until W6 merges (section 3). The production values are set by W20, not here.
+- `DOCSERVER_INGEST_TIMEOUT`, `DOCSERVER_INGEST_STALL_TIMEOUT` and the `ingest_stalled` event are not yet in
+  `docs/operations.md`. W19, the docs refresh, adds them.
+- Once the worker is reaped and its process group is empty, `killpg(proc.pid)` could reach an unrelated group that
+  reused the PID. The window is tiny, and the container runs only this process tree. The integration gate recorded it
+  as a non-blocking candidate for later work.

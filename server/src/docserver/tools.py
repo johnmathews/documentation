@@ -226,17 +226,30 @@ def run_query_docs(
     created_before: str | None = None,
     limit: int | None = None,
     exclude_types: list[str] | str | None = None,
+    modified_after: str | None = None,
+    modified_before: str | None = None,
+    order_by: str | None = None,
 ) -> str:
-    """Parent-document metadata matching the filters, as JSON."""
-    docs = kb.query_documents(
-        source=source or None,
-        file_path_contains=file_path_contains or None,
-        title_contains=title_contains or None,
-        created_after=created_after or None,
-        created_before=created_before or None,
-        limit=_clamp(limit, 20, caps.query_max),
-        exclude_types=_exclude_list(exclude_types),
-    )
+    """Parent-document metadata matching the filters, as JSON.
+
+    Raises:
+        ToolError: ``order_by`` is not one of ``QUERY_ORDERS``.
+    """
+    try:
+        docs = kb.query_documents(
+            source=source or None,
+            file_path_contains=file_path_contains or None,
+            title_contains=title_contains or None,
+            created_after=created_after or None,
+            created_before=created_before or None,
+            limit=_clamp(limit, 20, caps.query_max),
+            exclude_types=_exclude_list(exclude_types),
+            modified_after=modified_after or None,
+            modified_before=modified_before or None,
+            order_by=order_by or "indexed",
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
     if not docs:
         return "No matching documents found."
     if caps.query_compact:

@@ -263,6 +263,80 @@ class TestProcessMemory:
         assert _process_memory_mb(status) == (None, None)
 
 
+_READ_TOOLS = {
+    "search_docs",
+    "query_docs",
+    "get_document",
+    "list_sources",
+    "ingestion_status",
+    "get_bookmarks",
+}
+
+
+class TestToolContract:
+    def test_tool_annotations(self, app):
+        """Every tool has a title and hints; the six read tools are read-only
+        and closed-world, and reindex writes but does not destroy."""
+        tools = {t.name: t for t in asyncio.run(app.list_tools())}
+        assert set(tools) == _READ_TOOLS | {"reindex"}
+        for name, tool in tools.items():
+            assert tool.title, name
+            assert tool.annotations is not None, name
+            assert tool.annotations.title == tool.title
+        for name in _READ_TOOLS:
+            hints = tools[name].annotations
+            assert hints.readOnlyHint is True, name
+            assert hints.openWorldHint is False, name
+        reindex = tools["reindex"].annotations
+        assert reindex.readOnlyHint is False
+        assert reindex.destructiveHint is False
+        assert reindex.idempotentHint is True
+        assert reindex.openWorldHint is True
+
+    def test_query_docs_modified_after_newest_first(self, app):
+        kb = server_module._get_kb()
+        for name, modified in (("a", "2026-11-20"), ("b", "2026-12-03"), ("c", "2026-12-08")):
+            kb.upsert_document(
+                f"docs:{name}.md",
+                "",
+                {
+                    "source": "docs",
+                    "file_path": f"{name}.md",
+                    "title": name,
+                    "is_chunk": False,
+                    "modified_at": f"{modified}T00:00:00+00:00",
+                },
+            )
+        result = _call_tool(app, "query_docs", order_by="modified", modified_after="2026-12-01")
+        assert [d["doc_id"] for d in json.loads(result)] == ["docs:c.md", "docs:b.md"]
+
+    def test_query_docs_bad_order_by_is_tool_error(self, app):
+        with pytest.raises(ToolError, match="order_by"):
+            _call_tool(app, "query_docs", order_by="size")
+
+    def test_chat_query_docs_bad_order_by_is_text(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(kb, "query_docs", {"order_by": "size"})
+        assert "order_by" in result
+        assert "modified" in result
+
+    def test_query_docs_bad_date_is_tool_error(self, app):
+        with pytest.raises(ToolError, match="modified_after"):
+            _call_tool(app, "query_docs", modified_after="yesterday")
+
+    def test_chat_query_docs_bad_date_is_text(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(kb, "query_docs", {"created_after": "last week"})
+        assert "created_after" in result
+        assert "ISO" in result
+
+    def test_chat_schema_has_new_query_filters(self):
+        query = next(t for t in server_module.CHAT_TOOLS if t["name"] == "query_docs")
+        props = query["input_schema"]["properties"]
+        assert {"modified_after", "modified_before", "order_by"} <= set(props)
+        assert props["order_by"]["enum"] == ["indexed", "modified", "created", "path"]
+
+
 class TestQueryDocs:
     def test_query_by_source(self, app):
         result = _call_tool(app, "query_docs", source="docs")
@@ -340,6 +414,91 @@ class TestGetDocument:
         result = json.loads(data[-1])["result"]
         assert result["isError"] is True
         assert "not found" in result["content"][0]["text"]
+
+
+class TestGetDocumentEdges:
+    """Paging at the edges (W7 gate N4)."""
+
+    def _total(self, app) -> int:
+        return json.loads(_call_tool(app, "get_document", doc_id="docs:setup.md"))["total_chars"]
+
+    def test_negative_offset_starts_at_zero(self, app):
+        parsed = json.loads(_call_tool(app, "get_document", doc_id="docs:setup.md", offset=-5))
+        assert parsed["offset"] == 0
+        assert parsed["returned_chars"] == parsed["total_chars"]
+
+    def test_offset_at_end_returns_empty_last_page(self, app):
+        total = self._total(app)
+        parsed = json.loads(_call_tool(app, "get_document", doc_id="docs:setup.md", offset=total))
+        assert parsed["offset"] == total
+        assert parsed["content"] == ""
+        assert parsed["next_offset"] is None
+        assert "note" not in parsed
+
+    def test_offset_past_end_is_clamped(self, app):
+        total = self._total(app)
+        parsed = json.loads(
+            _call_tool(app, "get_document", doc_id="docs:setup.md", offset=total + 100)
+        )
+        assert parsed["offset"] == total
+        assert parsed["content"] == ""
+
+    def test_empty_document(self, app):
+        kb = server_module._get_kb()
+        kb.upsert_document(
+            "docs:empty.md",
+            "",
+            {"source": "docs", "file_path": "empty.md", "title": "Empty", "is_chunk": False},
+        )
+        parsed = json.loads(_call_tool(app, "get_document", doc_id="docs:empty.md"))
+        assert parsed["total_chars"] == 0
+        assert parsed["content"] == ""
+        assert parsed["next_offset"] is None
+
+    def test_chat_string_offset(self, app):
+        """The model may send the offset as a string; a number string is used."""
+        kb = server_module._get_kb()
+        parsed = json.loads(
+            server_module._execute_chat_tool(
+                kb, "get_document", {"doc_id": "docs:setup.md", "offset": "4"}
+            )
+        )
+        assert parsed["offset"] == 4
+
+    def test_chat_junk_offset_falls_back_to_zero(self, app):
+        kb = server_module._get_kb()
+        parsed = json.loads(
+            server_module._execute_chat_tool(
+                kb, "get_document", {"doc_id": "docs:setup.md", "offset": "later"}
+            )
+        )
+        assert parsed["offset"] == 0
+
+
+class TestChatNullArguments:
+    """A JSON null from the model means 'not given' (W7 gate N2)."""
+
+    def test_null_source_searches_everything(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(
+            kb, "search_docs", {"query": "what port does the web server use", "source": None}
+        )
+        assert result.startswith("[1] ")
+
+    def test_null_filters_in_query_docs(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(
+            kb,
+            "query_docs",
+            {"source": None, "title_contains": None, "order_by": None},
+        )
+        assert "docs:setup.md" in result
+
+    def test_null_doc_id_is_not_found(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(kb, "get_document", {"doc_id": None})
+        assert "None" not in result
+        assert "not found" in result
 
 
 class TestSharedImplementation:

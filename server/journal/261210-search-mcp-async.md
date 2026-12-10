@@ -87,3 +87,20 @@ polled every 50 ms:
   README belong to W19 (lane b).
 - **Clients were not tested.** Checking that Claude Code (through cloudflared) and the SRE agent still connect
   statelessly is an external action after W21.
+
+## 5. Gate round 1
+
+The coordinator returned CHANGES with one must-fix.
+
+- **M1, fixed in `7ac54a8`:** `_run_tool` caught only `Exception`. A cancelled call (`asyncio.CancelledError`,
+  a BaseException), which happens when a client drops a slow call, was logged as `ok=true`. It now logs `ok=false`
+  with `error_type=CancelledError`. Red test: `test_mcp_tool_call_event_on_cancel` (0250870). The worker thread
+  cannot be stopped, so it still finishes its body.
+- **N2, done:** `test_concurrent_load_builds_one_session` (one per model) calls `_load()` directly. That tests the
+  load lock on its own, since the inference slot already serialises `__call__`. With the lock removed, 4 threads
+  built 4 sessions.
+- **N1 and N3, left as found:** the "started" race between two near-simultaneous reindex or rescan calls predates W6,
+  and the supervisor still runs one cycle at a time. A cold download holding the inference slot is what the plan
+  asked for.
+
+Full suite: 629 passed. Ruff is clean.

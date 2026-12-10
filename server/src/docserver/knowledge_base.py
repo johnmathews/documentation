@@ -249,6 +249,21 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+# query_documents' order_by values and their SQL. Only these strings reach
+# the query: the caller's value picks a key, never builds SQL.
+QUERY_ORDERS: dict[str, str] = {
+    "indexed": "indexed_at DESC, doc_id",
+    "modified": "modified_at DESC, doc_id",
+    "created": "created_at DESC, doc_id",
+    "path": "file_path, source",
+}
+
+
+def _escape_like(text: str) -> str:
+    """Escape LIKE's wildcards so *text* matches itself (with ESCAPE '\\')."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, _Scalar]]:
     """Convert sqlite3.Row list to typed dicts."""
     return [cast("dict[str, _Scalar]", dict(row)) for row in rows]
@@ -969,11 +984,26 @@ class KnowledgeBase:
         created_before: str | None = None,
         limit: int = 20,
         exclude_types: list[str] | None = None,
+        modified_after: str | None = None,
+        modified_before: str | None = None,
+        order_by: str = "indexed",
     ) -> list[dict[str, _Scalar]]:
         """Structured SQL query returning parent docs only (no chunks).
 
-        Returns a list of metadata dicts (no content field).
+        Returns a list of metadata dicts (no content field). The contains
+        filters match their text literally ("_" and "%" are not wildcards),
+        ignoring ASCII case. Dates compare as ISO strings. ``modified_at`` is
+        the mtime of the file in the server's clone, so it moves when a pull
+        rewrites the file, not only when someone edits it. ``order_by`` is one
+        of ``QUERY_ORDERS``: newest first for the dates, A-Z for ``path``.
+
+        Raises:
+            ValueError: ``order_by`` is not one of ``QUERY_ORDERS``.
         """
+        if order_by not in QUERY_ORDERS:
+            raise ValueError(
+                f"order_by must be one of {', '.join(QUERY_ORDERS)}; got {order_by!r}"
+            )
         conditions: list[str] = ["(is_chunk = FALSE OR chunk_index IS NULL)"]
         params: list[str | int] = []
 
@@ -982,12 +1012,12 @@ class KnowledgeBase:
             params.append(source)
 
         if file_path_contains:
-            conditions.append("file_path LIKE ?")
-            params.append(f"%{file_path_contains}%")
+            conditions.append("file_path LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(file_path_contains)}%")
 
         if title_contains:
-            conditions.append("title LIKE ?")
-            params.append(f"%{title_contains}%")
+            conditions.append("title LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(title_contains)}%")
 
         if created_after:
             conditions.append("created_at >= ?")
@@ -996,6 +1026,14 @@ class KnowledgeBase:
         if created_before:
             conditions.append("created_at <= ?")
             params.append(created_before)
+
+        if modified_after:
+            conditions.append("modified_at >= ?")
+            params.append(modified_after)
+
+        if modified_before:
+            conditions.append("modified_at <= ?")
+            params.append(modified_before)
 
         if exclude_types:
             placeholders = ",".join("?" * len(exclude_types))
@@ -1008,7 +1046,7 @@ class KnowledgeBase:
                    created_at, modified_at, indexed_at, size_bytes, is_chunk, type
             FROM documents
             WHERE {where_clause}
-            ORDER BY indexed_at DESC
+            ORDER BY {QUERY_ORDERS[order_by]}
             LIMIT ?
         """
         params.append(limit)

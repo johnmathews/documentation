@@ -21,6 +21,7 @@ from urllib.parse import unquote
 import anthropic
 from anthropic.types import MessageParam, TextBlock, ToolUseBlock
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from starlette.responses import FileResponse, JSONResponse
 
@@ -40,6 +41,7 @@ from docserver.ingestion_supervisor import (
     IngestionTimeout,
 )
 from docserver.knowledge_base import (
+    QUERY_ORDERS,
     KnowledgeBase,
     SourceStatus,
     SourceSummary,
@@ -135,6 +137,26 @@ CHAT_SYSTEM_INSTRUCTIONS = (
     "retrieve their bookmarked documents."
 )
 
+
+def _read_tool(title: str) -> dict[str, Any]:
+    """FastMCP tool() arguments for a tool that only reads the corpus."""
+    hints = ToolAnnotations(title=title, readOnlyHint=True, openWorldHint=False)
+    return {"title": title, "annotations": hints}
+
+
+def _reindex_tool(title: str) -> dict[str, Any]:
+    """FastMCP tool() arguments for reindex: it changes the index from the
+    sources' git remotes, adds nothing destructive, and repeats safely."""
+    hints = ToolAnnotations(
+        title=title,
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    )
+    return {"title": title, "annotations": hints}
+
+
 CHAT_TOOLS: list[dict[str, Any]] = [
     {
         "name": "search_docs",
@@ -172,6 +194,16 @@ CHAT_TOOLS: list[dict[str, Any]] = [
                 "title_contains": {"type": "string", "description": "Title substring."},
                 "created_after": {"type": "string", "description": "ISO date."},
                 "created_before": {"type": "string", "description": "ISO date."},
+                "modified_after": {
+                    "type": "string",
+                    "description": "ISO date; the file's last change in the clone.",
+                },
+                "modified_before": {"type": "string", "description": "ISO date."},
+                "order_by": {
+                    "type": "string",
+                    "enum": list(QUERY_ORDERS),
+                    "description": "Sort: newest first for dates, A-Z for path (default indexed).",
+                },
                 "limit": {"type": "integer", "description": "Max results (default 20)."},
                 "exclude_types": {
                     "type": "array",
@@ -403,6 +435,9 @@ def _execute_chat_tool(
                 title_contains=str(tool_input.get("title_contains", "")) or None,
                 created_after=str(tool_input.get("created_after", "")) or None,
                 created_before=str(tool_input.get("created_before", "")) or None,
+                modified_after=str(tool_input.get("modified_after", "")) or None,
+                modified_before=str(tool_input.get("modified_before", "")) or None,
+                order_by=str(tool_input.get("order_by", "")) or None,
                 limit=_safe_int(tool_input.get("limit"), default=20, lo=1, hi=CHAT_CAPS.query_max),
                 exclude_types=_merge_exclude_types(
                     tool_input.get("exclude_types"), request_exclude_types
@@ -1678,7 +1713,7 @@ def create_mcp(config: Config) -> FastMCP:
             ingestion_running=_ingestion_running(),
         )
 
-    @server.tool()
+    @server.tool(**_read_tool("Search documentation"))
     async def search_docs(  # pyright: ignore[reportUnusedFunction]
         query: str,
         num_results: int = 10,
@@ -1717,6 +1752,9 @@ def create_mcp(config: Config) -> FastMCP:
         created_before: str,
         limit: int,
         exclude_types: str,
+        modified_after: str,
+        modified_before: str,
+        order_by: str,
     ) -> str:
         return tools.run_query_docs(
             _get_kb(),
@@ -1728,9 +1766,12 @@ def create_mcp(config: Config) -> FastMCP:
             created_before=created_before,
             limit=limit,
             exclude_types=exclude_types,
+            modified_after=modified_after,
+            modified_before=modified_before,
+            order_by=order_by,
         )
 
-    @server.tool()
+    @server.tool(**_read_tool("Query document metadata"))
     async def query_docs(  # pyright: ignore[reportUnusedFunction]
         source: str = "",
         file_path_contains: str = "",
@@ -1739,6 +1780,9 @@ def create_mcp(config: Config) -> FastMCP:
         created_before: str = "",
         limit: int = 20,
         exclude_types: str = "",
+        modified_after: str = "",
+        modified_before: str = "",
+        order_by: str = "indexed",
     ) -> str:
         """Structured query for document metadata across indexed sources.
 
@@ -1755,6 +1799,11 @@ def create_mcp(config: Config) -> FastMCP:
             exclude_types: Comma-separated document types to exclude (e.g.
                 "not-docs"). Known types: documentation, journal, prompt,
                 not-docs.
+            modified_after: ISO date. modified_at is the file's mtime in the
+                server's clone: when it last changed there.
+            modified_before: ISO date.
+            order_by: "indexed" (default), "modified" or "created" (newest
+                first), or "path" (A-Z). Any other value is an error.
         """
         return await _run_tool(
             "query_docs",
@@ -1766,6 +1815,9 @@ def create_mcp(config: Config) -> FastMCP:
             created_before,
             limit,
             exclude_types,
+            modified_after,
+            modified_before,
+            order_by,
         )
 
     def _get_document_body(doc_id: str, offset: int, max_chars: int) -> str:
@@ -1773,7 +1825,7 @@ def create_mcp(config: Config) -> FastMCP:
             _get_kb(), MCP_CAPS, doc_id, offset=offset, max_chars=max_chars
         )
 
-    @server.tool()
+    @server.tool(**_read_tool("Get a document"))
     async def get_document(  # pyright: ignore[reportUnusedFunction]
         doc_id: str,
         offset: int = 0,
@@ -1798,7 +1850,7 @@ def create_mcp(config: Config) -> FastMCP:
     def _list_sources_body() -> str:
         return tools.run_list_sources(_get_kb(), MCP_CAPS)
 
-    @server.tool()
+    @server.tool(**_read_tool("List sources"))
     async def list_sources() -> str:  # pyright: ignore[reportUnusedFunction]
         """List all configured documentation sources and their indexing status.
 
@@ -1829,7 +1881,7 @@ def create_mcp(config: Config) -> FastMCP:
         }
         return json.dumps(result, indent=2, default=str)
 
-    @server.tool()
+    @server.tool(**_read_tool("Ingestion status"))
     async def ingestion_status() -> str:  # pyright: ignore[reportUnusedFunction]
         """Get detailed indexing status for all documentation sources.
 
@@ -1861,7 +1913,7 @@ def create_mcp(config: Config) -> FastMCP:
         )
         return json.dumps(result, indent=2)
 
-    @server.tool()
+    @server.tool(**_reindex_tool("Re-index sources"))
     async def reindex(source: str = "", force: bool = False) -> str:  # pyright: ignore[reportUnusedFunction]
         """Start a re-index of documentation sources in the background.
 
@@ -1880,7 +1932,7 @@ def create_mcp(config: Config) -> FastMCP:
     def _get_bookmarks_body(user_id: str) -> str:
         return tools.run_get_bookmarks(_get_kb(), MCP_CAPS, _get_bookmarks(), user_id)
 
-    @server.tool()
+    @server.tool(**_read_tool("Get bookmarks"))
     async def get_bookmarks(user_id: str = "default") -> str:  # pyright: ignore[reportUnusedFunction]
         """Get the user's bookmarked/starred/favourite documents.
 

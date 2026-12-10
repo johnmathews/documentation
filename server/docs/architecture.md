@@ -3,8 +3,9 @@
 > Looking for *why* a particular shape was chosen rather than *what* it
 > looks like? See [Architecture Decision Records](adr/README.md). The
 > ADR set covers the chroma sidecar topology (ADR 0001), the per-cycle
-> ingestion subprocess (ADR 0002), and the chat-model startup probe
-> (ADR 0003).
+> ingestion subprocess (ADR 0002), the chat-model startup probe
+> (ADR 0003) and the hybrid search pipeline (ADR 0004). For what is
+> decided now, read the digest first: [ADRs in force](adr/in-force.md).
 
 ## Overview
 
@@ -20,7 +21,7 @@ Git Repos (local/remote)
   [Knowledge Base]      SQLite (metadata) + ChromaDB (vector embeddings)
         |
         v
-  [MCP Server]          FastMCP with streamable HTTP transport
+  [MCP Server]          FastMCP, stateless streamable HTTP; tools in tools.py
 ```
 
 ## Ingestion Layer
@@ -31,7 +32,7 @@ The ingestion layer manages git repositories and converts markdown files into se
 
 ### Components
 
-- **RepoManager**: Handles git operations for a single source. Remote repos are cloned into `/data/clones/<source_name>/` on first run, then pulled on subsequent cycles. Local repos (mounted as Docker volumes) are pulled if they have a git remote, or treated as static directories otherwise.
+- **RepoManager**: Handles git operations for a single source. Remote repos are cloned into `/data/clones/<source_name>/` on first run, then fetched and hard-reset to `origin/<branch>` on later cycles. A clone directory that is not a valid repository, or whose HEAD is corrupt, is deleted and cloned again in the same cycle. It only ever deletes a path directly inside `/data/clones/`; config loading rejects source names that are empty, `.`, `..` or contain a slash. Local sources are read as plain directories: no git command ever runs on them.
 
 - **DocumentParser**: Reads files and extracts metadata. Supports two parsing modes:
   - **Markdown** (`parse_markdown`): Reads text content, extracts title from first `#` heading (or filename as fallback), creation date (from `git log --follow --diff-filter=A`), modification time (filesystem mtime), and file size. Content is stored for chunking and search.
@@ -48,15 +49,15 @@ The ingestion layer manages git repositories and converts markdown files into se
   - **Code fences**: Everything between ` ``` ` markers stays in one block; headings inside code fences are ignored
   - **Oversized blocks**: Blocks larger than the target size are emitted whole rather than split mid-content
 
-- **Ingester**: Orchestrates the full ingestion cycle via APScheduler, running on a timer controlled by the `poll_interval` setting (default: 1800 seconds / 30 minutes). This is how often the server checks source repositories for new or changed documentation. On each tick:
+- **Ingester**: Runs one full ingestion cycle. The docserver never runs it in its own process: an `IngesterSupervisor` (`ingestion_supervisor.py`) owns an APScheduler timer controlled by the `poll_interval` setting (default: 1800 seconds / 30 minutes), and on each tick, `POST /rescan` or `reindex` it spawns `python -m docserver.ingestion_worker`, which runs `Ingester.run_once` and exits (ADR 0002). A watchdog kills a worker that runs past `DOCSERVER_INGEST_TIMEOUT` (default 3600 s) or prints nothing for `DOCSERVER_INGEST_STALL_TIMEOUT` (default 300 s, paused while the worker syncs); the kill takes the worker's whole process group. On each cycle:
   1. Clean up orphaned sources — detects renames via URL matching before deleting (see below)
   2. Sync all repos in parallel using a thread pool (clone on first run, then fetch + hard reset to match remote)
-  3. **Short-circuit when remote HEAD is unchanged**: if `git fetch` reports `HEAD_UPTODATE` for a remote source, the ingester logs `skip_unchanged` and skips the entire per-source pipeline (no file walk, no SQLite reads, no `git log` for creation dates). This makes idle cycles essentially free — only sources whose HEAD actually advanced incur indexing work. **Local sources are not short-circuited** because they have no HEAD to compare; they always proceed to the file walk and rely on content-hash comparison (step 6) to detect edits.
+  3. **Short-circuit when the remote HEAD is already indexed**: each remote clone records the last commit whose walk finished with no write errors (`.git/docserver-indexed-head`, event `indexed_head_recorded`). When the HEAD equals that commit and the source has documents, the ingester logs `skip_unchanged` and skips the per-source pipeline (no file walk, no SQLite reads, no `git log` for creation dates). Any other state walks the source, so a cycle killed part-way resumes on the next cycle without a new push. A remote whose HEAD cannot be read is skipped as an error (`remote_head_unreadable`) and keeps its documents. **Local sources are not short-circuited** because they have no HEAD to compare; they always proceed to the file walk and rely on content-hash comparison (step 6) to detect edits.
   4. Enumerate files matching glob patterns (default: `**/*.md`). Add `**/*.pdf` to include PDFs. Root-level `README.md` files are always included even when custom patterns are specified. Files matching `exclude_patterns` are removed after inclusion matching.
   5. Bulk-fetch git creation dates for all files in a single `git log` call (with per-file fallback for renamed files)
   6. Compare SHA-256 content hash against stored hash — skip unchanged files
   7. Parse and chunk changed files
-  8. Batch-upsert into the knowledge base (SQLite via `executemany` in one transaction, ChromaDB in capped batches of 64 to leverage the embedding model's batch_size=32)
+  8. Batch-upsert into the knowledge base in batches of 64 items, chunks before their parent. A parent row carries the file's `content_hash`, which is what lets a later cycle skip the file, so a parent whose chunks failed is held back. A file that cannot be read (`OSError`) keeps its old copy and blocks the HEAD record for that cycle
   9. Delete stale documents that no longer exist in the repo
 
   **Performance optimizations:**
@@ -149,11 +150,18 @@ classifier falls back to a baked-in default rule set
 `**/.DS_Store` → `not-docs` — so the webapp's Journal page works
 out-of-the-box without an operator copying the example YAML. An explicit
 YAML's `global_rules` REPLACES the defaults (no merge). Classifier rules
-are first-match-wins, per-source before global, then `fallback_type`. Search, query, and chat
-endpoints accept an `exclude_types` parameter that filters BM25 (via a
-`JOIN documents` clause) and the dense leg (via Chroma's `$nin` operator).
-Chunk metadata in ChromaDB also carries `type` so the two legs filter
-consistently.
+are first-match-wins, per-source before global, then `fallback_type`. When
+`document-types.yml` is a directory (left by an old single-file bind mount)
+the server logs `doc_types_config_is_directory` and uses the defaults; when
+the `.yml` file is missing it uses a `.yaml` sibling if there is one
+(`doc_types_config_alt_extension`).
+
+Search, query and chat accept `exclude_types`; REST `/api/search` takes it
+comma-separated and/or as repeated `exclude_type` parameters. The parent
+document's `type` in SQLite decides exclusion. BM25 joins `documents`; the
+dense leg's Chroma `$nin` filter on chunk metadata is only a pre-filter
+(Chroma keeps records with no `type` key), and every candidate is checked
+against SQLite before it is returned.
 
 ### ChromaDB (sidecar service)
 
@@ -179,9 +187,19 @@ Only chunks are stored in ChromaDB. Parent docs are excluded since they have no 
 
 ## Search Pipeline
 
-`KnowledgeBase.search_documents()` and `KnowledgeBase.search()` (chunk-level,
-used by the chat agent) run a two-stage hybrid pipeline. See ADR 0004 for the
-decision rationale.
+Two entry points run the same two-stage hybrid pipeline (ADR 0004):
+
+- `KnowledgeBase.search_detailed()` is chunk-level: the `search_docs` tool, for
+  both MCP and chat.
+- `KnowledgeBase.search_documents_detailed()` is parent-level: `/api/search`.
+  Each row has the nine contract C1 keys: `doc_id`, `source`, `file_path`,
+  `title`, `created_at`, `modified_at`, `score`, `snippet`, `type`.
+
+Both return a `SearchOutcome`: the results, the stage timings (`SearchTimings`:
+`embed_ms`, `dense_ms`, `bm25_ms`, `fuse_ms`, `rerank_ms`, `total_ms`, the
+candidate counts and the cold-load flags) and `degraded`, the stages that
+failed. `search()` and `search_documents()` are thin wrappers that return the
+results alone. The `search` and `api_search` log events carry the timings.
 
 ```
 Query
@@ -210,8 +228,16 @@ Why each stage exists:
   is included in the FTS5 columns and weighted 2× the content, so title-only
   matches still surface. Tokenizer: `unicode61 remove_diacritics 2` — no
   stemming, so `Strava` matches `strava` matches `STRAVA`.
+  `_sanitize_fts_query` turns the query into quoted tokens joined by `OR`, for
+  recall: a chunk matching some words is a candidate, and BM25 still ranks
+  chunks matching more words higher. It strips `"`, punctuation at either end
+  of a token and NUL bytes, drops 43 English stop-words unless every token is
+  one, and keeps at most 16 tokens. Quoting means no query can raise an FTS5
+  syntax error.
 - **Dense (L1b)** handles paraphrase and conceptual queries where the user's
-  wording differs from the document's wording. BM25 alone fails here.
+  wording differs from the document's wording. BM25 alone fails here. The
+  docserver embeds the query itself (the same ONNX all-mpnet-base-v2 model the
+  worker uses) and sends the vector to Chroma; the sidecar never runs a model.
 - **RRF fusion** combines the two ranked lists without requiring score
   normalisation; only rank position matters. k=60 is the standard default.
 - **Cross-encoder (L2)** re-scores each candidate with full query–passage
@@ -237,15 +263,29 @@ lazily on first search and stay resident: ~110 MB for mpnet, ~85 MB for
 the cross-encoder. Steady state once both are loaded is ~445 MB, leaving
 ~580 MB headroom for transient activations and the ingestion subprocess.
 
-> **Operational note:** the prod deployment on `infra` uses a hand-rolled
+Concurrency keeps that headroom predictable:
+
+- Tool bodies and blocking REST routes run on worker threads
+  (`asyncio.to_thread`), so a slow search never blocks the event loop or
+  `/health`.
+- `INFERENCE_SLOT` (`embedding.py`), a one-slot semaphore, lets one ONNX
+  forward pass run at a time across both models. Concurrent searches queue,
+  so their activation tensors never stack.
+- Each model has a load lock, so two first searches load it once.
+
+> **Operational note:** production on `infra` runs from an Ansible-rendered
 > compose at `/srv/infra/docker-compose.yml`, separate from this repo's
 > `docker-compose.yml`. Memory-limit changes need to be applied in both
-> places. The repo's compose is the canonical reference for new deployers
-> but the production VM does not pull it automatically.
+> places (the home-server template is the source for production). See
+> `operations.md` → *Production deploy*.
 
 The score field on returned dicts is the cross-encoder logit (higher = better).
-If the reranker fails to load or score, `rerank()` catches the exception and
-returns L1 RRF results unchanged — search never 500s because rerank is sick.
+If the reranker fails to load or score, `rerank_detailed()` logs the error and
+returns the L1 RRF order with a failure flag, and the search lists `rerank` in
+`degraded`. A failed query embedding (`embed_failed`) lists `embed`, a failed
+Chroma lookup (`dense_search_failed`) lists `dense`, and a failed BM25 query
+lists `bm25`; the other leg still runs. Search never 500s because one stage is
+sick.
 
 **Operational note:** the `chunks_fts` virtual table is backfilled from
 existing chunk rows on first init after the schema lands on a populated
@@ -254,31 +294,50 @@ database. The backfill is idempotent and runs in a single
 
 ## MCP Server
 
-**Module:** `src/docserver/server.py`
+**Modules:** `src/docserver/server.py` (FastMCP wiring, REST routes, chat agent) and
+`src/docserver/tools.py` (the tool logic)
 
-Built with FastMCP, exposes six tools over streamable HTTP. The server `instructions` field provides domain context (home server infrastructure, project types, indexed source names) so that MCP clients can determine when these tools are relevant:
+Built with FastMCP, exposes seven tools over streamable HTTP at `/mcp`. The
+transport is stateless (`stateless_http=True`): the server issues no
+`mcp-session-id` and each POST stands alone. The server `instructions` field
+provides domain context (home server infrastructure, project types, indexed
+source names) so that MCP clients can determine when these tools are relevant:
 
 | Tool               | Use Case                                                          |
 |--------------------|-------------------------------------------------------------------|
 | `search_docs`      | Natural language questions ("what ports does VM X use?")          |
-| `query_docs`       | Structured filters (source, path, title, date range)              |
-| `get_document`     | Retrieve a specific document by its ID                            |
+| `query_docs`       | Structured filters (source, path, title, date range, doc type)    |
+| `get_document`     | Retrieve a document by ID, one page of text at a time             |
 | `list_sources`     | Show all sources with file/chunk counts and last indexed time     |
-| `ingestion_status` | Full indexing status: configured vs indexed sources, missing gaps |
-| `reindex`          | Trigger an immediate ingestion cycle                              |
+| `ingestion_status` | Configured vs indexed sources, plus the running/last ingestion cycle |
+| `reindex`          | Start an ingestion cycle in the background; returns at once       |
+| `get_bookmarks`    | The user's bookmarked documents                                   |
+
+Every MCP tool runs its body on a worker thread through `_run_tool`, which logs
+one `mcp_tool_call` event per call. The chat agent calls the same `tools.run_*`
+functions. Only the caps differ:
+
+| Cap | `MCP_CAPS` | `CHAT_CAPS` |
+|---|---|---|
+| `search_docs` results (default / max) | 10 / 50 | 3 / 10 |
+| Search result text | full chunk | 300-char snippet |
+| `get_document` page (default / max chars) | 20 000 / 100 000 | 6 000 / 6 000 |
+| `query_docs` rows (max) | 100 | 20, key fields only |
+
+The chat agent pages through a long document with `offset` like any MCP client.
 
 ### Endpoints
 
 - `/mcp` — MCP protocol endpoint (streamable HTTP transport)
-- `/health` — Health check returning overall status (`healthy`/`degraded`/`error`), poll interval, total source/chunk counts, and per-source breakdown (source status [`healthy`/`warning`/`error`/`unknown`], file count, chunk count, last indexed time, last checked time, last error, consecutive failure count, and `repo_url`/`branch` — `repo_url` is the normalised `https://github.com/owner/repo` base when the source's configured path is a github URL, else `null`; the webapp uses these to render a "View on GitHub" link). Per-source status is persisted in a `source_status` SQLite table so it survives server restarts. Also returns `last_ingestion` (diagnostic metrics from the most recent ingestion cycle: duration, RSS peak before/after, per-batch flush timing) and `chat_model_valid` / `chat_model_error` fields populated by a startup probe against the Anthropic API — when `chat_model_valid` is `false`, the chat endpoints short-circuit with HTTP 503.
-- `/rescan` (POST) — Trigger an immediate ingestion cycle. Optional `?source=name` query param to rescan a single source. Returns stats with duration.
+- `/health` — Health check returning overall status (`healthy`/`degraded`/`error`), poll interval, total source/chunk counts, and per-source breakdown (source status [`healthy`/`warning`/`error`/`unknown`], file count, chunk count, last indexed time, last checked time, last error, consecutive failure count, and `repo_url`/`branch` — `repo_url` is the normalised `https://github.com/owner/repo` base when the source's configured path is a github URL, else `null`; the webapp uses these to render a "View on GitHub" link). Per-source status is persisted in a `source_status` SQLite table so it survives server restarts. Also returns `chroma_alive` / `chroma_error`, `last_ingestion` (diagnostic metrics from the most recent ingestion cycle: duration, RSS peak before/after, per-batch flush timing), `last_ingestion_failure` (exit code and reason, including a watchdog kill), `last_stats`, `ingestion_running`, `current_progress`, and `chat_model_valid` / `chat_model_error` fields populated by a startup probe against the Anthropic API — when `chat_model_valid` is `false`, the chat endpoints short-circuit with HTTP 503.
+- `/rescan` (POST) — Start an ingestion cycle in the background and return at once. Optional `?source=name` and `?force=true`. Returns `{status: "started", force, sources}`, or 409 `{status: "already_running"}` when a cycle is in flight. The outcome lands in `/health`.
 - `/api/tree` (GET) — Legacy category-grouped document tree. Each source has `root_docs` (root-level files like README.md), `docs` (files in subdirectories), `journal` (files under journal/), `engineering_team` (files under .engineering-team/), `learning_journal` (files under learning/), `research` (files under research/), `skills` (files under skills/), `runbooks` (files under runbooks/), and `pdf` (any file ending in .pdf). Retained for backwards compatibility; the webapp's tree views consume the `/api/sources/tree` endpoints below.
-- `/api/sources/tree` (GET) — Bulk file listing for every configured source. Returns `{"sources": [{"source": name, "files": [{doc_id, file_path, title, modified_at}, ...]}, ...]}` with parent docs only (chunks excluded). Iterates configured sources rather than only KB-populated ones, so newly-added sources appear in the webapp sidebar before their first scan completes. The webapp builds the nested folder tree client-side by splitting `file_path` on `/`.
+- `/api/sources/tree` (GET) — Bulk file listing for every configured source. Returns `{"sources": [{"source": name, "files": [...]}, ...]}` with parent docs only (chunks excluded). Each file has the nine contract C2 fields: `doc_id`, `source`, `file_path`, `title`, `created_at`, `modified_at`, `size_bytes`, `type`, `line_count`. Iterates configured sources rather than only KB-populated ones, so newly-added sources appear in the webapp sidebar before their first scan completes. The webapp builds the nested folder tree client-side by splitting `file_path` on `/`.
 - `/api/sources/{name}/tree` (GET) — Same shape but for one source: `{"source": name, "files": [...]}`. Returns 404 if `name` is not in `config.sources` (an unknown source name is strictly an error, not an empty list).
 - `/api/documents/:doc_id` (GET) — Full document content reassembled from chunks.
 - `/api/files/:doc_id` (GET) — Raw file served from disk with correct MIME type and `Content-Disposition: inline`. Used by the UI to embed PDFs in an iframe. Includes path traversal protection.
-- `/api/search?q=&source=&limit=` (GET) — Hybrid search (BM25 + dense via RRF, then cross-encoder rerank). See "Search Pipeline" above.
-- `/api/chat` (POST) — Agentic chat with tool use and token-efficient prompt caching. Uses Claude Opus 4 (`claude-opus-4-7` by default, configurable via `DOCSERVER_CHAT_MODEL` env var). At server startup the configured model is probed against the Anthropic Models API; if it does not resolve, the endpoint short-circuits with HTTP 503 (`chat_model_valid` on `/health` reflects the same state). Errors from the upstream API are mapped: `RateLimitError` → 429, `NotFoundError`/`BadRequestError` → 500 (server config error), `APIConnectionError`/`InternalServerError` → 502 (true gateway failure). The system prompt includes the current UTC date (computed at request time, not server startup) so the model has accurate temporal context for date-based queries. The agent has access to `search_docs`, `query_docs`, `get_document`, `list_sources`, and `get_bookmarks` tools and will proactively research across all indexed sources to answer questions. Accepts optional `doc_id` (current document), `page_context` (`{source?, category?}` for source/category pages), `conversation_id` (to continue a conversation), and `history` (message history). Returns `{reply, conversation_id}`. Conversations are persisted server-side in SQLite for review and resumption. Token usage is optimized via: Anthropic prompt caching (static instructions and tool definitions cached across loop iterations — cached tokens don't count toward ITPM rate limits), compact inventory context (per-source category counts only, not per-document listings), tool result truncation (search chunks capped at 300 chars, documents at 6000 chars, query results return key fields only), and automatic compaction of older tool results in the agentic loop to prevent linear token accumulation.
+- `/api/search?q=&source=&limit=&exclude_types=` (GET) — Hybrid search (BM25 + dense via RRF, then cross-encoder rerank), one row per parent document with the nine C1 keys. `limit` defaults to 20 and is clamped to 1..100; a non-integer is a 400, and so is a missing `q`. Types to leave out come as `exclude_types` (comma-separated) and/or repeated `exclude_type`. See "Search Pipeline" above.
+- `/api/chat` (POST) — Agentic chat with tool use and token-efficient prompt caching. Uses Claude Opus 4 (`claude-opus-4-7` by default, configurable via `DOCSERVER_CHAT_MODEL` env var). At server startup the configured model is probed against the Anthropic Models API; if it does not resolve, the endpoint short-circuits with HTTP 503 (`chat_model_valid` on `/health` reflects the same state). Errors from the upstream API are mapped: `RateLimitError` → 429, `NotFoundError`/`BadRequestError` → 500 (server config error), `APIConnectionError`/`InternalServerError` → 502 (true gateway failure). The system prompt includes the current UTC date (computed at request time, not server startup) so the model has accurate temporal context for date-based queries. The agent has access to `search_docs`, `query_docs`, `get_document`, `list_sources`, and `get_bookmarks` tools and will proactively research across all indexed sources to answer questions. Accepts optional `doc_id` (current document), `page_context` (`{source?, category?}` for source/category pages), `conversation_id` (to continue a conversation), and `history` (message history). Returns `{reply, conversation_id}`. Conversations are persisted server-side in SQLite for review and resumption. Token usage is optimized via: Anthropic prompt caching (static instructions and tool definitions cached across loop iterations — cached tokens don't count toward ITPM rate limits), compact inventory context (per-source category counts only, not per-document listings), tool result caps (`CHAT_CAPS`: search chunks capped at 300 chars, documents paged at 6000 chars via `offset`, query results return key fields only), and automatic compaction of older tool results in the agentic loop to prevent linear token accumulation.
 - `/api/chat/stream` (POST) — SSE streaming version of `/api/chat`. Same request body, but returns a `text/event-stream` response with real-time progress events during the agentic tool-use loop. Event types: `status` (thinking/iteration updates), `tool_call` (before tool execution, includes tool name and input), `tool_result` (after execution, includes human-readable summary), `reply` (final response with conversation_id), `error` (on failure). Uses `sse-starlette` with 15-second ping keep-alive. Anthropic API calls are wrapped in `asyncio.to_thread` to avoid blocking the event loop.
 - `/api/conversations` (GET) — List saved conversations (id, title, created\_at, updated\_at, message\_count, preview), most recent first.
 - `/api/conversations/:id` (GET) — Load a specific conversation with full message history.
@@ -298,7 +357,7 @@ Logging covers every phase: config loading, KB initialization, ingestion cycle s
 
 ## Deployment
 
-Single Docker container (Python 3.13) running all three layers. The ONNX embedding model files are pre-downloaded during the Docker build into `/app/models-cache`. On first startup, this is copied to `/data/models/` (the persistent volume) so subsequent restarts load the model instantly without re-downloading.
+The docserver image (Python 3.13) runs all three layers, next to a Chroma sidecar container (ADR 0001). The ONNX embedding model files are pre-downloaded during the Docker build into `/app/models-cache`. On first startup, this is copied to `/data/models/` (the persistent volume) so subsequent restarts load the model instantly without re-downloading.
 
 Source paths in `sources.yaml` support `${VAR}` environment variable expansion for authenticating with private repositories (e.g. `https://${GITHUB_TOKEN}@github.com/...`).
 
@@ -308,6 +367,9 @@ Data persists in a named Docker volume mounted at `/data`. Local repos are mount
 # docker-compose.yml volumes
 volumes:
   - docserver-data:/data                    # Persistent storage
-  - ./config/sources.yaml:/config/sources.yaml:ro  # Config
+  - ./config:/config:ro                     # sources.yaml, optional document-types.yml
   - /path/to/repo:/repos/repo-name:ro      # Local repos
 ```
+
+The whole `config/` folder is mounted, not single files: a single-file bind mount of a missing
+`document-types.yml` made Docker create a directory in its place.

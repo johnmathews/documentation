@@ -317,3 +317,19 @@ class TestBatchSize:
             assert captured == [3]
         finally:
             ef._batch_size = original
+
+
+class TestIsLoaded:
+    def test_is_loaded(self, ef: OnnxEmbeddingFunction) -> None:
+        """is_loaded is False until an embed loads the ONNX session, then True."""
+        ef.unload()
+        assert ef.is_loaded is False
+
+        ef(["warm up"])
+        assert ef.is_loaded is True
+
+        ef.unload()
+        assert ef.is_loaded is False
+
+    def test_is_loaded_false_for_new_instance(self, tmp_path: Path) -> None:
+        assert OnnxEmbeddingFunction(model_dir=tmp_path).is_loaded is False

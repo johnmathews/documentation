@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from docserver.knowledge_base import KnowledgeBase
+from docserver.knowledge_base import KnowledgeBase, SearchTimings
 
 
 @pytest.fixture
@@ -1818,3 +1818,256 @@ def test_search_documents_excludes_chunk_with_no_chroma_type(kb):
     results = kb.search_documents("strava", exclude_types=["documentation"])
     assert [r["doc_id"] for r in results] == ["src:journal/ride.md"]
     assert all(r["type"] != "documentation" for r in results)
+
+
+def test_search_excludes_chunk_with_no_chroma_type(kb):
+    """Chunk search (search_docs) also treats SQLite's type as the authority."""
+    _seed_typed_doc(
+        kb,
+        "src:docs/strava.md",
+        "docs/strava.md",
+        "Strava Docs",
+        "documentation",
+        "Strava integration documentation and setup",
+    )
+    _seed_typed_doc(
+        kb,
+        "src:journal/ride.md",
+        "journal/ride.md",
+        "Ride",
+        "journal",
+        "Strava activity sync notes for today's ride",
+    )
+    _strip_chroma_type(kb, "src:docs/strava.md#chunk0")
+
+    results = kb.search("strava", exclude_types=["documentation"])
+    assert [r["doc_id"] for r in results] == ["src:journal/ride.md#chunk0"]
+
+
+# ---- W4: search stage telemetry ------------------------------------------
+
+_TIMING_MS_FIELDS = ("embed_ms", "dense_ms", "bm25_ms", "fuse_ms", "rerank_ms", "total_ms")
+
+
+def _seed_telemetry_corpus(kb) -> None:
+    _seed_typed_doc(
+        kb,
+        "src:docs/prometheus.md",
+        "docs/prometheus.md",
+        "Prometheus",
+        "documentation",
+        "Prometheus is configured with a scrape interval of 30 seconds.",
+    )
+    _seed_typed_doc(
+        kb,
+        "src:docs/grafana.md",
+        "docs/grafana.md",
+        "Grafana",
+        "documentation",
+        "Grafana dashboards read from the Prometheus data source.",
+    )
+
+
+def test_search_detailed_reports_stage_timings(kb):
+    """search_detailed returns results plus per-stage timings and counts."""
+    from docserver.knowledge_base import SearchOutcome, SearchTimings
+
+    _seed_telemetry_corpus(kb)
+    outcome = kb.search_detailed("prometheus scrape interval", n_results=5)
+
+    assert isinstance(outcome, SearchOutcome)
+    assert isinstance(outcome.timings, SearchTimings)
+    assert outcome.degraded == []
+    assert outcome.results, "the seeded prometheus chunk should be found"
+
+    t = outcome.timings
+    for name in _TIMING_MS_FIELDS:
+        assert getattr(t, name) >= 0.0, name
+    assert t.embed_ms > 0.0, "embedding is timed apart from the Chroma call"
+    assert t.dense_n == 2
+    assert t.bm25_n >= 1
+    assert 1 <= t.l1_n <= 2
+    assert isinstance(t.embed_cold, bool)
+    assert isinstance(t.rerank_cold, bool)
+    stages = t.embed_ms + t.dense_ms + t.bm25_ms + t.fuse_ms + t.rerank_ms
+    assert stages <= t.total_ms + 0.5
+
+
+def test_search_documents_detailed_reports_stage_timings(kb):
+    _seed_telemetry_corpus(kb)
+    outcome = kb.search_documents_detailed("prometheus scrape interval", n_results=5)
+
+    assert outcome.degraded == []
+    assert outcome.results[0]["doc_id"] == "src:docs/prometheus.md"
+    assert outcome.timings.dense_n == 2
+    assert outcome.timings.total_ms > 0.0
+
+
+def test_search_wrapper_unchanged(kb):
+    """search() and search_documents() return exactly what the detailed calls do."""
+    _seed_telemetry_corpus(kb)
+
+    assert kb.search("prometheus", n_results=5) == kb.search_detailed("prometheus", 5).results
+    assert (
+        kb.search_documents("prometheus", n_results=5)
+        == kb.search_documents_detailed("prometheus", 5).results
+    )
+
+
+def test_search_detailed_reports_degraded_stages(kb):
+    """A failed leg is named in ``degraded`` and search still answers."""
+    _seed_telemetry_corpus(kb)
+
+    with patch.object(kb._collection, "query", side_effect=RuntimeError("chroma down")):
+        outcome = kb.search_detailed("prometheus", n_results=5)
+    assert "dense" in outcome.degraded
+    assert outcome.timings.dense_n == 0
+    assert outcome.results, "the BM25 leg still answers"
+
+    with patch.object(type(kb._embedding_fn), "__call__", side_effect=RuntimeError("onnx")):
+        outcome = kb.search_detailed("prometheus", n_results=5)
+    assert "embed" in outcome.degraded
+
+    with patch("docserver.reranker.OnnxCrossEncoder._rerank", side_effect=RuntimeError("x")):
+        outcome = kb.search_detailed("prometheus", n_results=5)
+    assert "rerank" in outcome.degraded
+    assert outcome.results
+
+
+def test_search_survives_reranker_constructor_failure(kb, monkeypatch):
+    """W4 gate round 1: a reranker that cannot be built degrades, never raises.
+
+    The cold-start check must not be the first thing to construct the
+    reranker outside rerank_detailed's try.
+    """
+    import docserver.reranker as reranker_module
+
+    _seed_telemetry_corpus(kb)
+    monkeypatch.setattr(reranker_module, "_reranker", None)
+
+    def _broken_init(self, *args, **kwargs):
+        raise OSError("read-only /data/models")
+
+    monkeypatch.setattr(reranker_module.OnnxCrossEncoder, "__init__", _broken_init)
+
+    outcome = kb.search_detailed("prometheus scrape interval", n_results=5)
+    assert "rerank" in outcome.degraded
+    assert outcome.timings.rerank_cold is True
+    l1_order = [
+        r["doc_id"]
+        for r in kb._l1_candidates("prometheus scrape interval", None, None, SearchTimings(), [])
+    ][:5]
+    assert [r["doc_id"] for r in outcome.results] == l1_order
+
+    docs = kb.search_documents_detailed("prometheus scrape interval", n_results=5)
+    assert "rerank" in docs.degraded
+    assert docs.results[0]["doc_id"] == "src:docs/prometheus.md"
+
+
+# ---- W5: BM25 query correctness ------------------------------------------
+
+
+def _seed_chunk(kb, doc_id: str, text: str, **meta) -> None:
+    file_path = doc_id.split(":", 1)[1].split("#")[0]
+    kb.upsert_document(
+        doc_id,
+        text,
+        {
+            "source": "src",
+            "file_path": file_path,
+            "title": meta.pop("title", "Doc"),
+            "chunk_index": meta.pop("chunk_index", 0),
+            "total_chunks": meta.pop("total_chunks", 1),
+            "is_chunk": True,
+            **meta,
+        },
+    )
+
+
+def test_bm25_or_semantics(kb):
+    """A chunk matching only some query words is still a BM25 candidate."""
+    _seed_chunk(kb, "src:prom.md#chunk0", "Prometheus scrapes every target each 30 seconds.")
+
+    hits = kb._bm25_search_chunks("how is prometheus configured")
+    assert [h["doc_id"] for h in hits] == ["src:prom.md#chunk0"]
+
+
+def test_bm25_or_semantics_ranks_more_matches_first(kb):
+    _seed_chunk(kb, "src:a.md#chunk0", "Prometheus is the metrics server.")
+    _seed_chunk(kb, "src:b.md#chunk0", "Prometheus is configured in prometheus.yml.")
+
+    hits = kb._bm25_search_chunks("how is prometheus configured")
+    assert hits[0]["doc_id"] == "src:b.md#chunk0"
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("what port does prometheus use?", "src:p.md#chunk0"),
+        ("infra.vm", "src:vm.md#chunk0"),
+        ("docker a/b networks", "src:net.md#chunk0"),
+        ("192.168.2.106", "src:ip.md#chunk0"),
+        ("NOT backups", "src:bk.md#chunk0"),
+    ],
+)
+def test_bm25_question_mark_and_punctuation(kb, caplog, query: str, expected: str):
+    """Punctuation and FTS5 keywords in a query neither raise nor log a failure."""
+    _seed_chunk(kb, "src:p.md#chunk0", "Prometheus listens on port 9090.")
+    _seed_chunk(kb, "src:vm.md#chunk0", "The infra.vm host runs the monitoring stack.")
+    _seed_chunk(kb, "src:net.md#chunk0", "Docker networks a and b are bridged.")
+    _seed_chunk(kb, "src:ip.md#chunk0", "The NAS is at 192.168.2.106 on the LAN.")
+    _seed_chunk(kb, "src:bk.md#chunk0", "Nightly backups go to the NAS.")
+
+    degraded: list[str] = []
+    with caplog.at_level("ERROR", logger="docserver.knowledge_base"):
+        hits = kb._bm25_search_chunks(query, degraded=degraded)
+
+    assert degraded == []
+    assert not [r for r in caplog.records if getattr(r, "event", None) == "bm25_search_failed"]
+    assert expected in [h["doc_id"] for h in hits]
+
+
+def test_bm25_stopword_only_query_falls_back(kb):
+    """A query of only stop-words keeps its words rather than matching nothing."""
+    from docserver.knowledge_base import _sanitize_fts_query
+
+    assert _sanitize_fts_query("how is it") == '"how" OR "is" OR "it"'
+    _seed_chunk(kb, "src:it.md#chunk0", "How it works: the scheduler is simple.")
+    assert [h["doc_id"] for h in kb._bm25_search_chunks("how is it")] == ["src:it.md#chunk0"]
+
+
+def test_sanitize_fts_query_shape():
+    from docserver.knowledge_base import _sanitize_fts_query
+
+    assert _sanitize_fts_query("How is Prometheus configured?") == ('"Prometheus" OR "configured"')
+    assert _sanitize_fts_query('say "hi" -- ?? ...') == '"say" OR "hi"'
+    assert _sanitize_fts_query("") == '""'
+    assert _sanitize_fts_query("?? -- ...") == '""'
+    long_query = " ".join(f"word{i}" for i in range(30))
+    assert _sanitize_fts_query(long_query).count(" OR ") == 15
+
+
+def test_bm25_nul_byte_does_not_fail(kb):
+    """A NUL byte, the last input FTS5 rejected, is treated as a separator."""
+    _seed_chunk(kb, "src:nul.md#chunk0", "Grafana alerting setup.")
+    degraded: list[str] = []
+    hits = kb._bm25_search_chunks("grafana\x00alerting", degraded=degraded)
+    assert degraded == []
+    assert [h["doc_id"] for h in hits] == ["src:nul.md#chunk0"]
+
+
+def test_bm25_hit_metadata_has_file_path(kb):
+    _seed_chunk(
+        kb,
+        "src:docs/guide.md#chunk2",
+        "Grafana reads from Prometheus.",
+        title="Guide",
+        chunk_index=2,
+        total_chunks=3,
+        section_path="Guide > Grafana",
+    )
+    hit = kb._bm25_search_chunks("grafana")[0]
+    assert hit["metadata"]["file_path"] == "docs/guide.md"
+    assert hit["metadata"]["section_path"] == "Guide > Grafana"
+    assert hit["metadata"]["chunk_index"] == 2
+    assert hit["metadata"]["total_chunks"] == 3

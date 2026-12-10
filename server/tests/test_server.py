@@ -1,6 +1,7 @@
 """Tests for the MCP server tools."""
 
 import json
+import logging
 import socket
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from starlette.testclient import TestClient
 
 import docserver.server as server_module
 from docserver.config import Config, RepoSource
+from docserver.knowledge_base import SearchOutcome, SearchTimings
 from docserver.server import _check_port
 
 
@@ -125,6 +127,109 @@ class TestSearchDocs:
     def test_source_filter_nonexistent(self, app):
         result = _call_tool(app, "search_docs", query="port", source="nonexistent")
         assert "No matching" in result
+
+    def test_output_includes_doc_id(self, app):
+        result = _call_tool(app, "search_docs", query="what port does the web server use")
+        assert (
+            "doc_id: docs:setup.md | chunk: docs:setup.md#chunk0 | section: Setup > Ports"
+            in result
+        )
+
+    def test_bm25_only_hit_not_file_question_mark(self, app):
+        """A chunk found only by BM25 still shows its file path, not '?'."""
+        kb = server_module._get_kb()
+        with patch.object(kb, "_dense_search", return_value=[]):
+            result = _call_tool(app, "search_docs", query="nginx https")
+        assert "File: setup.md" in result
+        assert "File: ?" not in result
+
+
+_STAGE_LOG_FIELDS = (
+    "duration_ms",
+    "embed_ms",
+    "dense_ms",
+    "bm25_ms",
+    "fuse_ms",
+    "rerank_ms",
+    "total_ms",
+    "dense_n",
+    "bm25_n",
+    "l1_n",
+    "embed_cold",
+    "rerank_cold",
+    "degraded",
+    "ingestion_running",
+    "rss_mb",
+    "swap_mb",
+    "caller",
+)
+
+
+def _search_records(caplog, event: str) -> list:
+    return [r for r in caplog.records if getattr(r, "event", None) == event]
+
+
+class TestSearchTelemetryLog:
+    """W4: every search log line carries stage timings and process context."""
+
+    def test_search_log_line_has_stage_fields(self, app, caplog) -> None:
+        from docserver.logging_config import JSONFormatter
+
+        with caplog.at_level(logging.INFO, logger="docserver.server"):
+            _call_tool(app, "search_docs", query="what port does the web server use")
+
+        records = _search_records(caplog, "search")
+        assert len(records) == 1
+        record = records[0]
+        # The message text is unchanged, so existing log queries keep working.
+        assert record.getMessage().startswith("search_docs query='what port")
+        for field in _STAGE_LOG_FIELDS:
+            assert hasattr(record, field), field
+        assert record.caller == "mcp"
+        assert record.ingestion_running is False
+        assert record.degraded == []
+
+        line = json.loads(JSONFormatter().format(record))
+        for field in ("embed_ms", "dense_ms", "bm25_ms", "rerank_ms", "embed_cold"):
+            assert field in line, field
+        assert "rerank_cold" in line and "ingestion_running" in line
+
+    def test_api_search_logs_api_search_event(self, app, caplog) -> None:
+        client = TestClient(app.streamable_http_app())
+        with caplog.at_level(logging.INFO, logger="docserver.server"):
+            response = client.get("/api/search", params={"q": "port"})
+        assert response.status_code == 200
+
+        records = _search_records(caplog, "api_search")
+        assert len(records) == 1
+        for field in _STAGE_LOG_FIELDS:
+            assert hasattr(records[0], field), field
+        assert records[0].caller == "api"
+
+    def test_chat_search_tool_logs_search_event(self, app, caplog) -> None:
+        kb = server_module._get_kb()
+        with caplog.at_level(logging.INFO, logger="docserver.server"):
+            server_module._execute_chat_tool(kb, "search_docs", {"query": "port"})
+
+        records = _search_records(caplog, "search")
+        assert len(records) == 1
+        assert records[0].caller == "chat"
+
+
+class TestProcessMemory:
+    def test_reads_rss_and_swap_from_proc_status(self, tmp_path) -> None:
+        status = tmp_path / "status"
+        status.write_text("Name:\tpython\nVmRSS:\t  524288 kB\nVmSwap:\t    2048 kB\n")
+        assert server_module._process_memory_mb(status) == (512.0, 2.0)
+
+    def test_missing_status_file_gives_none(self, tmp_path) -> None:
+        assert server_module._process_memory_mb(tmp_path / "absent") == (None, None)
+
+    def test_unreadable_status_gives_none(self, tmp_path) -> None:
+        """Any read error, not only OSError, leaves the search line intact."""
+        status = tmp_path / "status"
+        status.write_bytes(b"VmRSS:\t\xff\xfe kB\n")
+        assert server_module._process_memory_mb(status) == (None, None)
 
 
 class TestQueryDocs:
@@ -807,9 +912,12 @@ class TestInputValidation:
         assert isinstance(result, str)
 
     def test_search_clamps_num_results_high(self, app) -> None:
-        """num_results=1000 should be clamped to 100 (no error)."""
-        result = _call_tool(app, "search_docs", query="port", num_results=1000)
+        """num_results=1000 should be clamped to 50, the L1 output size (no error)."""
+        kb = server_module._get_kb()
+        with patch.object(kb, "search_detailed", wraps=kb.search_detailed) as search:
+            result = _call_tool(app, "search_docs", query="port", num_results=1000)
         assert isinstance(result, str)
+        assert search.call_args.kwargs["n_results"] == 50
 
     def test_query_clamps_limit_low(self, app) -> None:
         """limit=0 should be clamped to 1."""
@@ -1340,7 +1448,9 @@ class TestApiSearchEndpoint:
         assert len(response.json()) == 1
 
     def test_limit_above_100_is_capped(self, client) -> None:
-        with patch.object(server_module._get_kb(), "search_documents", return_value=[]) as search:
+        empty = SearchOutcome(results=[], timings=SearchTimings())
+        kb = server_module._get_kb()
+        with patch.object(kb, "search_documents_detailed", return_value=empty) as search:
             client.get("/api/search", params={"q": "port", "limit": "500"})
         assert search.call_args.kwargs["n_results"] == 100
 

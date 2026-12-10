@@ -156,6 +156,14 @@ class OnnxCrossEncoder:
         )
         self._model_ready = True
 
+    @property
+    def is_loaded(self) -> bool:
+        """True once the ONNX session is in memory, so the next call is warm.
+
+        Search telemetry reads this before a call to report a cold start.
+        """
+        return "_session" in self.__dict__
+
     def unload(self) -> bool:
         unloaded = False
         for attr in ("_session", "_tokenizer"):
@@ -267,6 +275,40 @@ def get_reranker() -> OnnxCrossEncoder:
     return _reranker
 
 
+def reranker_is_loaded() -> bool:
+    """True when the reranker exists and its ONNX session is in memory.
+
+    Reads the singleton without constructing it, so asking never fails:
+    building the reranker can raise (unwritable model cache, missing
+    onnxruntime), and that must happen inside :func:`rerank_detailed`'s
+    fallback.
+    """
+    return _reranker is not None and _reranker.is_loaded
+
+
+def rerank_detailed(
+    query: str,
+    candidates: list[SearchResult],
+    top_k: int = 10,
+) -> tuple[list[SearchResult], bool]:
+    """Rerank L1 candidates; return ``(top_k results, reranked_ok)``.
+
+    Replaces the candidates' ``score`` field with the cross-encoder logit
+    (higher = more relevant). On any failure (model load error, ONNX
+    inference error, tokenizer error), logs at ERROR and returns
+    ``(candidates[:top_k], False)`` so the caller still gets a usable list
+    and can report the stage as degraded.
+    """
+    try:
+        return get_reranker()._rerank(query, candidates, top_k), True
+    except Exception:
+        logger.exception(
+            "Reranker failed; returning L1 results unchanged.",
+            extra={"event": "reranker_failed"},
+        )
+        return candidates[:top_k], False
+
+
 def rerank(
     query: str,
     candidates: list[SearchResult],
@@ -274,16 +316,6 @@ def rerank(
 ) -> list[SearchResult]:
     """Rerank L1 candidates with the cross-encoder; return top ``top_k``.
 
-    Replaces the candidates' ``score`` field with the cross-encoder logit
-    (higher = more relevant). On any failure (model load error, ONNX
-    inference error, tokenizer error), logs at ERROR and returns
-    ``candidates[:top_k]`` unchanged so the caller still gets a usable list.
+    See :func:`rerank_detailed`; this drops the success flag.
     """
-    try:
-        return get_reranker()._rerank(query, candidates, top_k)
-    except Exception:
-        logger.exception(
-            "Reranker failed; returning L1 results unchanged.",
-            extra={"event": "reranker_failed"},
-        )
-        return candidates[:top_k]
+    return rerank_detailed(query, candidates, top_k)[0]

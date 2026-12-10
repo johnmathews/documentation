@@ -6,6 +6,7 @@ and compact tool results for the agentic chat endpoint.
 
 import json
 
+from docserver.knowledge_base import SearchOutcome, SearchTimings
 from docserver.server import (
     CHAT_SYSTEM_INSTRUCTIONS,
     CHAT_TOOLS,
@@ -400,14 +401,18 @@ class TestExecuteChatTool:
     class MockKB:
         """Minimal mock for KnowledgeBase methods used by _execute_chat_tool."""
 
-        def search(
+        def search_detailed(
             self,
             *,
             query: str,
             n_results: int,
             source_filter: str | None = None,
             exclude_types: list[str] | None = None,
-        ):
+        ) -> SearchOutcome:
+            return SearchOutcome(results=self._results(query), timings=SearchTimings())
+
+        @staticmethod
+        def _results(query: str) -> list:
             if query == "empty":
                 return []
             return [
@@ -466,14 +471,8 @@ class TestExecuteChatTool:
         """Search results with long content should be truncated."""
 
         class LongContentKB(self.MockKB):
-            def search(
-                self,
-                *,
-                query: str,
-                n_results: int,
-                source_filter: str | None = None,
-                exclude_types: list[str] | None = None,
-            ):
+            @staticmethod
+            def _results(query: str) -> list:
                 return [
                     {
                         "content": "x" * 500,

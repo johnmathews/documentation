@@ -1,6 +1,9 @@
 """Tests for the ONNX embedding function."""
 
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -333,3 +336,130 @@ class TestIsLoaded:
 
     def test_is_loaded_false_for_new_instance(self, tmp_path: Path) -> None:
         assert OnnxEmbeddingFunction(model_dir=tmp_path).is_loaded is False
+
+
+# ---------------------------------------------------------------------------
+# Thread safety. Fakes stand in for onnxruntime and tokenizers so the tests
+# can slow a session build or an inference down and count what happens.
+# ---------------------------------------------------------------------------
+
+
+class _FakeEmbedSession:
+    def __init__(self, gate: "_Concurrency") -> None:
+        self._gate = gate
+
+    def get_inputs(self) -> list[SimpleNamespace]:
+        return [SimpleNamespace(name="input_ids"), SimpleNamespace(name="attention_mask")]
+
+    def run(self, _outputs: None, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+        with self._gate:
+            n, length = feed["input_ids"].shape
+            return [np.ones((n, length, 768), dtype=np.float32)]
+
+
+class _Concurrency:
+    """Context manager that records how many threads are inside it at once."""
+
+    def __init__(self, hold_s: float = 0.05) -> None:
+        self._lock = threading.Lock()
+        self._inside = 0
+        self.max_inside = 0
+        self._hold_s = hold_s
+
+    def __enter__(self) -> None:
+        with self._lock:
+            self._inside += 1
+            self.max_inside = max(self.max_inside, self._inside)
+        time.sleep(self._hold_s)
+
+    def __exit__(self, *_exc: object) -> None:
+        with self._lock:
+            self._inside -= 1
+
+
+class _FakeOrt:
+    """Minimal onnxruntime stand-in whose session build is slow and counted."""
+
+    class GraphOptimizationLevel:
+        ORT_ENABLE_ALL = 99
+
+    def __init__(self, session_factory) -> None:
+        self._session_factory = session_factory
+        self._lock = threading.Lock()
+        self.sessions_built = 0
+
+    def SessionOptions(self) -> SimpleNamespace:
+        return SimpleNamespace()
+
+    def get_available_providers(self) -> list[str]:
+        return ["CPUExecutionProvider"]
+
+    def InferenceSession(self, *_args: object, **_kwargs: object) -> object:
+        with self._lock:
+            self.sessions_built += 1
+        time.sleep(0.2)
+        return self._session_factory()
+
+
+class _FakeEmbedTokenizer:
+    @classmethod
+    def from_file(cls, _path: str) -> "_FakeEmbedTokenizer":
+        return cls()
+
+    def enable_truncation(self, **_kwargs: object) -> None:
+        pass
+
+    def enable_padding(self, **_kwargs: object) -> None:
+        pass
+
+    def encode(self, _text: str) -> SimpleNamespace:
+        return SimpleNamespace(ids=[1, 2, 3], attention_mask=[1, 1, 1])
+
+
+def _fake_embedding_fn(
+    tmp_path: Path, gate: _Concurrency
+) -> tuple[OnnxEmbeddingFunction, _FakeOrt]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "model.onnx").write_bytes(b"")
+    (tmp_path / "tokenizer.json").write_text("{}")
+    fn = OnnxEmbeddingFunction(model_dir=tmp_path)
+    fake_ort = _FakeOrt(lambda: _FakeEmbedSession(gate))
+    fn._ort = fake_ort
+    fn._Tokenizer = _FakeEmbedTokenizer
+    return fn, fake_ort
+
+
+def _run_in_threads(n: int, target) -> list[BaseException]:
+    """Start ``n`` threads together on ``target``; return what they raised."""
+    barrier = threading.Barrier(n)
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        barrier.wait()
+        try:
+            target()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    return errors
+
+
+class TestThreadSafety:
+    def test_concurrent_cold_load_builds_one_session(self, tmp_path: Path) -> None:
+        fn, fake_ort = _fake_embedding_fn(tmp_path, _Concurrency(hold_s=0.0))
+        errors = _run_in_threads(4, lambda: fn(["hello"]))
+        assert errors == []
+        assert fake_ort.sessions_built == 1
+
+    def test_inference_runs_one_at_a_time(self, tmp_path: Path) -> None:
+        gate = _Concurrency()
+        fn, _ = _fake_embedding_fn(tmp_path, gate)
+        fn(["warm"])  # load first: this test is about inference only
+        errors = _run_in_threads(4, lambda: fn(["hello"]))
+        assert errors == []
+        assert gate.max_inside == 1

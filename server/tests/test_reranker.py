@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from docserver.reranker import OnnxCrossEncoder, get_reranker, rerank
+from tests.test_embedding import _Concurrency, _fake_embedding_fn, _FakeOrt, _run_in_threads
 
 if TYPE_CHECKING:
     from docserver.knowledge_base import SearchResult
@@ -102,3 +106,72 @@ class TestIsLoaded:
         monkeypatch.setattr(reranker_module, "_reranker", None)
         assert reranker_module.reranker_is_loaded() is False
         assert reranker_module._reranker is None
+
+
+# ---------------------------------------------------------------------------
+# Thread safety (fakes for onnxruntime and tokenizers live in test_embedding).
+# ---------------------------------------------------------------------------
+
+
+class _FakeRerankSession:
+    def __init__(self, gate: _Concurrency) -> None:
+        self._gate = gate
+
+    def get_inputs(self) -> list[SimpleNamespace]:
+        return [SimpleNamespace(name="input_ids"), SimpleNamespace(name="attention_mask")]
+
+    def run(self, _outputs: None, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+        with self._gate:
+            return [np.zeros((feed["input_ids"].shape[0], 1), dtype=np.float32)]
+
+
+class _FakeRerankTokenizer:
+    @classmethod
+    def from_file(cls, _path: str) -> _FakeRerankTokenizer:
+        return cls()
+
+    def enable_truncation(self, **_kwargs: object) -> None:
+        pass
+
+    def enable_padding(self, **_kwargs: object) -> None:
+        pass
+
+    def encode_batch(self, pairs: list[tuple[str, str]]) -> list[SimpleNamespace]:
+        return [SimpleNamespace(ids=[1, 2], attention_mask=[1, 1], type_ids=[0, 1]) for _ in pairs]
+
+
+def _fake_reranker(tmp_path: Path, gate: _Concurrency) -> tuple[OnnxCrossEncoder, _FakeOrt]:
+    model_dir = tmp_path / "reranker"
+    model_dir.mkdir()
+    (model_dir / "model.onnx").write_bytes(b"")
+    (model_dir / "tokenizer.json").write_text("{}")
+    model = OnnxCrossEncoder(model_dir=model_dir)
+    fake_ort = _FakeOrt(lambda: _FakeRerankSession(gate))
+    model._ort = fake_ort
+    model._Tokenizer = _FakeRerankTokenizer
+    return model, fake_ort
+
+
+class TestThreadSafety:
+    def test_concurrent_cold_load_builds_one_session(self, tmp_path: Path) -> None:
+        model, fake_ort = _fake_reranker(tmp_path, _Concurrency(hold_s=0.0))
+        errors = _run_in_threads(4, lambda: model._rerank("q", [_candidate("a", "text")], 1))
+        assert errors == []
+        assert fake_ort.sessions_built == 1
+
+    def test_inference_runs_one_at_a_time_across_models(self, tmp_path: Path) -> None:
+        """Embedding and rerank inference share one slot: at most one ONNX
+        forward pass at a time in the process, to protect the memory limit."""
+        gate = _Concurrency()
+        model, _ = _fake_reranker(tmp_path, gate)
+        fn, _ = _fake_embedding_fn(tmp_path / "embed", gate)
+        model._rerank("q", [_candidate("a", "text")], 1)  # load both first
+        fn(["warm"])
+        calls = [
+            lambda: model._rerank("q", [_candidate("a", "text")], 1),
+            lambda: fn(["hello"]),
+        ]
+        counter = iter(range(4))
+        errors = _run_in_threads(4, lambda: calls[next(counter) % 2]())
+        assert errors == []
+        assert gate.max_inside == 1

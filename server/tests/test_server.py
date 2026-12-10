@@ -1,12 +1,17 @@
 """Tests for the MCP server tools."""
 
+import asyncio
 import json
 import logging
 import socket
+import threading
+import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 from starlette.testclient import TestClient
 
 import docserver.server as server_module
@@ -104,10 +109,37 @@ _SEARCH_ROW_FIELDS = {
 
 
 def _call_tool(mcp, name: str, **kwargs) -> str:
-    """Call a tool function by name from the MCP server."""
+    """Call a tool by name the way FastMCP does: through ``Tool.run``.
+
+    ``Tool.run`` awaits an async tool, so this works whether the tool is a
+    plain function or an async shell. A failure inside the tool comes back
+    as :class:`ToolError`, which the MCP client sees as an error result.
+    """
     tool = mcp._tool_manager.get_tool(name)
     assert tool is not None, f"Tool '{name}' not found"
-    return tool.fn(**kwargs)
+    return asyncio.run(tool.run(kwargs))
+
+
+@pytest.fixture
+def app_with_source(tmp_path):
+    """A server with one configured local source, ``x``, and nothing indexed."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config = Config(
+        sources=[RepoSource(name="x", path=str(repo))],
+        data_dir=str(tmp_path / "data"),
+        poll_interval_seconds=9999,
+    )
+    mcp = server_module.init_app(config)
+    yield mcp
+    server_module._get_kb().close()
+
+
+def _fake_running_worker(supervisor):
+    """Make ``supervisor.ingestion_running`` true, as a live worker would."""
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None  # still running
+    supervisor._current_proc = fake_proc
 
 
 class TestSearchDocs:
@@ -282,64 +314,155 @@ class TestListSources:
 
 
 class TestReindex:
-    """The reindex MCP tool dispatches to the ingestion supervisor (which
-    spawns a subprocess in production) and formats its result. We mock the
-    supervisor at the boundary because integration of the worker subprocess
-    against a tmp test config is covered by the supervisor's own tests.
+    """The reindex MCP tool starts a supervisor cycle on a background thread
+    and returns at once; the cycle's outcome shows up in ingestion_status.
+    The supervisor is mocked at the boundary: the worker subprocess has its
+    own tests.
     """
 
-    def test_reindex_empty(self, app):
+    def test_reindex_returns_immediately(self, app):
         sup = server_module._get_supervisor()
-        with patch.object(sup, "run_subprocess_cycle", return_value={}) as mock_run:
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow_cycle(**_kwargs):
+            release.wait(5)
+            finished.set()
+            return {}
+
+        with patch.object(sup, "run_subprocess_cycle", side_effect=slow_cycle) as mock_run:
+            t0 = time.monotonic()
             result = _call_tool(app, "reindex")
-        mock_run.assert_called_once_with(sources=None)
-        parsed = json.loads(result)
-        assert parsed == {}
+            elapsed = time.monotonic() - t0
+            release.set()
+            assert finished.wait(5), "background cycle never ran"
+        assert elapsed < 0.5, f"reindex waited for the cycle ({elapsed:.2f}s)"
+        assert json.loads(result) == {"status": "started", "force": False, "sources": "all"}
+        mock_run.assert_called_once_with(sources=None, force=False)
 
-    def test_reindex_unknown_source(self, app):
+    def test_reindex_single_source_with_force(self, app_with_source):
         sup = server_module._get_supervisor()
-        with patch.object(sup, "run_subprocess_cycle", return_value={"docs": {"upserted": 1}}):
-            result = _call_tool(app, "reindex", source="nonexistent")
-        assert "not found" in result.lower()
-
-    def test_reindex_single_source(self, app):
-        """reindex(source='x') should pass [x] as the sources filter to the
-        supervisor and round-trip the supervisor's per-source stats back to
-        the caller."""
-        sup = server_module._get_supervisor()
+        finished = threading.Event()
         with patch.object(
-            sup,
-            "run_subprocess_cycle",
-            return_value={"x": {"upserted": 3}},
+            sup, "run_subprocess_cycle", side_effect=lambda **_k: finished.set() or {}
         ) as mock_run:
-            result = _call_tool(app, "reindex", source="x")
-        mock_run.assert_called_once_with(sources=["x"])
-        parsed = json.loads(result)
-        assert parsed == {"x": {"upserted": 3}}
+            result = _call_tool(app_with_source, "reindex", source="x", force=True)
+            assert finished.wait(5)
+        assert json.loads(result) == {"status": "started", "force": True, "sources": ["x"]}
+        mock_run.assert_called_once_with(sources=["x"], force=True)
+
+    def test_reindex_unknown_source_raises(self, app_with_source):
+        sup = server_module._get_supervisor()
+        with (
+            patch.object(sup, "run_subprocess_cycle") as mock_run,
+            pytest.raises(ToolError, match="Unknown source 'nonexistent'"),
+        ):
+            _call_tool(app_with_source, "reindex", source="nonexistent")
+        mock_run.assert_not_called()
 
     def test_reindex_already_running(self, app):
-        from docserver.ingestion_supervisor import IngestionAlreadyRunning
-
         sup = server_module._get_supervisor()
-        with patch.object(
-            sup, "run_subprocess_cycle", side_effect=IngestionAlreadyRunning("busy")
+        original = sup._current_proc
+        _fake_running_worker(sup)
+        try:
+            with patch.object(sup, "run_subprocess_cycle") as mock_run:
+                result = _call_tool(app, "reindex")
+        finally:
+            sup._current_proc = original
+        assert json.loads(result) == {"status": "already_running"}
+        mock_run.assert_not_called()
+
+    def test_ingestion_status_reports_supervisor_state(self, app):
+        sup = server_module._get_supervisor()
+        sup._last_failure = {
+            "completed_at": "2026-05-07T00:00:00+00:00",
+            "exit_code": "1",
+            "reason": "worker exited non-zero",
+        }
+        parsed = json.loads(_call_tool(app, "ingestion_status"))
+        assert parsed["ingestion_running"] is False
+        assert parsed["last_ingestion"] is None
+        assert parsed["last_ingestion_failure"]["exit_code"] == "1"
+        assert parsed["current_progress"] is None
+
+
+class TestEventLoopNotBlocked:
+    """A slow tool call must not stall the event loop that serves /health."""
+
+    async def test_health_not_blocked_during_search(self, app):
+        kb = server_module._get_kb()
+        entered = threading.Event()
+
+        def slow_search(*_args, **_kwargs):
+            entered.set()
+            time.sleep(1.0)
+            return SearchOutcome(results=[], timings=SearchTimings())
+
+        tool = app._tool_manager.get_tool("search_docs")
+        transport = httpx.ASGITransport(app=app.streamable_http_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/health")).status_code == 200  # warm up
+            with patch.object(kb, "search_detailed", side_effect=slow_search):
+                t0 = time.monotonic()
+                task = asyncio.create_task(tool.run({"query": "anything"}))
+                while not entered.is_set():
+                    await asyncio.sleep(0.005)
+                response = await client.get("/health")
+                elapsed = time.monotonic() - t0
+                still_running = not task.done()
+                await task
+        assert response.status_code == 200
+        assert elapsed < 0.3, f"/health took {elapsed:.2f}s behind a running search"
+        assert still_running
+
+
+class TestStatelessMcp:
+    def test_stateless_mcp_no_session_header(self, app):
+        """Stateless streamable HTTP: no session id, so no standalone SSE stream
+        to tear down when a client disconnects."""
+        initialize = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"},
+            },
+        }
+        with TestClient(app.streamable_http_app()) as client:
+            response = client.post(
+                "/mcp",
+                json=initialize,
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+        assert response.status_code == 200
+        assert "mcp-session-id" not in response.headers
+
+
+class TestToolCallEvent:
+    def test_mcp_tool_call_event_logged(self, app, caplog):
+        with caplog.at_level(logging.INFO, logger="docserver.server"):
+            _call_tool(app, "list_sources")
+        events = [r for r in caplog.records if getattr(r, "event", None) == "mcp_tool_call"]
+        assert len(events) == 1
+        rec = events[0]
+        assert rec.tool == "list_sources"
+        assert rec.ok is True
+        assert isinstance(rec.duration_ms, int)
+        assert rec.error_type is None
+
+    def test_mcp_tool_call_event_on_failure(self, app_with_source, caplog):
+        with (
+            caplog.at_level(logging.INFO, logger="docserver.server"),
+            pytest.raises(ToolError),
         ):
-            result = _call_tool(app, "reindex")
-        parsed = json.loads(result)
-        assert parsed == {"status": "already_running"}
-
-    def test_reindex_failed(self, app):
-        sup = server_module._get_supervisor()
-        with patch.object(sup, "run_subprocess_cycle", return_value=None):
-            sup._last_failure = {  # set what the supervisor would have stored
-                "completed_at": "2026-05-07T00:00:00+00:00",
-                "exit_code": "1",
-                "reason": "worker exited non-zero",
-            }
-            result = _call_tool(app, "reindex")
-        parsed = json.loads(result)
-        assert parsed["status"] == "failed"
-        assert parsed["exit_code"] == "1"
+            _call_tool(app_with_source, "reindex", source="nope")
+        events = [r for r in caplog.records if getattr(r, "event", None) == "mcp_tool_call"]
+        assert len(events) == 1
+        assert events[0].tool == "reindex"
+        assert events[0].ok is False
+        assert events[0].error_type == "ValueError"
 
 
 class TestHealthEndpoint:

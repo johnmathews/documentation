@@ -115,13 +115,18 @@ export interface HealthStatus {
  current_progress?: ScanProgress | null;
 }
 
-async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+/** Fetch `path` and throw on a non-2xx status; callers that need headers use this. */
+async function apiResponse(path: string, options?: RequestInit): Promise<Response> {
  const res = await fetch(path, options);
  if (!res.ok) {
   const body = await res.json().catch(() => ({ error: res.statusText }));
   throw new Error(body.error || `API error ${res.status}`);
  }
- return res.json();
+ return res;
+}
+
+async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+ return (await apiResponse(path, options)).json();
 }
 
 export async function fetchHealth(): Promise<HealthStatus> {
@@ -304,14 +309,34 @@ function hasDateFilter(filters?: SearchFilters): boolean {
  );
 }
 
-export async function searchDocuments(query: string, filters?: SearchFilters): Promise<SearchResult[]> {
+/** What `searchDocuments` returns. `degraded` lists the search stages that
+ * failed on the server (e.g. `["dense"]` or `["dense", "rerank"]`), read from
+ * the `X-Search-Degraded` header; it is empty when the search ran in full. */
+export interface SearchResponse {
+ results: SearchResult[];
+ degraded: string[];
+}
+
+function parseDegraded(header: string | null): string[] {
+ if (!header) return [];
+ return header
+  .split(",")
+  .map((stage) => stage.trim())
+  .filter(Boolean);
+}
+
+export async function searchDocuments(query: string, filters?: SearchFilters): Promise<SearchResponse> {
  const params = new URLSearchParams({ q: query });
  if (filters?.source) params.set("source", filters.source);
  const exclude = excludedTypes(filters);
  if (exclude.length > 0) params.set("exclude_types", exclude.join(","));
  if (hasDateFilter(filters)) params.set("limit", String(NARROWING_FETCH_LIMIT));
- const results = await apiFetch<SearchResult[]>(`/api/search?${params}`);
- return filterResults(results, filters).slice(0, SEARCH_RESULT_LIMIT);
+ const res = await apiResponse(`/api/search?${params}`);
+ const results: SearchResult[] = await res.json();
+ return {
+  results: filterResults(results, filters).slice(0, SEARCH_RESULT_LIMIT),
+  degraded: parseDegraded(res.headers.get("X-Search-Degraded")),
+ };
 }
 
 function filterResults(results: SearchResult[], filters?: SearchFilters): SearchResult[] {

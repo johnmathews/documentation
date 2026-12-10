@@ -245,6 +245,8 @@ _UNMAPPED: dict[str, str] = {
     "test_chat_reply_keys_match checks the literal",
     "ScanSummary": "client-side total that summariseScan builds from ScanStats",
     "SearchFilters": "client-side options; test_search_params_are_read_by_the_server covers them",
+    "SearchResponse": "client-side wrapper: the body is SearchResult[] (mapped), and degraded comes "
+    "from the X-Search-Degraded header (test_server.py::test_api_search_degraded_header)",
     "StreamCallbacks": "client-side callback table for streamChat",
 }
 

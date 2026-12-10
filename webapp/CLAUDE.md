@@ -69,7 +69,7 @@ Practical defaults that follow from this:
 ## Architecture Decisions
 
 - **SvelteKit** with adapter-node for Docker deployment
-- **Server-side proxy** — SvelteKit server routes proxy `/api/*` to the MCP server backend, configured via `API_URL` env var at runtime. JSON endpoints use `proxyGet`/`proxyPost`; binary endpoints (e.g. `/api/files/`) use `proxyGetRaw` which preserves Content-Type and Content-Length
+- **Server-side proxy** — SvelteKit server routes proxy `/api/*` to the MCP server backend, configured via `API_URL` env var at runtime. JSON endpoints use `proxyGet`/`proxyPost`; `proxyGet(path, passHeaders)` drops upstream headers except those listed (`/api/search` passes `X-Search-Degraded`, which the search panel turns into a notice); binary endpoints (e.g. `/api/files/`) use `proxyGetRaw` which preserves Content-Type and Content-Length
 - **No CORS needed** — Browser talks to same origin, server proxies to backend
 - **Dark theme** with CSS custom properties
 - **Responsive** — Desktop (sidebar + main + optional search drawer), tablet (overlay drawers), phone (85%-width sidebar with backdrop, swipe gestures, 44px touch targets, safe-area-insets). Keyboard: `⌘B` Files, `⌘K` Search, `⌘J` go to `/chat`, `⌘.` TOC. `⌘F` is left untouched so the browser's native find-in-page still works; a previous `⌘\` binding for Files was reverted because the OS/browser intercepted it before the page handler could run.

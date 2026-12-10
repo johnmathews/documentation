@@ -1,5 +1,6 @@
 """Tests for the knowledge base module."""
 
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
@@ -49,7 +50,7 @@ def test_upgrades_from_pre_stage2_schema(tmp_path):
 
     # Seed a pre-Stage-2 schema by hand — same columns as before the type
     # column landed. No type column, no idx_documents_type, no meta table.
-    with sqlite3.connect(str(db_path)) as conn:
+    with closing(sqlite3.connect(str(db_path))) as conn, conn:
         conn.executescript(
             """
             CREATE TABLE documents (
@@ -364,7 +365,7 @@ global_rules:
     import hashlib
 
     bare_sha = hashlib.sha256(config_path.read_bytes()).hexdigest()
-    with sqlite3.connect(kb._db_path) as conn:
+    with closing(sqlite3.connect(kb._db_path)) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             ("doc_types_hash", bare_sha),
@@ -406,7 +407,7 @@ def test_backfill_reclassifies_when_no_config_after_legacy_empty_hash(kb, tmp_pa
     )
 
     # Seed the legacy empty-string sentinel.
-    with sqlite3.connect(kb._db_path) as conn:
+    with closing(sqlite3.connect(kb._db_path)) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             ("doc_types_hash", ""),
@@ -431,7 +432,7 @@ def test_meta_table_exists(kb):
     """Stage 2 W2.1: meta key/value table is available for W2.3's hash bookkeeping."""
     import sqlite3
 
-    with sqlite3.connect(kb._db_path) as conn:
+    with closing(sqlite3.connect(kb._db_path)) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             ("doc_types_hash", "abc123"),
@@ -1424,7 +1425,7 @@ def test_fts_backfill_on_existing_db(tmp_path):
     # Wipe FTS to simulate a pre-FTS database, then re-init.
     import sqlite3
 
-    with sqlite3.connect(str(kb_dir / "documents.db")) as conn:
+    with closing(sqlite3.connect(str(kb_dir / "documents.db"))) as conn, conn:
         _ = conn.execute("DELETE FROM chunks_fts")
 
     kb2 = KnowledgeBase(str(kb_dir))
@@ -1630,7 +1631,7 @@ def test_sqlite_journal_mode_is_wal(kb):
     """documents.db must be in WAL mode so the ingestion worker can write while the server reads."""
     import sqlite3 as _sqlite3
 
-    with _sqlite3.connect(kb._db_path) as conn:
+    with closing(_sqlite3.connect(kb._db_path)) as conn, conn:
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
     # SQLite reports the resolved mode as a lowercase string.
     assert mode.lower() == "wal", f"expected wal, got {mode!r}"

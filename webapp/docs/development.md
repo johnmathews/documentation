@@ -97,7 +97,7 @@ prints to stdout and the HTML report is written to `coverage/`
 src/
   lib/
     api.ts                # Client-side API types and fetch wrappers; streamChat/parseSSE for chat SSE
-    api.test.ts           # searchDocuments params (exclude_types, limit) and result filtering
+    api.test.ts           # searchDocuments params (exclude_types, limit), result filtering, degraded-header parsing
     sse.test.ts           # Tests for SSE parser and streaming chat
     resize.ts             # Panel width maths + `splitter` action (WAI-ARIA window splitter)
     resize.test.ts        # Keys, drag, clamping, cleanup
@@ -110,7 +110,7 @@ src/
     sanitise.ts           # sanitiseHtml() — DOMPurify wrapper for both {@html} surfaces
     server/
       api.ts              # Server-side proxy utilities (proxyGet/proxyPost/proxyDelete/proxyGetRaw)
-      api.test.ts         # Proxy helpers: URLs, timeouts, 502s, logging
+      api.test.ts         # Proxy helpers: URLs, timeouts, 502s, logging, header passthrough
     components/
       Sidebar.svelte      # Source-rooted folder tree navigation (uses TreeNode)
       TreeNode.svelte     # Recursive collapsible folder/leaf renderer

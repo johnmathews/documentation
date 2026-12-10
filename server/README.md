@@ -98,11 +98,13 @@ source Y" or "what changed after date Z". Returns a JSON list.
 
 Dates must be extended ISO 8601: `YYYY-MM-DD`, optionally followed by `THH:MM`, seconds, fractions and `Z` or
 `±HH:MM`. Anything else is an error, including `"yesterday"`, the basic form (`20261201`), week dates (`2026-W49`) and
-a space instead of `T`; so is an unknown `order_by`. Date bounds compare as strings with the stored ISO timestamps. A
+a space instead of `T`; so is an unknown `order_by`. Every stored timestamp is UTC (`+00:00`); a bound with an offset
+or `Z` is converted to UTC first, and a bare date or naive time is read as UTC. Date bounds then compare as strings with
+the stored timestamps. A
 bare date includes its whole day in `*_after` and excludes it in `*_before`, so `created_after="2026-12-01",
 created_before="2026-12-08"` is that week. A full timestamp bound is inclusive.
-`created_at` comes from git history; `modified_at` is the file's mtime in the server's clone, so it moves when a pull
-rewrites the file, not only when someone edits it.
+`created_at` comes from git history (the author date, stored in UTC); `modified_at` is the file's mtime in the server's
+clone, so it moves when a pull rewrites the file, not only when someone edits it.
 
 ### `get_document` -- Retrieve by ID, one page at a time
 
@@ -250,7 +252,8 @@ docker compose up -d
 
 This brings up three containers — `chroma`, `docserver`, and `documentation-webapp` — and two named volumes
 (`chroma-data`, `docserver-data`). The webapp waits for the docserver's `/health` to be green before starting; the
-docserver waits for the chroma sidecar to be reachable.
+docserver waits for the chroma sidecar to be reachable. Chroma has no auth, so it sits only on the internal `chroma`
+network, which only the docserver joins.
 
 Host ports (per `docker-compose.yml`):
 
@@ -258,7 +261,7 @@ Host ports (per `docker-compose.yml`):
 | ---------------------- | ---- | --------- | -------------------------------- |
 | `docserver`            | 8085 | 8080      | MCP and REST endpoints           |
 | `documentation-webapp` | 3002 | 3000      | Browser UI                       |
-| `chroma`               | —    | 8000      | Internal only; not exposed       |
+| `chroma`               | —    | 8000      | Internal `chroma` network only   |
 
 ### 4. Connect from an MCP client
 

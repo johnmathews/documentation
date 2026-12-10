@@ -109,8 +109,8 @@ title         TEXT
 content       TEXT
 chunk_index   INTEGER
 total_chunks  INTEGER
-created_at    TEXT           -- ISO timestamp from git history
-modified_at   TEXT           -- ISO timestamp from file mtime
+created_at    TEXT           -- UTC ISO timestamp (+00:00) of the commit that added the file
+modified_at   TEXT           -- UTC ISO timestamp (+00:00) from file mtime
 indexed_at    TEXT           -- ISO timestamp when we indexed it
 size_bytes    INTEGER
 is_chunk      BOOLEAN
@@ -130,6 +130,16 @@ reclassifies every parent doc and syncs ChromaDB metadata. Bumping
 `_DOC_TYPES_DEFAULTS_VERSION` therefore forces a one-shot reclassification
 across every deployment, even when no YAML file is in use — required
 whenever the baked-in default rules change.
+
+Every stored timestamp is UTC with a `+00:00` suffix, so sorting and date
+bounds can compare them as strings. git's `%aI` keeps the author's offset, so
+the ingester converts it (`to_utc_iso` in `knowledge_base.py`). Rows written
+before 2026-12-10 kept their offset; each init converts any `created_at` that
+does not end `+00:00`, parent and chunk rows alike, and logs
+`created_at_utc_backfill`. Once the table is clean that step is one query that
+finds nothing. NULL stays NULL, and a value that won't parse is left as it was
+with a warning. `query_documents()` converts a bound that carries an offset
+or `Z` to UTC; a bare date or naive time is read as UTC.
 
 Supports structured queries like:
 - "When was documentation about X created?"

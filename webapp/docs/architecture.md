@@ -94,6 +94,10 @@ documentation.
     first 20 matches. The server reranks at most 50 chunks, so up to 50 documents come back to filter.
   - **Help.** A native `<details>` ("What does this exclude?") under the checkbox explains it, in the GOV.UK Details
     style.
+  - **Degraded search.** `searchDocuments` returns `{ results, degraded }`, with `degraded` parsed from the
+    `X-Search-Degraded` header. When it is non-empty, the panel shows a GOV.UK inset-text notice
+    (`#search-degraded-notice`, inside a `role="status"` region) above the results, saying some documents may be
+    missing or ranked lower than usual. A cleared box or a full search hides it; a stale response never changes it.
   - Results show source tags, titles, file paths and dates. Search state (query, filters, results) survives closing
     and reopening the panel. Opening it closes the Files panel.
   - **Resizing.** On desktop both side panels have a resize handle on their right edge: a WAI-ARIA window splitter
@@ -155,6 +159,9 @@ cases and fails when a `+server.ts` is added or removed without a matching case:
 - **Helpers.** Most routes use `proxyGet`, `proxyPost` or `proxyDelete` (`src/lib/server/api.ts`). `/api/files/` uses
   `proxyGetRaw`, which keeps `Content-Type` and `Content-Disposition` and sets `Content-Length`. Two routes call
   `fetch` directly: `DELETE /api/conversations/:id` and `POST /api/chat/stream`.
+- **Headers.** `proxyGet` drops every upstream header except the names in its optional `passHeaders` list, copied
+  only when the docs server sent them, so nothing reaches the browser by accident. `/api/search` passes
+  `X-Search-Degraded`, which names the search stages that failed (e.g. `dense` or `dense,rerank`).
 - **Errors.** An unreachable backend gives a 502 on every route. Only the `proxyPost` routes (`scan`, `bookmarks`
   `POST`, `bookmarks/check`) time out, after 90 s, with a 502 "Request timed out". `/api/chat/stream` has no timeout.
 - **Streaming.** `/api/chat/stream` returns the upstream body unbuffered with `text/event-stream`, so each event

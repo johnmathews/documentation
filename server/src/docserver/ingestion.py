@@ -30,6 +30,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from git import InvalidGitRepositoryError, Repo
 
 from docserver.config import DocTypesConfig, classify_doc_type
+from docserver.knowledge_base import to_utc_iso
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -818,9 +819,11 @@ class DocumentParser:
 
     @staticmethod
     def _git_created_at(file_path: Path, repo_root: Path) -> str | None:
-        """Return the ISO-8601 timestamp of the commit that first added the file.
+        """Return the UTC ISO-8601 timestamp of the commit that first added the file.
 
-        Uses ``git log --follow --diff-filter=A`` so renames are tracked.
+        Uses ``git log --follow --diff-filter=A`` so renames are tracked. git's
+        ``%aI`` keeps the author's offset; the result is converted to UTC
+        (``+00:00``) so stored dates compare correctly as strings.
         Returns None if git is unavailable or the file is untracked.
         """
         try:
@@ -843,14 +846,14 @@ class DocumentParser:
             # git log returns most-recent first; with --diff-filter=A there
             # should be at most one line, but take the last just in case.
             lines = [line for line in output.splitlines() if line.strip()]
-            return lines[-1] if lines else None
+            return to_utc_iso(lines[-1]) if lines else None
         except Exception:
             logger.debug("Could not determine git creation time for %s.", file_path, exc_info=True)
             return None
 
     @staticmethod
     def _bulk_git_created_at(file_paths: list[Path], repo_root: Path) -> dict[Path, str | None]:
-        """Return {file_path: ISO-8601 timestamp} for all files in one git call.
+        """Return {file_path: UTC ISO-8601 timestamp} for all files in one git call.
 
         Uses ``git log --diff-filter=A --name-only`` to get creation dates for
         all files in the repo with a single subprocess call, then matches against
@@ -884,7 +887,7 @@ class DocumentParser:
                     continue
                 # ISO dates start with a digit (e.g. 2024-...)
                 if stripped[0].isdigit() and "T" in stripped:
-                    current_date = stripped
+                    current_date = to_utc_iso(stripped)
                 elif current_date and stripped not in created_dates:
                     # Only record the first (earliest) date for each file
                     created_dates[stripped] = current_date

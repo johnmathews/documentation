@@ -145,6 +145,7 @@ Key log events (filter with `grep '"event":'`):
 |-------|-------------|-------------|
 | `config` | `source` | Config file loaded, each source configured |
 | `kb_init` | -- | SQLite and ChromaDB initialization |
+| `created_at_utc_backfill` / `created_at_utc_unparseable` | `updated`, `unparseable` | At init, `created_at` values not yet UTC were converted to `+00:00` (INFO when any row was a candidate, DEBUG otherwise). The warning names up to ten rows whose value is not ISO 8601; they are left as they are |
 | `doc_types_config_missing` / `doc_types_config_is_directory` / `doc_types_config_alt_extension` | `path` | No `document-types.yml` (defaults apply), a directory in its place (defaults apply), or the `.yaml` sibling used instead |
 | `doc_types_chroma_dirty` | -- | The doc-type sync to Chroma failed during a backfill. The server set the `meta` flag `doc_types_chroma_dirty=1` and did not record the rules hash, so the next start reconciles |
 | `doc_types_chroma_sync_failed` | -- | A batch of Chroma type updates failed (traceback attached) |
@@ -604,6 +605,10 @@ Production runs on the infra VM from a compose file that Ansible renders in the 
 - **Services:** `documentation-server` (`unified-documentation-server:latest`), `documentation-webapp`
   (`unified-documentation-webapp`, tag `infra_vm_documentation_ui_version`, default `latest`) and
   `documentation-chroma`. Neither image sets a `pull_policy`.
+- **Chroma's network:** Chroma 1.x has no auth, so `documentation-chroma` sits only on the internal
+  `documentation-chroma` network, which only `documentation-server` shares. The server is also on `infra_default`,
+  where the webapp, cloudflared and the SRE tools reach it (#24). The local `docker-compose.yml` does the same with a
+  network named `chroma`.
 - **Nothing pulls on its own.** The Ansible compose handlers run with `pull: never`, so a new image on GHCR changes
   nothing until someone pulls it.
 - **Memory:** production `documentation-server` has `mem_limit: 2048m` and `mem_reservation: 512m` (raised from 1024m

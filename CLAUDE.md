@@ -63,7 +63,8 @@ All three live in `DOCSERVER_DATA_DIR` (`/data` in Docker). Migrations and backu
 - `API_URL` env var resolves the backend:
   - Local dev: `http://localhost:8080` (the default when `API_URL` is unset; a `webapp/.env` can override it)
   - Docker: `http://docserver:8080` (compose service name)
-- JSON: `proxyGet` / `proxyPost`. Binary (`/api/files/`): `proxyGetRaw` — preserves `Content-Type` / `Content-Length`.
+- JSON: `proxyGet` / `proxyPost`. `proxyGet` drops upstream headers except those a route lists (`/api/search` passes
+  `X-Search-Degraded`). Binary (`/api/files/`): `proxyGetRaw` — preserves `Content-Type` / `Content-Length`.
 - **No shared schema or codegen.** TS types in `webapp/src/lib/api.ts` are hand-written to match backend response
   shapes. `server/tests/test_web_contract.py` checks them against real server responses: it catches a field one side
   drops, adds or renames, not a changed type. When changing one side, grep the other side for the field name.

@@ -205,7 +205,10 @@ CHAT_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "query_docs",
-        "description": "List documents by source, path, title, or date range.",
+        "description": (
+            "List documents by source, path, title, or date range. Dates are UTC; "
+            "a bound with an offset is converted."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -1825,8 +1828,11 @@ def create_mcp(config: Config) -> FastMCP:
             source: Filter by source name. Use list_sources to see available names.
             file_path_contains: Filter by substring in file path.
             title_contains: Filter by substring in title.
-            created_after: ISO 8601 date, e.g. "2024-01-01". A bare date
-                includes its day in *_after and excludes it in *_before.
+            created_after: ISO 8601 date, e.g. "2024-01-01". Dates are
+                stored and compared in UTC: a bound with an offset (such as
+                "+02:00" or "Z") is converted, and a bare date or naive time
+                is read as UTC. A bare date includes its day in *_after and
+                excludes it in *_before.
             created_before: ISO 8601 date.
             limit: Max results (default 20).
             exclude_types: Comma-separated document types to exclude (e.g.

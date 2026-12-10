@@ -11,6 +11,8 @@ function doc(filePath: string, title = ""): TreeDocument {
 		created_at: null,
 		modified_at: null,
 		size_bytes: null,
+		type: "documentation",
+		line_count: 0,
 	};
 }
 

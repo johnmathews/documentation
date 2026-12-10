@@ -5,8 +5,12 @@ Search is a two-stage hybrid pipeline:
 * **L1**: SQLite FTS5 BM25 over chunk content/title and ChromaDB cosine over chunk
   embeddings, fused with Reciprocal Rank Fusion (k=60). Top ``_L1_OUTPUT_SIZE``
   chunks pass to L2.
-* **L2**: cross-encoder rerank (see :mod:`docserver.reranker`). Wired in by
-  ``search`` and ``search_documents`` once the reranker module ships.
+* **L2**: cross-encoder rerank (see :mod:`docserver.reranker`).
+
+``search_detailed`` and ``search_documents_detailed`` also return a
+:class:`SearchTimings` (per-stage milliseconds, candidate counts, cold-start
+flags) and the stages that failed and were skipped; ``search`` and
+``search_documents`` are thin wrappers that return the results only.
 
 The legacy ``_keyword_search_title_path`` synthetic-score fallback was deleted —
 FTS5 with a title-weighted BM25 query subsumes it without the score-scale hack.
@@ -20,6 +24,8 @@ import logging
 import os
 import re
 import sqlite3
+import time
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, ClassVar, TypedDict, cast
 
@@ -27,7 +33,7 @@ import chromadb
 
 from docserver.config import DocTypesConfig, classify_doc_type
 from docserver.embedding import OnnxEmbeddingFunction
-from docserver.reranker import rerank as _rerank
+from docserver.reranker import rerank_detailed, reranker_is_loaded
 
 if TYPE_CHECKING:
     from chromadb.api.types import Metadata, Where
@@ -43,6 +49,60 @@ class SearchResult(TypedDict):
     content: str
     metadata: dict[str, _Scalar]
     score: float
+
+
+@dataclass
+class SearchTimings:
+    """Where one search spent its time, in milliseconds, and how many candidates
+    each L1 leg produced.
+
+    The five stage fields cover the pipeline; ``total_ms`` is the whole call,
+    including the parent-metadata lookup that ``search_documents_detailed``
+    adds. ``*_cold`` is True when that model had to load its ONNX session
+    during this call (a cold start dominates the stage it lands in).
+    """
+
+    embed_ms: float = 0.0
+    dense_ms: float = 0.0
+    bm25_ms: float = 0.0
+    fuse_ms: float = 0.0
+    rerank_ms: float = 0.0
+    total_ms: float = 0.0
+    dense_n: int = 0
+    bm25_n: int = 0
+    l1_n: int = 0
+    embed_cold: bool = False
+    rerank_cold: bool = False
+
+    def as_log_fields(self) -> dict[str, float | int | bool]:
+        """Return the fields as a flat dict for a log record's ``extra``."""
+        return asdict(self)
+
+
+@dataclass
+class SearchOutcome[T]:
+    """Results of one search plus its timings.
+
+    ``degraded`` names the stages that failed and were skipped (``embed``,
+    ``dense``, ``bm25``, ``rerank``); the results are then built from the
+    stages that worked.
+    """
+
+    results: list[T]
+    timings: SearchTimings
+    degraded: list[str] = field(default_factory=list)
+
+
+def _ms_since(start: float) -> float:
+    return round((time.perf_counter() - start) * 1000, 2)
+
+
+def parent_doc_id(chunk_id: str) -> str:
+    """Return the parent doc ID of a chunk ID (``{source}:{path}#chunk{N}``).
+
+    A parent ID is returned unchanged.
+    """
+    return chunk_id.split("#chunk")[0] if "#chunk" in chunk_id else chunk_id
 
 
 class SourceSummary(TypedDict):
@@ -140,24 +200,49 @@ _RRF_K = 60
 _BM25_TITLE_WEIGHT = 2.0
 _BM25_CONTENT_WEIGHT = 1.0
 
-# Characters that are FTS5 query operators. Stripped from raw user queries so
-# typing a literal `"foo*bar"` does not raise a syntax error.
-_FTS5_OPERATOR_RE = re.compile(r"[\"\'\*\(\)\-:^]")
+# Words too common to help a BM25 match. Dropped from a query unless that
+# would leave nothing.
+_STOP_WORDS = frozenset(
+    {
+        "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "by",
+        "for", "with", "from", "as", "is", "are", "was", "were", "be", "been",
+        "do", "does", "did", "how", "what", "which", "who", "when", "where",
+        "why", "this", "that", "these", "those", "it", "its", "i", "we", "you",
+        "can", "there",
+    }
+)  # fmt: skip
+_MAX_FTS_TOKENS = 16
+_EDGE_NON_WORD_RE = re.compile(r"^\W+|\W+$")
 
 
 def _sanitize_fts_query(query: str) -> str:
-    """Convert a free-text query to an FTS5-safe MATCH expression.
+    """Convert a free-text query to an FTS5 MATCH expression: quoted tokens joined by OR.
 
-    Strips FTS5 operators, splits on whitespace, and rejoins as space-separated
-    tokens (implicit AND between tokens in FTS5 default mode is not actually
-    AND — it's "match any token in document"; that's the recall-friendly
-    behaviour we want at L1 since RRF fusion does the precision work).
+    - Split on whitespace; remove ``"`` and any punctuation at either end of a
+      token; drop tokens left with no word character.
+    - Drop English stop-words, unless every token is one.
+    - Keep at most ``_MAX_FTS_TOKENS`` tokens.
+    - Quote each token and join with `` OR ``.
 
-    Empty queries return ``'""'`` which matches nothing without raising.
+    Quoting makes FTS5 read every token as text: punctuation inside a token
+    (``infra.vm``, ``192.168.2.106``, ``a/b``) becomes a phrase of its parts,
+    and keywords such as ``NOT`` or ``NEAR`` are plain words, so no user
+    query can raise a syntax error. OR, not FTS5's implicit AND, because L1
+    wants recall: a chunk matching some of the words is a candidate, and BM25
+    still ranks chunks matching more words higher. RRF and the reranker do
+    the precision work.
+
+    An empty result is ``'""'``, which matches nothing without raising.
     """
-    cleaned = _FTS5_OPERATOR_RE.sub(" ", query)
-    tokens = cleaned.split()
-    return " ".join(tokens) if tokens else '""'
+    tokens: list[str] = []
+    # FTS5 rejects a NUL byte even inside a quoted string; treat it as a space.
+    for raw in query.replace("\x00", " ").split():
+        token = _EDGE_NON_WORD_RE.sub("", raw.replace('"', ""))
+        if re.search(r"\w", token):
+            tokens.append(token)
+    content = [t for t in tokens if t.lower() not in _STOP_WORDS]
+    kept = (content or tokens)[:_MAX_FTS_TOKENS]
+    return " OR ".join(f'"{t}"' for t in kept) if kept else '""'
 
 
 def _now_iso() -> str:
@@ -551,12 +636,21 @@ class KnowledgeBase:
         n_results: int = 10,
         source_filter: str | None = None,
         exclude_types: list[str] | None = None,
+        timings: SearchTimings | None = None,
+        degraded: list[str] | None = None,
     ) -> list[SearchResult]:
         """Dense leg of L1: ChromaDB cosine over chunk embeddings.
 
         Returns chunk-level results ordered by cosine distance ascending
         (lower = more similar). The score field holds the raw distance.
+
+        The query is embedded here and passed as ``query_embeddings``, so the
+        embedding and the Chroma lookup are timed apart (``embed_ms``,
+        ``dense_ms`` in *timings*). A failure in either is logged, named in
+        *degraded* (``embed`` or ``dense``) and gives an empty leg.
         """
+        timings = timings if timings is not None else SearchTimings()
+        degraded = degraded if degraded is not None else []
         clauses: list[Where] = []
         if source_filter:
             clauses.append({"source": source_filter})
@@ -571,16 +665,37 @@ class KnowledgeBase:
         else:
             where = {"$and": clauses}
 
+        timings.embed_cold = not self._embedding_fn.is_loaded
+        started = time.perf_counter()
+        try:
+            query_embeddings = self._embedding_fn([query])
+        except Exception:
+            timings.embed_ms = _ms_since(started)
+            logger.exception(
+                "Query embedding failed; the dense leg returns no results.",
+                extra={"event": "embed_failed"},
+            )
+            degraded.append("embed")
+            return []
+        timings.embed_ms = _ms_since(started)
+
+        started = time.perf_counter()
         try:
             results = self._collection.query(
-                query_texts=[query],
+                query_embeddings=query_embeddings,
                 n_results=n_results,
                 where=where,
                 include=["documents", "metadatas", "distances"],
             )
         except Exception:
-            logger.exception("ChromaDB search failed; returning empty results.")
+            timings.dense_ms = _ms_since(started)
+            logger.exception(
+                "ChromaDB search failed; returning empty results.",
+                extra={"event": "dense_search_failed"},
+            )
+            degraded.append("dense")
             return []
+        timings.dense_ms = _ms_since(started)
 
         output: list[SearchResult] = []
         ids = results["ids"][0] if results["ids"] else []
@@ -609,6 +724,8 @@ class KnowledgeBase:
         n_results: int = _RRF_CANDIDATE_K,
         source_filter: str | None = None,
         exclude_types: list[str] | None = None,
+        timings: SearchTimings | None = None,
+        degraded: list[str] | None = None,
     ) -> list[SearchResult]:
         """Lexical leg of L1: SQLite FTS5 BM25 over chunk content + title.
 
@@ -621,7 +738,12 @@ class KnowledgeBase:
         as the FTS table is the leftmost FROM table and the MATCH operator
         binds to it — the ``bm25()`` auxiliary keeps its score ordering across
         the JOIN.
+
+        Time spent goes to ``bm25_ms`` in *timings*; a query error is logged
+        and named in *degraded* as ``bm25``.
         """
+        timings = timings if timings is not None else SearchTimings()
+        degraded = degraded if degraded is not None else []
         match_expr = _sanitize_fts_query(query)
         if match_expr == '""':
             return []
@@ -632,7 +754,8 @@ class KnowledgeBase:
         # maintain than branching on ``exclude_types``.
         sql = (
             "SELECT chunks_fts.doc_id, chunks_fts.source, chunks_fts.title, "
-            "chunks_fts.content, documents.type, "
+            "chunks_fts.content, documents.type, documents.file_path, "
+            "documents.section_path, documents.chunk_index, documents.total_chunks, "
             "bm25(chunks_fts, ?, ?) AS score "
             "FROM chunks_fts "
             "JOIN documents ON documents.doc_id = chunks_fts.doc_id "
@@ -649,25 +772,35 @@ class KnowledgeBase:
         sql += " ORDER BY score LIMIT ?"
         params.append(n_results)
 
+        started = time.perf_counter()
         try:
             with self._connect() as conn:
                 rows = cast("list[sqlite3.Row]", conn.execute(sql, params).fetchall())
         except sqlite3.OperationalError:
             # Defensive: an unexpected FTS5 syntax error. Should not happen
             # after _sanitize_fts_query but fail safe rather than 500ing.
+            timings.bm25_ms = _ms_since(started)
             logger.exception(
                 "FTS5 BM25 query failed; returning empty results.",
                 extra={"event": "bm25_search_failed", "query": query},
             )
+            degraded.append("bm25")
             return []
+        timings.bm25_ms = _ms_since(started)
 
         return [
             SearchResult(
                 doc_id=str(row["doc_id"]),
                 content=str(row["content"] or ""),
+                # The same keys the dense leg's Chroma metadata carries, so a
+                # chunk found only by BM25 renders like any other.
                 metadata={
                     "source": str(row["source"] or ""),
+                    "file_path": str(row["file_path"] or ""),
                     "title": str(row["title"] or ""),
+                    "chunk_index": int(row["chunk_index"] or 0),
+                    "total_chunks": int(row["total_chunks"] or 1),
+                    "section_path": str(row["section_path"] or ""),
                     "type": str(row["type"] or "documentation"),
                 },
                 score=float(row["score"]),
@@ -697,47 +830,49 @@ class KnowledgeBase:
                 scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank)
         return sorted(scores.items(), key=lambda item: item[1], reverse=True)
 
-    def search(
+    def _l1_candidates(
         self,
         query: str,
-        n_results: int = 10,
-        source_filter: str | None = None,
-        exclude_types: list[str] | None = None,
+        source_filter: str | None,
+        exclude_types: list[str] | None,
+        timings: SearchTimings,
+        degraded: list[str],
     ) -> list[SearchResult]:
-        """Hybrid chunk-level search: BM25 + dense, fused with RRF, then L2 rerank.
+        """L1: both legs, fused with RRF; the top ``_L1_OUTPUT_SIZE`` chunks.
 
-        Used by the chat agent's ``search_docs`` tool. Returns chunk-level
-        results ordered by cross-encoder logit descending. The score field
-        holds the rerank logit (higher = better). If the reranker is
-        unavailable the L1-fused order is returned with RRF scores.
-
-        ``exclude_types`` removes chunks whose parent doc's ``type`` matches.
-        Applied uniformly to both L1 legs so the dense and BM25 candidate
-        sets are filtered consistently before fusion.
+        ``exclude_types`` is applied to both legs, so the dense and BM25
+        candidate sets are filtered the same way before fusion. Each chunk
+        keeps its content and metadata, with the RRF score as ``score``.
         """
         dense = self._dense_search(
             query,
             n_results=_RRF_CANDIDATE_K,
             source_filter=source_filter,
             exclude_types=exclude_types,
+            timings=timings,
+            degraded=degraded,
         )
         bm25 = self._bm25_search_chunks(
             query,
             n_results=_RRF_CANDIDATE_K,
             source_filter=source_filter,
             exclude_types=exclude_types,
+            timings=timings,
+            degraded=degraded,
         )
+        if exclude_types and dense:
+            dense = self._drop_excluded_by_sqlite_type(dense, exclude_types)
+        timings.dense_n = len(dense)
+        timings.bm25_n = len(bm25)
 
-        # Build a lookup of doc_id → SearchResult. Prefer the dense entry for
-        # content/metadata when a doc appears in both lists (its content is
-        # the actual chunk text Chroma indexed; BM25 returns the same text but
-        # via a different round-trip).
+        started = time.perf_counter()
+        # Prefer the dense entry for content/metadata when a chunk is in both
+        # lists: its content is the text Chroma indexed.
         by_id: dict[str, SearchResult] = {r["doc_id"]: r for r in bm25}
         by_id.update({r["doc_id"]: r for r in dense})
 
-        fused = self._rrf_fuse([dense, bm25])
         l1_top: list[SearchResult] = []
-        for doc_id, rrf_score in fused[:_L1_OUTPUT_SIZE]:
+        for doc_id, rrf_score in self._rrf_fuse([dense, bm25])[:_L1_OUTPUT_SIZE]:
             base = by_id.get(doc_id)
             if base is None:
                 continue
@@ -749,8 +884,81 @@ class KnowledgeBase:
                     score=rrf_score,
                 )
             )
+        timings.fuse_ms = _ms_since(started)
+        timings.l1_n = len(l1_top)
+        return l1_top
 
-        return _rerank(query, l1_top, top_k=n_results)
+    def _drop_excluded_by_sqlite_type(
+        self, hits: list[SearchResult], exclude_types: list[str]
+    ) -> list[SearchResult]:
+        """Drop dense hits whose parent's SQLite ``type`` is excluded.
+
+        Chroma's ``$nin`` keeps records with no ``type`` key, and chunks
+        embedded before type sync have none, so SQLite decides. The BM25 leg
+        already filters on ``documents.type`` in its SQL.
+        """
+        parents = self._get_parent_metadata({parent_doc_id(h["doc_id"]) for h in hits})
+        excluded = set(exclude_types)
+        kept: list[SearchResult] = []
+        for hit in hits:
+            parent = parents.get(parent_doc_id(hit["doc_id"]))
+            doc_type = str(parent["type"] or "documentation") if parent else None
+            if doc_type not in excluded:
+                kept.append(hit)
+        return kept
+
+    @staticmethod
+    def _rerank_stage(
+        query: str,
+        l1_top: list[SearchResult],
+        top_k: int,
+        timings: SearchTimings,
+        degraded: list[str],
+    ) -> list[SearchResult]:
+        """L2: rerank *l1_top*, recording ``rerank_ms`` and ``rerank_cold``."""
+        if not l1_top:
+            return []
+        timings.rerank_cold = not reranker_is_loaded()
+        started = time.perf_counter()
+        results, ok = rerank_detailed(query, l1_top, top_k=top_k)
+        timings.rerank_ms = _ms_since(started)
+        if not ok:
+            degraded.append("rerank")
+        return results
+
+    def search(
+        self,
+        query: str,
+        n_results: int = 10,
+        source_filter: str | None = None,
+        exclude_types: list[str] | None = None,
+    ) -> list[SearchResult]:
+        """Hybrid chunk-level search; see :meth:`search_detailed`."""
+        return self.search_detailed(query, n_results, source_filter, exclude_types).results
+
+    def search_detailed(
+        self,
+        query: str,
+        n_results: int = 10,
+        source_filter: str | None = None,
+        exclude_types: list[str] | None = None,
+    ) -> SearchOutcome[SearchResult]:
+        """Hybrid chunk-level search: BM25 + dense, fused with RRF, then L2 rerank.
+
+        Used by the ``search_docs`` tools. Results are chunk-level, ordered by
+        cross-encoder logit descending, and ``score`` holds the logit (higher
+        = better). If the reranker fails, the L1-fused order is returned with
+        RRF scores and ``rerank`` is listed in ``degraded``.
+
+        ``exclude_types`` removes chunks whose parent doc's ``type`` matches.
+        """
+        started = time.perf_counter()
+        timings = SearchTimings()
+        degraded: list[str] = []
+        l1_top = self._l1_candidates(query, source_filter, exclude_types, timings, degraded)
+        results = self._rerank_stage(query, l1_top, n_results, timings, degraded)
+        timings.total_ms = _ms_since(started)
+        return SearchOutcome(results, timings, degraded)
 
     def query_documents(
         self,
@@ -1039,17 +1247,25 @@ class KnowledgeBase:
         source_filter: str | None = None,
         exclude_types: list[str] | None = None,
     ) -> list[dict[str, _Scalar]]:
-        """Hybrid parent-doc search: BM25 + dense + RRF, deduplicated to parents.
+        """Hybrid parent-doc search; see :meth:`search_documents_detailed`."""
+        return self.search_documents_detailed(
+            query, n_results, source_filter, exclude_types
+        ).results
 
-        L1 fuses dense and BM25 candidates with RRF; the top
-        ``_L1_OUTPUT_SIZE`` chunks are passed to L2 rerank (wired in by
-        ``docserver.reranker``) — until the reranker module ships, the
-        post-fusion chunk order is used directly. Chunks are then deduped to
-        their parent docs (best-scoring chunk wins) and the top ``n_results``
-        parents are returned.
+    def search_documents_detailed(
+        self,
+        query: str,
+        n_results: int = 20,
+        source_filter: str | None = None,
+        exclude_types: list[str] | None = None,
+    ) -> SearchOutcome[dict[str, _Scalar]]:
+        """Hybrid parent-doc search: BM25 + dense + RRF + rerank, deduplicated to parents.
 
-        The returned ``score`` field is the RRF score (higher = better) — a
-        contract change from the legacy ChromaDB-distance scale.
+        L1 fuses dense and BM25 candidates with RRF; L2 reranks all
+        ``_L1_OUTPUT_SIZE`` of them, so the cross-encoder sees every chunk
+        rather than the first per parent. Chunks are then deduped to their
+        parent docs (best-scoring chunk wins) and the top ``n_results``
+        parents are returned. ``score`` is the rerank logit (higher = better).
 
         ``exclude_types`` drops docs whose ``type`` is listed (exact,
         case-sensitive names). Both legs filter, and the parent's SQLite
@@ -1061,53 +1277,19 @@ class KnowledgeBase:
         snippet, type``. Parent metadata comes from one metadata-only SELECT,
         so a parent's content is never loaded.
         """
-        dense = self._dense_search(
-            query,
-            n_results=_RRF_CANDIDATE_K,
-            source_filter=source_filter,
-            exclude_types=exclude_types,
-        )
-        bm25 = self._bm25_search_chunks(
-            query,
-            n_results=_RRF_CANDIDATE_K,
-            source_filter=source_filter,
-            exclude_types=exclude_types,
-        )
+        started = time.perf_counter()
+        timings = SearchTimings()
+        degraded: list[str] = []
+        l1_top = self._l1_candidates(query, source_filter, exclude_types, timings, degraded)
+        reranked = self._rerank_stage(query, l1_top, len(l1_top), timings, degraded)
 
-        by_id: dict[str, SearchResult] = {r["doc_id"]: r for r in bm25}
-        by_id.update({r["doc_id"]: r for r in dense})
-
-        fused = self._rrf_fuse([dense, bm25])
-        l1_top: list[SearchResult] = []
-        for doc_id, rrf_score in fused[:_L1_OUTPUT_SIZE]:
-            base = by_id.get(doc_id)
-            if base is None:
-                continue
-            l1_top.append(
-                SearchResult(
-                    doc_id=base["doc_id"],
-                    content=base["content"],
-                    metadata=base["metadata"],
-                    score=rrf_score,
-                )
-            )
-
-        # L2 rerank reorders all L1 candidates; dedup-to-parent then takes
-        # the highest-scoring chunk per parent. Reranking before dedup means
-        # the cross-encoder sees full chunk content, not just the first
-        # chunk per parent.
-        reranked = _rerank(query, l1_top, top_k=len(l1_top))
-
-        def _parent_of(chunk_id: str) -> str:
-            return chunk_id.split("#chunk")[0] if "#chunk" in chunk_id else chunk_id
-
-        parents = self._get_parent_metadata({_parent_of(c["doc_id"]) for c in reranked})
+        parents = self._get_parent_metadata({parent_doc_id(c["doc_id"]) for c in reranked})
         excluded = set(exclude_types or ())
 
         seen_parents: set[str] = set()
         parent_docs: list[dict[str, _Scalar]] = []
         for chunk in reranked:
-            parent_id = _parent_of(chunk["doc_id"])
+            parent_id = parent_doc_id(chunk["doc_id"])
             if parent_id in seen_parents:
                 continue
             seen_parents.add(parent_id)
@@ -1134,7 +1316,8 @@ class KnowledgeBase:
             if len(parent_docs) >= n_results:
                 break
 
-        return parent_docs
+        timings.total_ms = _ms_since(started)
+        return SearchOutcome(parent_docs, timings, degraded)
 
     def _get_parent_metadata(self, parent_ids: set[str]) -> dict[str, dict[str, _Scalar]]:
         """Return search-result metadata for *parent_ids*, keyed by doc_id.

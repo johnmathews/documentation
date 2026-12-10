@@ -32,6 +32,8 @@ function doc(filePath: string, title: string | null = null): TreeDocument {
 		created_at: null,
 		modified_at: null,
 		size_bytes: null,
+		type: "documentation",
+		line_count: 0,
 	};
 }
 
@@ -144,6 +146,7 @@ describe("source/[name]/[...path] folder-browse page", () => {
 					created_at: "2026-01-01T00:00:00Z",
 					modified_at: "2026-05-01T00:00:00Z",
 					size_bytes: null,
+					type: "documentation",
 					line_count: 12,
 				} satisfies TreeDocument,
 			],

@@ -185,6 +185,14 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
         )
         self._model_ready = True
 
+    @property
+    def is_loaded(self) -> bool:
+        """True once the ONNX session is in memory, so the next call is warm.
+
+        Search telemetry reads this before a call to report a cold start.
+        """
+        return "_session" in self.__dict__
+
     def unload(self) -> bool:
         """Evict the ONNX session and tokenizer from memory.
 

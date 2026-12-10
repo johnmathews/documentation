@@ -37,7 +37,13 @@ from docserver.ingestion_supervisor import (
     IngestionAlreadyRunning,
     IngestionTimeout,
 )
-from docserver.knowledge_base import KnowledgeBase, SourceStatus, SourceSummary
+from docserver.knowledge_base import (
+    KnowledgeBase,
+    SearchOutcome,
+    SourceStatus,
+    SourceSummary,
+    parent_doc_id,
+)
 from docserver.logging_config import setup_logging
 
 # Scalar type alias matching knowledge_base.Scalar
@@ -281,6 +287,72 @@ def _safe_int(value: Any, *, default: int, lo: int, hi: int) -> int:  # pyright:
 
 
 _SEARCH_CONTENT_MAX = 300  # Max chars per search result chunk
+
+# The most results search_docs returns: the L1 output size, so asking for more
+# could never return more.
+_SEARCH_DOCS_MAX_RESULTS = 50
+
+_PROC_STATUS = Path("/proc/self/status")
+
+
+def _process_memory_mb(status_path: Path = _PROC_STATUS) -> tuple[float | None, float | None]:
+    """Return this process's resident and swapped memory in MB, as ``(rss, swap)``.
+
+    Read from ``VmRSS`` and ``VmSwap`` in ``/proc/self/status``; ``(None, None)``
+    off Linux or when the file cannot be read or decoded. Never raises: a log
+    field must not fail a search that worked.
+    """
+    try:
+        text = status_path.read_text()
+    except Exception:
+        return None, None
+    values: dict[str, float] = {}
+    for line in text.splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("VmRSS", "VmSwap"):
+            parts = rest.split()
+            if parts and parts[0].isdigit():
+                values[key] = round(int(parts[0]) / 1024, 1)
+    return values.get("VmRSS"), values.get("VmSwap")
+
+
+def _search_log_extra(
+    event: str,
+    outcome: SearchOutcome[Any],  # pyright: ignore[reportExplicitAny]
+    duration_ms: int,
+    caller: str,
+) -> dict[str, object]:
+    """Fields for a search log line: stage timings plus process context.
+
+    *caller* says which entry point ran the search: ``mcp`` (the MCP tool),
+    ``chat`` (the chat agent's tool) or ``api`` (``/api/search``).
+    """
+    rss_mb, swap_mb = _process_memory_mb()
+    supervisor = _supervisor
+    return {
+        "event": event,
+        "duration_ms": duration_ms,
+        **outcome.timings.as_log_fields(),
+        "degraded": outcome.degraded,
+        "ingestion_running": supervisor.ingestion_running if supervisor is not None else None,
+        "rss_mb": rss_mb,
+        "swap_mb": swap_mb,
+        "caller": caller,
+    }
+
+
+def _log_search_docs(query: str, outcome: SearchOutcome[Any], t0: float, caller: str) -> None:  # pyright: ignore[reportExplicitAny]
+    """Emit the ``search`` log line for one ``search_docs`` call."""
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    logger.info(
+        "search_docs query=%r results=%d duration_ms=%d",
+        query,
+        len(outcome.results),
+        duration_ms,
+        extra=_search_log_extra("search", outcome, duration_ms, caller),
+    )
+
+
 _GET_DOC_MAX = 6000  # Max chars for get_document response
 _TOOL_RESULT_COMPACT_THRESHOLD = 200  # Compact old tool results above this size
 
@@ -361,12 +433,15 @@ def _execute_chat_tool(
         exclude_types = _merge_exclude_types(
             tool_input.get("exclude_types"), request_exclude_types
         )
-        results = kb.search(
+        t0 = time.monotonic()
+        outcome = kb.search_detailed(
             query=query,
             n_results=num_results,
             source_filter=source_filter,
             exclude_types=exclude_types,
         )
+        _log_search_docs(query, outcome, t0, caller="chat")
+        results = outcome.results
         if not results:
             return "No matching documents found."
         parts: list[str] = []
@@ -1074,10 +1149,19 @@ def create_mcp(config: Config) -> FastMCP:
             exclude_types = _parse_exclude_types(
                 params.getlist("exclude_types"), params.getlist("exclude_type")
             )
-            results = kb.search_documents(
+            t0 = time.monotonic()
+            outcome = kb.search_documents_detailed(
                 query, n_results=limit, source_filter=source, exclude_types=exclude_types
             )
-            return _cors_json(results)
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            logger.info(
+                "api_search query=%r results=%d duration_ms=%d",
+                query,
+                len(outcome.results),
+                duration_ms,
+                extra=_search_log_extra("api_search", outcome, duration_ms, caller="api"),
+            )
+            return _cors_json(outcome.results)
         except Exception:
             logger.exception("API search failed.")
             return _cors_json({"error": "Internal error"}, 500)
@@ -1603,7 +1687,8 @@ def create_mcp(config: Config) -> FastMCP:
 
         Args:
             query: Natural language search query.
-            num_results: Maximum number of results to return (default 10).
+            num_results: Maximum number of results to return (default 10,
+                at most 50).
             source: Optional source name to filter results to a specific
                 repository. Use list_sources to see available source names.
             exclude_types: Comma-separated document types to exclude (e.g.
@@ -1611,23 +1696,17 @@ def create_mcp(config: Config) -> FastMCP:
                 documentation, journal, prompt, not-docs.
         """
         kb = _get_kb()
-        num_results = max(1, min(num_results, 100))
+        num_results = max(1, min(num_results, _SEARCH_DOCS_MAX_RESULTS))
         exclude_list = [t.strip() for t in exclude_types.split(",") if t.strip()] or None
         t0 = time.monotonic()
-        results = kb.search(
+        outcome = kb.search_detailed(
             query=query,
             n_results=num_results,
             source_filter=source or None,
             exclude_types=exclude_list,
         )
-        duration_ms = int((time.monotonic() - t0) * 1000)
-        logger.info(
-            "search_docs query=%r results=%d duration_ms=%d",
-            query,
-            len(results),
-            duration_ms,
-            extra={"event": "search", "duration_ms": duration_ms},
-        )
+        _log_search_docs(query, outcome, t0, caller="mcp")
+        results = outcome.results
 
         if not results:
             return "No matching documents found."
@@ -1635,11 +1714,14 @@ def create_mcp(config: Config) -> FastMCP:
         output_parts: list[str] = []
         for r in results:
             meta = r.get("metadata", {})
+            chunk_id = r["doc_id"]
             output_parts.append(
                 f"--- {meta.get('title', 'Untitled')} ---\n"
                 + f"Source: {meta.get('source', '?')} | "
                 + f"File: {meta.get('file_path', '?')} | "
-                + f"Score: {r.get('score', '?'):.4f}\n\n"
+                + f"Score: {r.get('score', '?'):.4f}\n"
+                + f"doc_id: {parent_doc_id(chunk_id)} | chunk: {chunk_id} | "
+                + f"section: {meta.get('section_path') or '-'}\n\n"
                 + f"{r.get('content', '')}\n"
             )
 

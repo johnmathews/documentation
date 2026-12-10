@@ -1,3 +1,5 @@
+import { DOC_TYPE_VALUES, type DocType } from "$lib/api";
+
 export const currentDocId = $state<{ value: string | null }>({ value: null });
 
 export const scanTick = $state<{ value: number }>({ value: 0 });
@@ -45,18 +47,19 @@ function createTocOpen() {
 
 export const tocOpen = createTocOpen();
 
-/** Document type vocabulary. Kept as a frontend mirror of the backend's
- * `doc_type` field, used by the search panel's type-select dropdown. The
- * per-type pill filter UI and the inline type badges were removed; the
- * vocabulary itself stays because the search filter still references it. */
-export const DOC_TYPES = [
- { key: "documentation", label: "Documentation" },
- { key: "journal", label: "Journal" },
- { key: "prompt", label: "Prompt" },
- { key: "not-docs", label: "Not documentation" },
-] as const;
+const DOC_TYPE_LABELS: Record<DocType, string> = {
+ documentation: "Documentation",
+ journal: "Journal",
+ prompt: "Prompt",
+ "not-docs": "Not documentation",
+};
 
-export type DocTypeKey = (typeof DOC_TYPES)[number]["key"];
+/** Options for the search panel's type select, built from `DOC_TYPE_VALUES`
+ * so the list cannot drift from the `DocType` union. */
+export const DOC_TYPES: readonly { key: DocType; label: string }[] = DOC_TYPE_VALUES.map((key) => ({
+ key,
+ label: DOC_TYPE_LABELS[key],
+}));
 
 const EXCLUDE_NOT_DOCS_STORAGE_KEY = "exclude-not-docs";
 
@@ -84,7 +87,8 @@ function createExcludeNotDocs() {
 }
 
 /** Shared state for the SearchPanel's "exclude non-documentation files"
- * toggle — sends `exclude_types=not-docs` to the backend search endpoint. */
+ * toggle. `searchDocuments` sends it as `exclude_types=not-docs`, unless the
+ * type select names a type, which then decides the excluded set. */
 export const excludeNotDocs = createExcludeNotDocs();
 
 const SIDEBAR_EXPANDED_STORAGE_KEY = "sidebar-expanded-sources";

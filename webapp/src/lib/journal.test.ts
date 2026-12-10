@@ -17,6 +17,7 @@ function entry(partial: Partial<JournalEntry> & { doc_id: string }): JournalEntr
   modified_at: partial.modified_at ?? null,
   size_bytes: partial.size_bytes ?? null,
   type: partial.type ?? "journal",
+  line_count: partial.line_count ?? 0,
  };
 }
 

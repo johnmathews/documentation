@@ -73,13 +73,24 @@ The production deploy section comes from reading home-server's `proxmox-setup` r
 - README tool headings: 7; `grep -c "@server.tool" server/src/docserver/server.py`: 7.
 - Every `DOCSERVER_*` name in `server/src` appears in the operations env table (scripted check).
 - `## Production deploy` exists in `operations.md`.
-- An independent audit by a subagent cross-checked the six files against the code; its findings are fixed in this
-  unit.
+- A separate subagent audited the six files against the code and reported 12 wrong or stale claims. Each was
+  checked in the code and fixed. Some predated this round:
+  - the README said local sources are pulled
+  - the git sync pool was "up to 4 workers" (it is 2)
+  - the embedding batch was 32 (it is 8)
+  - the model directory missed its subfolder
+  - `/api/documents` was said to reassemble chunks
+  - a "PDF is rebuilt from chunks" claim, though PDFs have no chunks
+  - the root `CLAUDE.md` pointed at a `webapp/.env` that does not exist and said `audit.yml` "gates nothing"
+- The audit also found nine emitted events missing from the events table. They are now in it. Routine events (batch
+  flushes, model downloads, bookmarks) stay out of the table.
 
 ## 5. What is deliberately not done
 
 - No ADR for W9's bad-key probe or W6's async `reindex`. The digest notes the probe as an extension of ADR 0003 with
   no ADR of its own; whether either deserves one is a later call.
 - The webapp's docs belong to lane c (W18) and are not touched here.
+- `.github/workflows/server.yml:9` still calls the web contract test "planned". The workflow is outside W19's
+  footprint, so it is left for its owner.
 - The GHCR publish denial is not documented as a known issue: it is an access grant the owner makes once, and the CI
   section says which setting fixes it.

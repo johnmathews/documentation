@@ -61,7 +61,7 @@ All three live in `DOCSERVER_DATA_DIR` (`/data` in Docker). Migrations and backu
 
 - Browser → SvelteKit server route → docserver, **always same-origin** (no CORS).
 - `API_URL` env var resolves the backend:
-  - Local dev: `http://localhost:8080` (set in `webapp/.env`)
+  - Local dev: `http://localhost:8080` (the default when `API_URL` is unset; a `webapp/.env` can override it)
   - Docker: `http://docserver:8080` (compose service name)
 - JSON: `proxyGet` / `proxyPost`. Binary (`/api/files/`): `proxyGetRaw` — preserves `Content-Type` / `Content-Length`.
 - **No shared schema or codegen.** TS types in `webapp/src/lib/api.ts` are hand-written to match backend response
@@ -99,7 +99,7 @@ npm run check        # svelte-check
 ```
 
 **Local end-to-end:** start the backend (fast-path invocation — see *Local frontend always needs a local backend*
-below), then the webapp (`npm run dev`). The webapp's `.env` already points `API_URL` at `http://localhost:8080`.
+below), then the webapp (`npm run dev`). The webapp's `API_URL` falls back to `http://localhost:8080` when unset.
 
 ## Working across both halves
 
@@ -117,7 +117,7 @@ One repo, two parts. A change that spans both lands as one branch.
 CI is split by part: `.github/workflows/server.yml` and `webapp.yml` each run only when their folder changes, and a
 change to prose alone (`**/*.md`, `docs/`, `journal/`) runs neither. `server.yml` also runs when
 `webapp/src/lib/api.ts` changes, because the web contract test reads it. Each runs its tests, then publishes its image.
-`audit.yml` runs pip-audit and npm audit every Monday and gates nothing. The ruff-format baseline commit is listed in
+`audit.yml` runs pip-audit and npm audit every Monday. It blocks no merge, but a run goes red when an advisory has a fixed release. The ruff-format baseline commit is listed in
 `.git-blame-ignore-revs`; run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once to make blame skip it.
 
 ## Local frontend always needs a local backend

@@ -113,6 +113,8 @@ curl -X POST "http://localhost:8085/rescan?source=SRE%20documentation&force=true
 Responses:
 
 - **200** `{"status": "started", "force": false, "sources": "all"}` (`sources` is a list when `?source` is set).
+  `/rescan` does not check the name: an unknown `?source` starts a cycle that indexes nothing. The `reindex` tool
+  rejects an unknown name.
 - **409** `{"status": "already_running"}` when a cycle is already in flight, whoever started it.
 - **500** `{"status": "error"}` when the cycle could not be started.
 
@@ -143,6 +145,7 @@ Key log events (filter with `grep '"event":'`):
 |-------|-------------|-------------|
 | `config` | `source` | Config file loaded, each source configured |
 | `kb_init` | -- | SQLite and ChromaDB initialization |
+| `doc_types_config_missing` / `doc_types_config_is_directory` / `doc_types_config_alt_extension` | `path` | No `document-types.yml` (defaults apply), a directory in its place (defaults apply), or the `.yaml` sibling used instead |
 | `doc_types_chroma_dirty` | -- | The doc-type sync to Chroma failed during a backfill. The server set the `meta` flag `doc_types_chroma_dirty=1` and did not record the rules hash, so the next start reconciles |
 | `doc_types_chroma_sync_failed` | -- | A batch of Chroma type updates failed (traceback attached) |
 | `doc_types_chroma_reconciled` | `fixed` | The startup reconcile paged through Chroma and fixed `fixed` chunks whose `type` differed from SQLite |
@@ -162,7 +165,10 @@ Key log events (filter with `grep '"event":'`):
 | `fetch_info` | `source` | Per-ref fetch results with flags (HEAD_UPTODATE, FAST_FORWARD, etc.) |
 | `origin_url_update` | `source` | Clone's origin URL was updated to match current config (e.g., after token rotation) |
 | `clone_start` / `clone_done` | `source` | First-time clone of remote repo |
-| `clone_error` | `source`, `branch`, `path` | Clone failed (URL, auth, branch, network, or disk issue) |
+| `clone_error` | `source`, `branch`, `path` (not after a re-clone) | Clone failed (URL, auth, branch, network, or disk issue) |
+| `sync_error` | `source` | A source's sync failed in an unexpected way; the other sources continue |
+| `parse_error` | `source` | A file could not be parsed; it is skipped (a read error keeps its old copy) |
+| `ingestion_error` | `source` | A source failed during ingestion; the other sources continue |
 | `repo_path_missing` | `source`, `path` | Repo directory does not exist (mount missing or clone failed) |
 | `repo_path_not_dir` | `source`, `path` | Repo path exists but is not a directory |
 | `local_path_missing` | `source`, `path`, `parent_exists` | Local source path not found, with parent dir check |
@@ -192,9 +198,11 @@ Key log events (filter with `grep '"event":'`):
 | `reindex_skipped_overlap` / `rescan_skipped_overlap` | -- | Another cycle started between the pre-check and the spawn; this trigger did nothing |
 | `reindex_timeout` / `rescan_timeout` | -- | The triggered cycle's worker was killed by the watchdog |
 | `reindex_failed` / `rescan_failed` | -- | The triggered cycle failed for another reason (traceback attached) |
-| `supervisor_start` | `timeout_s`, `stall_s` | The supervisor's schedule at startup, with the active ingestion limits (`0` = off) |
+| `supervisor_start` | `interval`, `timeout_s`, `stall_s` | The supervisor's schedule at startup, with the active ingestion limits (`0` = off) |
 | `supervisor_disabled` | -- | `DOCSERVER_POLL_INTERVAL=0` and `DOCSERVER_INGEST_ON_START=0`: no automatic cycles; `/rescan` and `reindex` still work |
 | `ingest_stalled` | `stall_s` | The watchdog killed a worker that printed nothing for `DOCSERVER_INGEST_STALL_TIMEOUT` seconds |
+| `supervisor_kill_worker` | -- | `stop()` killed a running worker at shutdown |
+| `ingestion_cycle_metrics` | -- | The worker's per-cycle duration, RSS and flush timings, copied into `/health` → `last_ingestion` |
 | `supervisor_timeout` | -- | The watchdog killed a worker at the total limit. With `cycle_completed: true` the cycle had already finished and counts as a success |
 | `chat_request` | `conversation_id`, `model`, `history_len` | Chat endpoint called (includes user message preview) |
 | `chat_complete` | `conversation_id`, `iterations`, `tool_call_count`, `reply_len`, `duration_ms` | Chat request finished |
@@ -203,6 +211,7 @@ Key log events (filter with `grep '"event":'`):
 | `chat_tool_call` | `tool`, `duration_ms`, `result_len` | Individual tool execution during chat (includes timing) |
 | `chat_token_usage` | `iteration` | Token counts per Anthropic API call (input, output, cache) |
 | `chat_rate_limit` | -- | Anthropic rate limit hit during chat |
+| `chat_rejected_misconfigured` | -- | A chat request got 503 because the startup probe turned chat off |
 | `conversation_create` | `conversation_id` | New conversation persisted |
 
 Credentials in source URLs are redacted in all log output (`https://<redacted>@...`).
@@ -328,10 +337,10 @@ If you push changes to a source repo but the docserver logs keep showing `"All N
 
 1. Hit the health endpoint and check `total_chunks`. If 0, no documents have been indexed.
 2. Verify `config/sources.yaml` has sources configured and paths are correct.
-3. First ingestion runs immediately on startup -- if the container just started, wait for the start period (up to 60s) and check again.
+3. The first ingestion runs on startup (unless `DOCSERVER_INGEST_ON_START=0`) -- if the container just started, wait for the start period (up to 60s) and check again.
 4. Check logs for ingestion errors on the source you expect results from.
 5. Look for `no_files_matched` events which include directory contents and pattern diagnostics.
-6. **Top result doesn't contain the literal query string?** That's not necessarily a bug. The hybrid search pipeline runs BM25 and dense in parallel, fused with RRF, then reranked. If the source you filtered by has zero chunks containing the literal token, BM25 contributes nothing and the dense leg returns its nearest semantic neighbours — none of which need to contain the literal string. Check directly with: `docker exec documentation-server python3 -c 'import sqlite3; print(sqlite3.connect("/data/documents.db").execute("SELECT COUNT(*) FROM chunks_fts WHERE source=? AND chunks_fts MATCH ?", ("SOURCE_NAME", "TOKEN")).fetchone()[0])'`. If the count is 0, the source genuinely lacks that term.
+6. **Top result doesn't contain the literal query string?** That's not necessarily a bug. The hybrid search pipeline runs BM25 and dense in parallel, fused with RRF, then reranked. If the source you filtered by has zero chunks containing the literal token, BM25 contributes nothing and the dense leg returns its nearest semantic neighbours — none of which need to contain the literal string. Check directly with: `docker exec unified-documentation-server python3 -c 'import sqlite3; print(sqlite3.connect("/data/documents.db").execute("SELECT COUNT(*) FROM chunks_fts WHERE source=? AND chunks_fts MATCH ?", ("SOURCE_NAME", "TOKEN")).fetchone()[0])'`. If the count is 0, the source genuinely lacks that term.
 
 ### Search reports degraded
 
@@ -534,8 +543,8 @@ Set in `docker-compose.yml` under `environment`, or in a `.env` file alongside `
 | `DOCSERVER_INGEST_STALL_TIMEOUT` | `300` | Seconds a worker may print no output (outside its git sync) before the supervisor kills it. YAML key `ingest_stall_timeout`. `0` disables. See *Ingestion limits*. |
 | `DOCSERVER_DOCUMENT_TYPES_CONFIG` | `/config/document-types.yml` | Doc-type classifier rules. When the `.yml` file is missing the server tries its `.yaml` sibling; when neither exists every doc is `documentation`. A directory at that path (left by an old single-file mount) logs `doc_types_config_is_directory` and falls back to the defaults. |
 | `DOCSERVER_MAX_CONVERSATIONS` | `1000` | Chat conversations kept in `conversations.db`; the oldest beyond this are pruned. Invalid values log `conversations_max_invalid` and use the default. |
-| `DOCSERVER_MODEL_DIR` | `/data/models` in Docker | Where the query/ingestion embedding model (all-mpnet-base-v2, ONNX) lives. Seeded from the image on first start. Local dev falls back to `~/.cache/docserver/onnx_models/all-mpnet-base-v2`. |
-| `DOCSERVER_RERANKER_MODEL_DIR` | `/data/models/ms-marco-MiniLM-L6-v2` in Docker | Where the reranker model lives. Seeded from the image when empty. Local dev falls back to `~/.cache/docserver/onnx_models/ms-marco-MiniLM-L6-v2`. |
+| `DOCSERVER_MODEL_DIR` | `/data/models/all-mpnet-base-v2` in Docker | Where the query/ingestion embedding model (all-mpnet-base-v2, ONNX) lives. Seeded from the image (`/app/models-cache`) on first start. Local dev falls back to `~/.cache/docserver/onnx_models/all-mpnet-base-v2`. |
+| `DOCSERVER_RERANKER_MODEL_DIR` | `/data/models/ms-marco-MiniLM-L6-v2` in Docker | Where the reranker model lives. Seeded from the image (`/app/reranker-cache`) when empty. Local dev falls back to `~/.cache/docserver/onnx_models/ms-marco-MiniLM-L6-v2`. |
 
 Changes to environment variables require a container restart to take effect.
 

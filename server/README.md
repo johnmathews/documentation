@@ -117,7 +117,7 @@ Retrieve a document or chunk by its ID: `source_name:relative/path` for a parent
 
 Returns JSON: the document's metadata plus `total_chars`, `offset`, `returned_chars`, `next_offset` and `content`.
 When `next_offset` is not null, a `note` says the page is truncated; call again with `offset=next_offset` for the next
-page. A parent document with no text of its own (a PDF) is rebuilt from its chunks. An unknown ID is an error result.
+page. A parent whose stored row has no text is rebuilt from its chunks; a PDF has no chunks, so its `content` is empty. An unknown ID is an error result.
 
 ### `list_sources` -- List sources and counts
 
@@ -293,7 +293,7 @@ plus an explicit older tag if a release is broken. Production on the infra VM is
 
 | Volume           | Mounted at         | What it holds                                             |
 | ---------------- | ------------------ | --------------------------------------------------------- |
-| `docserver-data` | `/data` in docserver | SQLite (`documents.db`), git clones (`/data/clones/`), cached ONNX embedding model (`/data/models/`) |
+| `docserver-data` | `/data` in docserver | SQLite (`documents.db`), git clones (`/data/clones/`), cached ONNX models (`/data/models/`) |
 | `chroma-data`    | `/chroma-data` in chroma | ChromaDB vector store (chunks + embeddings)         |
 
 The `config/` folder is bind-mounted read-only at `/config` in the docserver container — edit `sources.yaml` on the
@@ -340,7 +340,7 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_INGEST_STALL_TIMEOUT`  | `300`                  | Seconds a worker may print nothing (outside its git sync) before it is killed. `0` disables.         |
 | `DOCSERVER_DOCUMENT_TYPES_CONFIG` | `/config/document-types.yml` | Doc-type classifier rules. Optional; without the file every doc is `documentation`.            |
 | `DOCSERVER_MAX_CONVERSATIONS`     | `1000`                 | Chat conversations kept; older ones are pruned.                                                    |
-| `DOCSERVER_MODEL_DIR`             | `/data/models`         | Embedding model directory.                                                                         |
+| `DOCSERVER_MODEL_DIR`             | `/data/models/all-mpnet-base-v2` | Embedding model directory.                                                               |
 | `DOCSERVER_RERANKER_MODEL_DIR`    | `/data/models/ms-marco-MiniLM-L6-v2` | Reranker model directory.                                                            |
 
 See `docs/operations.md` for the full table, and *Ingestion limits* there for how the two timeouts behave.
@@ -362,8 +362,8 @@ uv run ruff check src tests && uv run ruff format --check src tests
    worker OOMs or crashes, the docserver keeps serving requests. A watchdog kills a worker that runs too long or goes
    silent, and the next cycle resumes where the last one stopped.
 
-2. **Sync.** The worker polls configured git repos. For remote repos, it clones on first run then pulls updates. For
-   local repos (mounted as volumes), it pulls if they have a remote, or just reads the files directly.
+2. **Sync.** For remote repos, the worker clones on first run, then fetches and hard-resets to the remote branch.
+   Local sources (mounted as volumes) are read as plain directories: no git command ever runs on them.
 
 3. **Parsing.** Markdown files are parsed to extract titles (first `#` heading), creation dates (from git history), and
    modification times. Documents are split into ~400-character chunks at section and paragraph boundaries, with each

@@ -250,7 +250,8 @@ docker compose up -d
 
 This brings up three containers — `chroma`, `docserver`, and `documentation-webapp` — and two named volumes
 (`chroma-data`, `docserver-data`). The webapp waits for the docserver's `/health` to be green before starting; the
-docserver waits for the chroma sidecar to be reachable.
+docserver waits for the chroma sidecar to be reachable. Chroma has no auth, so it sits only on the internal `chroma`
+network, which only the docserver joins.
 
 Host ports (per `docker-compose.yml`):
 
@@ -258,7 +259,7 @@ Host ports (per `docker-compose.yml`):
 | ---------------------- | ---- | --------- | -------------------------------- |
 | `docserver`            | 8085 | 8080      | MCP and REST endpoints           |
 | `documentation-webapp` | 3002 | 3000      | Browser UI                       |
-| `chroma`               | —    | 8000      | Internal only; not exposed       |
+| `chroma`               | —    | 8000      | Internal `chroma` network only   |
 
 ### 4. Connect from an MCP client
 

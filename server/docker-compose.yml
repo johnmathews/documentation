@@ -5,13 +5,20 @@ services:
     # PersistentClient instances on the same path corrupt the SQLite
     # store backing Chroma 1.5.x (chroma-core/chroma#5868); the HTTP
     # server serialises access correctly.
-    # Pinned to 1.5.8 — latest stable on Docker Hub at time of writing
-    # (1.5.9 is still in dev). Chroma's wire protocol is stable across patch
-    # versions, so the docserver's 1.5.5 Python client talks to this fine.
+    # Pinned to 1.5.8, the version production runs. 1.5.9 (2026-05-05) is the
+    # newest stable; the wire protocol is stable across patch versions, so the
+    # docserver's 1.5.9 Python client talks to this fine. The ChromaDB
+    # advisories of 2026 (GHSA-f4j7-r4q5-qw2c and three more) are in Chroma's
+    # Python server; this image runs only the Rust server (#24). Upgrade once
+    # a release fixes them.
     image: chromadb/chroma:1.5.8
     container_name: unified-documentation-chroma
     restart: unless-stopped
     command: ["run", "--path", "/chroma-data", "--host", "0.0.0.0", "--port", "8000"]
+    # Chroma 1.x has no auth, so it sits only on the internal `chroma`
+    # network: the docserver reaches it, nothing else does (#24).
+    networks:
+      - chroma
     volumes:
       - chroma-data:/chroma-data
     expose:
@@ -56,6 +63,10 @@ services:
     # cgroup limit can never trigger and every spike becomes a global OOM.
     mem_limit: 1024m
     mem_reservation: 320m
+    # `default` for the webapp and git fetches; `chroma` for the sidecar.
+    networks:
+      - default
+      - chroma
     ports:
       - "8085:8080"
     volumes:
@@ -124,6 +135,11 @@ services:
       options:
         max-size: "5m"
         max-file: "3"
+
+networks:
+  # Internal: no route out, and only chroma and docserver join it.
+  chroma:
+    internal: true
 
 volumes:
   docserver-data:

@@ -385,6 +385,10 @@ class TestChatTools:
         get_doc = next(t for t in CHAT_TOOLS if t["name"] == "get_document")
         assert "doc_id" in get_doc["input_schema"]["required"]
 
+    def test_get_document_takes_offset(self):
+        get_doc = next(t for t in CHAT_TOOLS if t["name"] == "get_document")
+        assert get_doc["input_schema"]["properties"]["offset"]["type"] == "integer"
+
     def test_list_sources_has_cache_control(self):
         """list_sources should have cache_control for prompt caching."""
         list_src = next(t for t in CHAT_TOOLS if t["name"] == "list_sources")
@@ -443,7 +447,7 @@ class TestExecuteChatTool:
                 }
             ]
 
-        def get_document(self, doc_id: str):
+        def get_full_document(self, doc_id: str):
             if doc_id == "missing:doc":
                 return None
             if doc_id == "large:doc":
@@ -460,12 +464,13 @@ class TestExecuteChatTool:
         assert "Result for: hello" in result
 
     def test_search_docs_compact_format(self):
-        """Search results should use compact single-line headers."""
+        """Chat search results use the one shared format: a numbered header,
+        then a doc_id line, then the snippet."""
         kb = self.MockKB()
         result = _execute_chat_tool(kb, "search_docs", {"query": "hello"})  # type: ignore[arg-type]
-        # Compact format: [source:path] title (score:X.XX)
-        assert "[test-source:docs/test.md]" in result
-        assert "score:0.95" in result
+        assert result.startswith("[1] Test Doc — test-source:docs/test.md\n")
+        assert "| score: 0.95\n" in result
+        assert result.endswith("Result for: hello")
 
     def test_search_docs_truncates_long_content(self):
         """Search results with long content should be truncated."""
@@ -523,13 +528,22 @@ class TestExecuteChatTool:
     def test_get_document_not_found(self):
         kb = self.MockKB()
         result = _execute_chat_tool(kb, "get_document", {"doc_id": "missing:doc"})  # type: ignore[arg-type]
-        assert "not found" in result
+        assert result == "Document 'missing:doc' not found."
 
     def test_get_document_truncates_large_docs(self):
         kb = self.MockKB()
         result = _execute_chat_tool(kb, "get_document", {"doc_id": "large:doc"})  # type: ignore[arg-type]
-        assert len(result) < 10000
-        assert "truncated" in result
+        page = json.loads(result)
+        assert page["returned_chars"] == 6000
+        assert page["next_offset"] == 6000
+        assert "offset=6000" in page["note"]
+
+    def test_get_document_offset(self):
+        kb = self.MockKB()
+        result = _execute_chat_tool(kb, "get_document", {"doc_id": "large:doc", "offset": 18000})  # type: ignore[arg-type]
+        page = json.loads(result)
+        assert page["returned_chars"] == 2000
+        assert page["next_offset"] is None
 
     def test_list_sources(self):
         kb = self.MockKB()
@@ -670,13 +684,19 @@ class TestToolResultSummary:
     """Test the human-readable tool result summary for SSE events."""
 
     def test_search_docs_with_results(self):
-        # search_docs results are separated by double newlines
-        result = "chunk1\n\nchunk2\n\nchunk3"
+        # Each result starts with a numbered header line; blank lines inside a
+        # snippet must not count as extra results.
+        result = (
+            "[1] A — s:a.md\ndoc_id: s:a.md | chunk: s:a.md#chunk0 | score: 1.00\npara\n\npara\n\n"
+            "[2] B — s:b.md\ndoc_id: s:b.md | chunk: s:b.md#chunk0 | score: 0.50\ntext\n\n"
+            "[3] C — s:c.md\ndoc_id: s:c.md | chunk: s:c.md#chunk0 | score: 0.10\ntext"
+        )
         summary = _tool_result_summary("search_docs", result)
         assert "3 results found" in summary
 
     def test_search_docs_single_result(self):
-        summary = _tool_result_summary("search_docs", "one result only")
+        result = "[1] A — s:a.md\ndoc_id: s:a.md | chunk: s:a.md#chunk0 | score: 1.00\none\n\ntwo"
+        summary = _tool_result_summary("search_docs", result)
         assert "1 result found" in summary
 
     def test_search_docs_no_results(self):

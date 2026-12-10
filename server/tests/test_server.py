@@ -18,6 +18,7 @@ import docserver.server as server_module
 from docserver.config import Config, RepoSource
 from docserver.knowledge_base import SearchOutcome, SearchTimings
 from docserver.server import _check_port
+from docserver.tools import CHAT_CAPS, MCP_CAPS, _process_memory_mb
 
 
 @pytest.fixture
@@ -207,7 +208,7 @@ class TestSearchTelemetryLog:
     def test_search_log_line_has_stage_fields(self, app, caplog) -> None:
         from docserver.logging_config import JSONFormatter
 
-        with caplog.at_level(logging.INFO, logger="docserver.server"):
+        with caplog.at_level(logging.INFO, logger="docserver"):
             _call_tool(app, "search_docs", query="what port does the web server use")
 
         records = _search_records(caplog, "search")
@@ -240,7 +241,7 @@ class TestSearchTelemetryLog:
 
     def test_chat_search_tool_logs_search_event(self, app, caplog) -> None:
         kb = server_module._get_kb()
-        with caplog.at_level(logging.INFO, logger="docserver.server"):
+        with caplog.at_level(logging.INFO, logger="docserver"):
             server_module._execute_chat_tool(kb, "search_docs", {"query": "port"})
 
         records = _search_records(caplog, "search")
@@ -252,16 +253,16 @@ class TestProcessMemory:
     def test_reads_rss_and_swap_from_proc_status(self, tmp_path) -> None:
         status = tmp_path / "status"
         status.write_text("Name:\tpython\nVmRSS:\t  524288 kB\nVmSwap:\t    2048 kB\n")
-        assert server_module._process_memory_mb(status) == (512.0, 2.0)
+        assert _process_memory_mb(status) == (512.0, 2.0)
 
     def test_missing_status_file_gives_none(self, tmp_path) -> None:
-        assert server_module._process_memory_mb(tmp_path / "absent") == (None, None)
+        assert _process_memory_mb(tmp_path / "absent") == (None, None)
 
     def test_unreadable_status_gives_none(self, tmp_path) -> None:
         """Any read error, not only OSError, leaves the search line intact."""
         status = tmp_path / "status"
         status.write_bytes(b"VmRSS:\t\xff\xfe kB\n")
-        assert server_module._process_memory_mb(status) == (None, None)
+        assert _process_memory_mb(status) == (None, None)
 
 
 class TestQueryDocs:
@@ -299,8 +300,81 @@ class TestGetDocument:
         assert "8080" in parsed["content"]
 
     def test_not_found(self, app):
-        result = _call_tool(app, "get_document", doc_id="nope:nope.md")
-        assert "not found" in result.lower()
+        with pytest.raises(ToolError, match=r"Document 'nope:nope\.md' not found"):
+            _call_tool(app, "get_document", doc_id="nope:nope.md")
+
+    def test_parent_content_reassembled_from_chunks(self, app):
+        """The seeded parent row has empty content; get_document returns its chunks' text."""
+        parsed = json.loads(_call_tool(app, "get_document", doc_id="docs:setup.md"))
+        assert "8080" in parsed["content"]
+        assert "port 22" in parsed["content"]
+        assert parsed["total_chars"] == len(parsed["content"])
+        assert parsed["next_offset"] is None
+
+    def test_paging_arguments(self, app):
+        parsed = json.loads(
+            _call_tool(app, "get_document", doc_id="docs:setup.md", offset=4, max_chars=10)
+        )
+        assert parsed["offset"] == 4
+        assert parsed["returned_chars"] == 10
+        assert parsed["next_offset"] == 14
+
+    def test_get_document_not_found_is_mcp_error(self, app):
+        """Over the MCP transport a missing document is an error result."""
+        call = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "get_document", "arguments": {"doc_id": "nope:nope.md"}},
+        }
+        with TestClient(app.streamable_http_app()) as client:
+            response = client.post(
+                "/mcp",
+                json=call,
+                headers={"Accept": "application/json, text/event-stream"},
+            )
+        assert response.status_code == 200
+        data = [
+            line[len("data: ") :]
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        result = json.loads(data[-1])["result"]
+        assert result["isError"] is True
+        assert "not found" in result["content"][0]["text"]
+
+
+class TestSharedImplementation:
+    def test_chat_and_mcp_share_impl(self, app):
+        """The chat agent and the MCP tool call the same functions, with their own caps."""
+        kb = server_module._get_kb()
+        with patch("docserver.tools.run_get_document", return_value="shared") as run:
+            chat = server_module._execute_chat_tool(
+                kb, "get_document", {"doc_id": "docs:setup.md", "offset": 7}
+            )
+            mcp = _call_tool(app, "get_document", doc_id="docs:setup.md")
+        assert chat == mcp == "shared"
+        assert run.call_args_list[0].args[1] is CHAT_CAPS
+        assert run.call_args_list[0].kwargs["offset"] == 7
+        assert run.call_args_list[1].args[1] is MCP_CAPS
+
+    @pytest.mark.parametrize(
+        ("tool", "chat_input", "mcp_args"),
+        [
+            ("run_search_docs", {"query": "port"}, {"query": "port"}),
+            ("run_query_docs", {"source": "docs"}, {"source": "docs"}),
+            ("run_list_sources", {}, {}),
+            ("run_get_bookmarks", {}, {}),
+        ],
+    )
+    def test_every_tool_is_shared(self, app, tool, chat_input, mcp_args):
+        kb = server_module._get_kb()
+        name = tool.removeprefix("run_")
+        with patch(f"docserver.tools.{tool}", return_value="shared") as run:
+            chat = server_module._execute_chat_tool(kb, name, chat_input)
+            mcp = _call_tool(app, name, **mcp_args)
+        assert chat == mcp == "shared"
+        assert run.call_count == 2
 
 
 class TestListSources:

@@ -160,6 +160,13 @@ class TestThreadSafety:
         assert errors == []
         assert fake_ort.sessions_built == 1
 
+    def test_concurrent_load_builds_one_session(self, tmp_path: Path) -> None:
+        """_load() alone, outside the inference slot: the load lock must hold."""
+        model, fake_ort = _fake_reranker(tmp_path, _Concurrency(hold_s=0.0))
+        errors = _run_in_threads(4, model._load)
+        assert errors == []
+        assert fake_ort.sessions_built == 1
+
     def test_inference_runs_one_at_a_time_across_models(self, tmp_path: Path) -> None:
         """Embedding and rerank inference share one slot: at most one ONNX
         forward pass at a time in the process, to protect the memory limit."""

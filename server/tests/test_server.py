@@ -452,6 +452,34 @@ class TestToolCallEvent:
         assert isinstance(rec.duration_ms, int)
         assert rec.error_type is None
 
+    async def test_mcp_tool_call_event_on_cancel(self, app, caplog):
+        """A client that drops a slow call cancels the handler; the event must
+        say the call did not succeed."""
+        kb = server_module._get_kb()
+        entered = threading.Event()
+
+        def slow_search(*_args, **_kwargs):
+            entered.set()
+            time.sleep(0.5)
+            return SearchOutcome(results=[], timings=SearchTimings())
+
+        tool = app._tool_manager.get_tool("search_docs")
+        with (
+            caplog.at_level(logging.INFO, logger="docserver.server"),
+            patch.object(kb, "search_detailed", side_effect=slow_search),
+        ):
+            task = asyncio.create_task(tool.run({"query": "anything"}))
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0.6)  # let the worker thread finish its sleep
+        events = [r for r in caplog.records if getattr(r, "event", None) == "mcp_tool_call"]
+        assert len(events) == 1
+        assert events[0].ok is False
+        assert events[0].error_type == "CancelledError"
+
     def test_mcp_tool_call_event_on_failure(self, app_with_source, caplog):
         with (
             caplog.at_level(logging.INFO, logger="docserver.server"),

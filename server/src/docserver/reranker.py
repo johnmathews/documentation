@@ -317,23 +317,23 @@ def rerank_detailed(
     query: str,
     candidates: list[SearchResult],
     top_k: int = 10,
-) -> tuple[list[SearchResult], bool]:
-    """Rerank L1 candidates; return ``(top_k results, reranked_ok)``.
+) -> tuple[list[SearchResult], str | None]:
+    """Rerank L1 candidates; return ``(top_k results, error)``.
 
     Replaces the candidates' ``score`` field with the cross-encoder logit
-    (higher = more relevant). On any failure (model load error, ONNX
-    inference error, tokenizer error), logs at ERROR and returns
-    ``(candidates[:top_k], False)`` so the caller still gets a usable list
-    and can report the stage as degraded.
+    (higher = more relevant); ``error`` is None. On any failure (model load
+    error, ONNX inference error, tokenizer error), logs at ERROR and returns
+    ``(candidates[:top_k], "<ExceptionType>: <message>")`` so the caller
+    still gets a usable list and can report the stage as degraded.
     """
     try:
-        return get_reranker()._rerank(query, candidates, top_k), True
-    except Exception:
+        return get_reranker()._rerank(query, candidates, top_k), None
+    except Exception as exc:
         logger.exception(
             "Reranker failed; returning L1 results unchanged.",
             extra={"event": "reranker_failed"},
         )
-        return candidates[:top_k], False
+        return candidates[:top_k], f"{type(exc).__name__}: {exc}"[:300]
 
 
 def rerank(
@@ -343,6 +343,6 @@ def rerank(
 ) -> list[SearchResult]:
     """Rerank L1 candidates with the cross-encoder; return top ``top_k``.
 
-    See :func:`rerank_detailed`; this drops the success flag.
+    See :func:`rerank_detailed`; this drops the error.
     """
     return rerank_detailed(query, candidates, top_k)[0]

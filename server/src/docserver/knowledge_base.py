@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -85,12 +86,19 @@ class SearchOutcome[T]:
 
     ``degraded`` names the stages that failed and were skipped (``embed``,
     ``dense``, ``bm25``, ``rerank``); the results are then built from the
-    stages that worked.
+    stages that worked. ``errors`` maps each of those stages to
+    ``"<ExceptionType>: <message>"``.
     """
 
     results: list[T]
     timings: SearchTimings
     degraded: list[str] = field(default_factory=list)
+    errors: dict[str, str] = field(default_factory=dict)
+
+
+def _stage_error(exc: BaseException) -> str:
+    """One line naming a failed stage's exception, for ``SearchOutcome.errors``."""
+    return f"{type(exc).__name__}: {exc}"[:300]
 
 
 def _ms_since(start: float) -> float:
@@ -103,6 +111,16 @@ def parent_doc_id(chunk_id: str) -> str:
     A parent ID is returned unchanged.
     """
     return chunk_id.split("#chunk")[0] if "#chunk" in chunk_id else chunk_id
+
+
+class SearchHealth(TypedDict):
+    searches: int
+    degraded_searches: int
+    last_search_at: str | None
+    last_search_degraded: bool
+    last_degraded_at: str | None
+    last_degraded_stages: list[str]
+    last_errors: dict[str, str]
 
 
 class SourceSummary(TypedDict):
@@ -259,6 +277,10 @@ QUERY_ORDERS: dict[str, str] = {
 }
 
 
+# Chroma records read per page when reconciling chunk types with SQLite.
+_CHROMA_RECONCILE_PAGE = 500
+
+
 def _escape_like(text: str) -> str:
     """Escape LIKE's wildcards so *text* matches itself (with ESCAPE '\\')."""
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -312,6 +334,16 @@ class KnowledgeBase:
 
         self._db_path = os.path.join(data_dir, "documents.db")
         self._init_sqlite()
+        self._search_health_lock = threading.Lock()
+        self._search_health: SearchHealth = {
+            "searches": 0,
+            "degraded_searches": 0,
+            "last_search_at": None,
+            "last_search_degraded": False,
+            "last_degraded_at": None,
+            "last_degraded_stages": [],
+            "last_errors": {},
+        }
         logger.info("SQLite initialized at %s", self._db_path, extra={"event": "kb_init"})
 
         self._embedding_fn = OnnxEmbeddingFunction()
@@ -653,6 +685,7 @@ class KnowledgeBase:
         exclude_types: list[str] | None = None,
         timings: SearchTimings | None = None,
         degraded: list[str] | None = None,
+        errors: dict[str, str] | None = None,
     ) -> list[SearchResult]:
         """Dense leg of L1: ChromaDB cosine over chunk embeddings.
 
@@ -662,10 +695,12 @@ class KnowledgeBase:
         The query is embedded here and passed as ``query_embeddings``, so the
         embedding and the Chroma lookup are timed apart (``embed_ms``,
         ``dense_ms`` in *timings*). A failure in either is logged, named in
-        *degraded* (``embed`` or ``dense``) and gives an empty leg.
+        *degraded* (``embed`` or ``dense``) with its error in *errors*, and
+        gives an empty leg.
         """
         timings = timings if timings is not None else SearchTimings()
         degraded = degraded if degraded is not None else []
+        errors = errors if errors is not None else {}
         clauses: list[Where] = []
         if source_filter:
             clauses.append({"source": source_filter})
@@ -684,13 +719,14 @@ class KnowledgeBase:
         started = time.perf_counter()
         try:
             query_embeddings = self._embedding_fn([query])
-        except Exception:
+        except Exception as exc:
             timings.embed_ms = _ms_since(started)
             logger.exception(
                 "Query embedding failed; the dense leg returns no results.",
                 extra={"event": "embed_failed"},
             )
             degraded.append("embed")
+            errors["embed"] = _stage_error(exc)
             return []
         timings.embed_ms = _ms_since(started)
 
@@ -702,13 +738,14 @@ class KnowledgeBase:
                 where=where,
                 include=["documents", "metadatas", "distances"],
             )
-        except Exception:
+        except Exception as exc:
             timings.dense_ms = _ms_since(started)
             logger.exception(
                 "ChromaDB search failed; returning empty results.",
                 extra={"event": "dense_search_failed"},
             )
             degraded.append("dense")
+            errors["dense"] = _stage_error(exc)
             return []
         timings.dense_ms = _ms_since(started)
 
@@ -741,6 +778,7 @@ class KnowledgeBase:
         exclude_types: list[str] | None = None,
         timings: SearchTimings | None = None,
         degraded: list[str] | None = None,
+        errors: dict[str, str] | None = None,
     ) -> list[SearchResult]:
         """Lexical leg of L1: SQLite FTS5 BM25 over chunk content + title.
 
@@ -755,10 +793,11 @@ class KnowledgeBase:
         the JOIN.
 
         Time spent goes to ``bm25_ms`` in *timings*; a query error is logged
-        and named in *degraded* as ``bm25``.
+        and named in *degraded* as ``bm25``, with its error in *errors*.
         """
         timings = timings if timings is not None else SearchTimings()
         degraded = degraded if degraded is not None else []
+        errors = errors if errors is not None else {}
         match_expr = _sanitize_fts_query(query)
         if match_expr == '""':
             return []
@@ -791,7 +830,7 @@ class KnowledgeBase:
         try:
             with self._connect() as conn:
                 rows = cast("list[sqlite3.Row]", conn.execute(sql, params).fetchall())
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
             # Defensive: an unexpected FTS5 syntax error. Should not happen
             # after _sanitize_fts_query but fail safe rather than 500ing.
             timings.bm25_ms = _ms_since(started)
@@ -800,6 +839,7 @@ class KnowledgeBase:
                 extra={"event": "bm25_search_failed", "query": query},
             )
             degraded.append("bm25")
+            errors["bm25"] = _stage_error(exc)
             return []
         timings.bm25_ms = _ms_since(started)
 
@@ -852,6 +892,7 @@ class KnowledgeBase:
         exclude_types: list[str] | None,
         timings: SearchTimings,
         degraded: list[str],
+        errors: dict[str, str] | None = None,
     ) -> list[SearchResult]:
         """L1: both legs, fused with RRF; the top ``_L1_OUTPUT_SIZE`` chunks.
 
@@ -866,6 +907,7 @@ class KnowledgeBase:
             exclude_types=exclude_types,
             timings=timings,
             degraded=degraded,
+            errors=errors,
         )
         bm25 = self._bm25_search_chunks(
             query,
@@ -874,6 +916,7 @@ class KnowledgeBase:
             exclude_types=exclude_types,
             timings=timings,
             degraded=degraded,
+            errors=errors,
         )
         if exclude_types and dense:
             dense = self._drop_excluded_by_sqlite_type(dense, exclude_types)
@@ -929,17 +972,48 @@ class KnowledgeBase:
         top_k: int,
         timings: SearchTimings,
         degraded: list[str],
+        errors: dict[str, str],
     ) -> list[SearchResult]:
         """L2: rerank *l1_top*, recording ``rerank_ms`` and ``rerank_cold``."""
         if not l1_top:
             return []
         timings.rerank_cold = not reranker_is_loaded()
         started = time.perf_counter()
-        results, ok = rerank_detailed(query, l1_top, top_k=top_k)
+        results, error = rerank_detailed(query, l1_top, top_k=top_k)
         timings.rerank_ms = _ms_since(started)
-        if not ok:
+        if error is not None:
             degraded.append("rerank")
+            errors["rerank"] = error
         return results
+
+    def _record_search(self, degraded: list[str], errors: dict[str, str]) -> None:
+        """Count one finished search in :meth:`search_health`."""
+        now = _now_iso()
+        with self._search_health_lock:
+            health = self._search_health
+            health["searches"] += 1
+            health["last_search_at"] = now
+            health["last_search_degraded"] = bool(degraded)
+            if degraded:
+                health["degraded_searches"] += 1
+                health["last_degraded_at"] = now
+                health["last_degraded_stages"] = list(degraded)
+                health["last_errors"] = dict(errors)
+
+    def search_health(self) -> SearchHealth:
+        """Counters and the last degradation since this process started.
+
+        ``last_search_degraded`` describes the most recent search; the
+        ``last_degraded_*`` fields keep the most recent degraded one, so they
+        outlive a later healthy search. Returns a copy.
+        """
+        with self._search_health_lock:
+            health = self._search_health
+            return {
+                **health,
+                "last_degraded_stages": list(health["last_degraded_stages"]),
+                "last_errors": dict(health["last_errors"]),
+            }
 
     def search(
         self,
@@ -970,10 +1044,14 @@ class KnowledgeBase:
         started = time.perf_counter()
         timings = SearchTimings()
         degraded: list[str] = []
-        l1_top = self._l1_candidates(query, source_filter, exclude_types, timings, degraded)
-        results = self._rerank_stage(query, l1_top, n_results, timings, degraded)
+        errors: dict[str, str] = {}
+        l1_top = self._l1_candidates(
+            query, source_filter, exclude_types, timings, degraded, errors
+        )
+        results = self._rerank_stage(query, l1_top, n_results, timings, degraded, errors)
         timings.total_ms = _ms_since(started)
-        return SearchOutcome(results, timings, degraded)
+        self._record_search(degraded, errors)
+        return SearchOutcome(results, timings, degraded, errors)
 
     def query_documents(
         self,
@@ -1321,8 +1399,11 @@ class KnowledgeBase:
         started = time.perf_counter()
         timings = SearchTimings()
         degraded: list[str] = []
-        l1_top = self._l1_candidates(query, source_filter, exclude_types, timings, degraded)
-        reranked = self._rerank_stage(query, l1_top, len(l1_top), timings, degraded)
+        errors: dict[str, str] = {}
+        l1_top = self._l1_candidates(
+            query, source_filter, exclude_types, timings, degraded, errors
+        )
+        reranked = self._rerank_stage(query, l1_top, len(l1_top), timings, degraded, errors)
 
         parents = self._get_parent_metadata({parent_doc_id(c["doc_id"]) for c in reranked})
         excluded = set(exclude_types or ())
@@ -1358,7 +1439,8 @@ class KnowledgeBase:
                 break
 
         timings.total_ms = _ms_since(started)
-        return SearchOutcome(parent_docs, timings, degraded)
+        self._record_search(degraded, errors)
+        return SearchOutcome(parent_docs, timings, degraded, errors)
 
     def _get_parent_metadata(self, parent_ids: set[str]) -> dict[str, dict[str, _Scalar]]:
         """Return search-result metadata for *parent_ids*, keyed by doc_id.
@@ -1443,6 +1525,9 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
 
     _DOC_TYPES_HASH_KEY: ClassVar[str] = "doc_types_hash"
+    # Set to "1" when a type change reached SQLite but not Chroma; the next
+    # backfill then reconciles every chunk's Chroma type against SQLite.
+    _DOC_TYPES_DIRTY_KEY: ClassVar[str] = "doc_types_chroma_dirty"
 
     # Bump this whenever ``_DEFAULT_GLOBAL_RULES`` in ``config.py`` changes so
     # existing deployments reclassify on the next startup. The cache key in the
@@ -1476,19 +1561,24 @@ class KnowledgeBase:
         """
         return f"{cls._DOC_TYPES_DEFAULTS_VERSION}:{cls._hash_file(path)}"
 
-    def _read_doc_types_hash(self) -> str | None:
+    def _read_meta(self, key: str) -> str | None:
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT value FROM meta WHERE key = ?", (self._DOC_TYPES_HASH_KEY,)
-            ).fetchone()
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return None if row is None else str(row["value"])
 
-    def _write_doc_types_hash(self, value: str) -> None:
+    def _write_meta(self, key: str, value: str) -> None:
         with self._connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                (self._DOC_TYPES_HASH_KEY, value),
-            )
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+
+    def _delete_meta(self, key: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+    def _read_doc_types_hash(self) -> str | None:
+        return self._read_meta(self._DOC_TYPES_HASH_KEY)
+
+    def _write_doc_types_hash(self, value: str) -> None:
+        self._write_meta(self._DOC_TYPES_HASH_KEY, value)
 
     def backfill_types_if_needed(
         self,
@@ -1509,12 +1599,20 @@ class KnowledgeBase:
         proportional to actual change. ChromaDB chunk metadata is kept in sync
         so the dense leg's type filter sees the same values as the BM25 leg.
 
-        Returns the number of SQLite rows whose type changed. Always stores
-        the new key, so subsequent calls with the same config short-circuit.
+        If the Chroma update fails, the new key is not stored and
+        ``doc_types_chroma_dirty`` is set in ``meta``. The next call then runs
+        again even with an unchanged config, and reconciles every chunk's
+        Chroma type against SQLite (:meth:`_reconcile_chroma_types`), since
+        SQLite already holds the new types and so yields no updates of its own.
+
+        Returns the number of SQLite rows whose type changed. Once Chroma
+        agrees, stores the new key, so later calls with the same config
+        short-circuit.
         """
         new_hash = self._doc_types_cache_key(config_path)
         stored_hash = self._read_doc_types_hash()
-        if stored_hash == new_hash:
+        dirty = self._read_meta(self._DOC_TYPES_DIRTY_KEY) == "1"
+        if stored_hash == new_hash and not dirty:
             logger.debug(
                 "doc_types hash unchanged (%s); skipping backfill",
                 new_hash or "<missing config>",
@@ -1523,10 +1621,11 @@ class KnowledgeBase:
             return 0
 
         logger.info(
-            "doc_types config changed (stored=%s, current=%s); reclassifying all docs",
+            "doc_types backfill (stored=%s, current=%s, chroma_dirty=%s); reclassifying all docs",
             stored_hash or "<unset>",
             new_hash or "<missing config>",
-            extra={"event": "doc_types_backfill_start"},
+            dirty,
+            extra={"event": "doc_types_backfill_start", "chroma_dirty": dirty},
         )
 
         rows = self._fetchall("SELECT doc_id, source, file_path, type FROM documents")
@@ -1553,10 +1652,18 @@ class KnowledgeBase:
                     sqlite_updates,
                 )
 
-            if chroma_updates:
-                self._sync_chroma_types(chroma_updates)
-
-        self._write_doc_types_hash(new_hash)
+        chroma_ok = self._sync_chroma_types(chroma_updates) if chroma_updates else True
+        if chroma_ok and dirty:
+            chroma_ok = self._reconcile_chroma_types()
+        if chroma_ok:
+            self._write_doc_types_hash(new_hash)
+            self._delete_meta(self._DOC_TYPES_DIRTY_KEY)
+        else:
+            self._write_meta(self._DOC_TYPES_DIRTY_KEY, "1")
+            logger.warning(
+                "doc_types: Chroma metadata is behind SQLite; the next start reconciles it.",
+                extra={"event": "doc_types_chroma_dirty"},
+            )
 
         logger.info(
             "doc_types backfill complete: %d row(s) updated",
@@ -1568,38 +1675,91 @@ class KnowledgeBase:
         )
         return len(sqlite_updates)
 
-    def _sync_chroma_types(self, updates: dict[str, str]) -> None:
+    def _sync_chroma_types(self, updates: dict[str, str]) -> bool:
         """Update Chroma metadata for chunks whose type changed.
 
         Preserves all other metadata keys (source, file_path, title, etc.) by
         reading the existing record first, then overwriting only ``type``.
-        ChromaDB silently no-ops for ids it doesn't recognise.
+        ChromaDB silently no-ops for ids it doesn't recognise. Returns False,
+        after logging, when Chroma fails.
         """
         ids = list(updates.keys())
         try:
             existing = self._collection.get(ids=ids, include=["metadatas"])
-        except Exception:
-            logger.exception(
-                "ChromaDB get() failed during doc_types backfill; "
-                "SQLite types updated but Chroma metadata may drift.",
-                extra={"event": "doc_types_chroma_sync_failed"},
-            )
-            return
-
-        existing_ids = list(existing.get("ids") or [])
-        existing_metas = list(existing.get("metadatas") or [])
-        new_metas: list[dict[str, _Scalar]] = []
-        for doc_id, meta in zip(existing_ids, existing_metas, strict=False):
-            meta_dict = dict(meta) if meta else {}
-            meta_dict["type"] = updates[doc_id]
-            new_metas.append(cast("dict[str, _Scalar]", meta_dict))
-
-        if new_metas:
-            with contextlib.suppress(Exception):
+            existing_ids = list(existing.get("ids") or [])
+            existing_metas = list(existing.get("metadatas") or [])
+            new_metas: list[dict[str, _Scalar]] = []
+            for doc_id, meta in zip(existing_ids, existing_metas, strict=False):
+                meta_dict = dict(meta) if meta else {}
+                meta_dict["type"] = updates[doc_id]
+                new_metas.append(cast("dict[str, _Scalar]", meta_dict))
+            if new_metas:
                 self._collection.update(
                     ids=existing_ids,
                     metadatas=cast("list[Metadata]", new_metas),
                 )
+        except Exception:
+            logger.exception(
+                "ChromaDB type sync failed during doc_types backfill; "
+                "SQLite types updated but Chroma metadata is behind.",
+                extra={"event": "doc_types_chroma_sync_failed"},
+            )
+            return False
+        return True
+
+    def _reconcile_chroma_types(self) -> bool:
+        """Set every Chroma chunk's ``type`` to its SQLite value.
+
+        Pages through the collection ``_CHROMA_RECONCILE_PAGE`` records at a
+        time and updates only the records that differ. Returns False, after
+        logging, when Chroma fails.
+        """
+        offset = 0
+        fixed = 0
+        try:
+            while True:
+                page = self._collection.get(
+                    include=["metadatas"], limit=_CHROMA_RECONCILE_PAGE, offset=offset
+                )
+                ids = list(page.get("ids") or [])
+                if not ids:
+                    break
+                metas = list(page.get("metadatas") or [])
+                rows = self._fetchall(
+                    "SELECT doc_id, type FROM documents WHERE doc_id IN "
+                    + f"({','.join('?' * len(ids))})",
+                    tuple(ids),
+                )
+                wanted = {str(r["doc_id"]): str(r["type"] or "") for r in rows}
+                fix_ids: list[str] = []
+                fix_metas: list[dict[str, _Scalar]] = []
+                for doc_id, meta in zip(ids, metas, strict=False):
+                    want = wanted.get(doc_id)
+                    meta_dict = dict(meta) if meta else {}
+                    if want and meta_dict.get("type") != want:
+                        meta_dict["type"] = want
+                        fix_ids.append(doc_id)
+                        fix_metas.append(cast("dict[str, _Scalar]", meta_dict))
+                if fix_ids:
+                    self._collection.update(
+                        ids=fix_ids, metadatas=cast("list[Metadata]", fix_metas)
+                    )
+                    fixed += len(fix_ids)
+                if len(ids) < _CHROMA_RECONCILE_PAGE:
+                    break
+                offset += len(ids)
+        except Exception:
+            logger.exception(
+                "ChromaDB type reconcile failed; it runs again on the next start.",
+                extra={"event": "doc_types_chroma_reconcile_failed"},
+            )
+            return False
+        logger.info(
+            "doc_types: reconciled Chroma types with SQLite (%d fixed)",
+            fixed,
+            extra={"event": "doc_types_chroma_reconciled", "fixed": fixed},
+        )
+        return True
 
     # ------------------------------------------------------------------
     # Source status tracking

@@ -5,7 +5,12 @@ const { env, logger } = vi.hoisted(() => ({
 	env: {} as Record<string, string | undefined>,
 	logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock("$env/dynamic/private", () => ({ env }));
+// A getter so each test can change API_URL after the module is imported.
+vi.mock("$app/env/private", () => ({
+	get API_URL() {
+		return env.API_URL;
+	},
+}));
 vi.mock("$lib/server/logger", () => ({ logger }));
 
 import { getApiBase, proxyDelete, proxyGet, proxyGetRaw, proxyPost } from "$lib/server/api";

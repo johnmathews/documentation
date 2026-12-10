@@ -272,3 +272,7 @@ The UI connects to the backend via the internal Docker network using `http://doc
 | `API_URL`           | UI container | Backend URL (default: `http://localhost:8080`) |
 | `ANTHROPIC_API_KEY` | MCP server   | Required for the chat endpoint                 |
 | `PORT`              | UI container | Server port (default: `3000`)                  |
+
+SvelteKit 3 hands the app code only the variables declared in `src/env.ts`, imported from `$app/env/private`. An
+undeclared variable reads as `undefined` with no error, so add one line there for each new UI variable. `PORT` is read
+by adapter-node itself and needs no declaration.

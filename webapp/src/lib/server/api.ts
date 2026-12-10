@@ -1,10 +1,10 @@
-import { env } from "$env/dynamic/private";
+import { API_URL } from "$app/env/private";
 import { logger } from "$lib/server/logger";
 
 const SLOW_UPSTREAM_MS = 1000;
 
 export function getApiBase(): string {
- return env.API_URL || "http://localhost:8080";
+ return API_URL || "http://localhost:8080";
 }
 
 function logUpstream(method: string, path: string, status: number, duration_ms: number): void {

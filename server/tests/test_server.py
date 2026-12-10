@@ -26,6 +26,7 @@ from docserver.tools import CHAT_CAPS, MCP_CAPS, _process_memory_mb
 def app(tmp_path):
     """Initialize the server with a temp data dir and seed some test data."""
     config = Config(
+        access_mode="off",
         sources=[],
         data_dir=str(tmp_path / "data"),
         poll_interval_seconds=9999,
@@ -128,6 +129,7 @@ def app_with_source(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     config = Config(
+        access_mode="off",
         sources=[RepoSource(name="x", path=str(repo))],
         data_dir=str(tmp_path / "data"),
         poll_interval_seconds=9999,
@@ -1161,6 +1163,7 @@ class TestFilesEndpoint:
         pdf_file.write_bytes(pdf_content)
 
         config = Config(
+            access_mode="off",
             sources=[RepoSource(name="my-docs", path=str(source_dir))],
             data_dir=str(tmp_path / "data"),
             poll_interval_seconds=9999,
@@ -1194,6 +1197,7 @@ class TestFilesEndpoint:
     def test_not_found_doc(self, tmp_path: Path) -> None:
         """GET /api/files/{doc_id} should return 404 for unknown doc_id."""
         config = Config(
+            access_mode="off",
             sources=[],
             data_dir=str(tmp_path / "data"),
             poll_interval_seconds=9999,
@@ -1215,6 +1219,7 @@ class TestFilesEndpoint:
         source_dir.mkdir()
 
         config = Config(
+            access_mode="off",
             sources=[RepoSource(name="docs", path=str(source_dir))],
             data_dir=str(tmp_path / "data"),
             poll_interval_seconds=9999,
@@ -1491,6 +1496,7 @@ class TestSourcesTreeEndpoints:
         source_dir = tmp_path / source_name
         source_dir.mkdir()
         config = Config(
+            access_mode="off",
             sources=[RepoSource(name=source_name, path=str(source_dir))],
             data_dir=str(tmp_path / "data"),
             poll_interval_seconds=9999,
@@ -1577,6 +1583,7 @@ class TestSourcesTreeEndpoints:
         source_b = tmp_path / "b"
         source_b.mkdir()
         config = Config(
+            access_mode="off",
             sources=[
                 RepoSource(name="a", path=str(source_a)),
                 RepoSource(name="b", path=str(source_b)),
@@ -1617,6 +1624,7 @@ class TestSourcesTreeEndpoints:
 
     def test_bulk_tree_empty_when_no_sources(self, tmp_path: Path) -> None:
         config = Config(
+            access_mode="off",
             sources=[],
             data_dir=str(tmp_path / "data"),
             poll_interval_seconds=9999,
@@ -1712,6 +1720,7 @@ class TestSourcesTreeEndpoints:
         source_b = tmp_path / "b"
         source_b.mkdir()
         config = Config(
+            access_mode="off",
             sources=[
                 RepoSource(name="a", path=str(source_a)),
                 RepoSource(name="b", path=str(source_b)),
@@ -1983,7 +1992,9 @@ def test_invalid_api_key_does_not_crash_startup(tmp_path, monkeypatch):
     fake_client.models.retrieve.side_effect = _auth_error()
     monkeypatch.setattr(server_module.anthropic, "Anthropic", lambda *a, **k: fake_client)
 
-    config = Config(sources=[], data_dir=str(tmp_path / "data"), poll_interval_seconds=9999)
+    config = Config(
+        access_mode="off", sources=[], data_dir=str(tmp_path / "data"), poll_interval_seconds=9999
+    )
     mcp = server_module.init_app(config)
     server_module._probe_chat_model("claude-x")  # as run_server() does
     try:

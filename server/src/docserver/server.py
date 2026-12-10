@@ -27,6 +27,7 @@ from mcp.types import ToolAnnotations
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from starlette.responses import FileResponse, JSONResponse
 
+from docserver.access import AccessMiddleware, AccessPolicy, access_from_request
 from docserver.bookmarks import BookmarkStore
 from docserver.config import Config, load_config, load_doc_types_config_and_path
 from docserver.conversations import ConversationStore
@@ -1035,6 +1036,16 @@ def create_mcp(config: Config) -> MCPServer:
         except Exception:
             logger.exception("Health check failed.")
             return JSONResponse({"status": "error"}, status_code=503)
+
+    # ---- Session endpoint -----------------------------------------------
+
+    @server.custom_route("/api/session", methods=["GET"])
+    async def session(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        """The caller's scope as ``AccessMiddleware`` decided it: ``private`` or ``public``.
+
+        The webapp reads it to hide write controls and show the demo banner.
+        """
+        return JSONResponse({"scope": access_from_request(request).scope.name})
 
     # ---- Rescan endpoint ------------------------------------------------
 
@@ -2052,11 +2063,21 @@ def build_app(mcp: MCPServer, config: Config | None = None) -> Starlette:
     accepts only loopback ``Host`` headers. Production binds ``0.0.0.0``.
 
     *config* defaults to the one :func:`init_app` loaded.
+
+    :class:`~docserver.access.AccessMiddleware` wraps every route, ``/mcp``
+    included: it decides each request's identity and scope once and logs an
+    ``access_decision``. It is added with ``add_middleware``, so the return
+    value stays the Starlette app (``app.routes`` lists every route). Building
+    the policy re-checks the access settings: ``log`` or ``enforce`` without a
+    team domain and an AUD raises ``ValueError`` here too.
     """
     cfg = config if config is not None else _config
     if cfg is None:
         raise RuntimeError("build_app() needs a config: call init_app() first or pass one")
-    return mcp.streamable_http_app(stateless_http=True, host=cfg.server_host)
+    policy = AccessPolicy.from_config(cfg)
+    app = mcp.streamable_http_app(stateless_http=True, host=cfg.server_host)
+    app.add_middleware(AccessMiddleware, policy=policy)
+    return app
 
 
 def _check_port(host: str, port: int) -> None:
@@ -2078,7 +2099,13 @@ def run_server() -> None:
     log_level = os.environ.get("DOCSERVER_LOG_LEVEL", "INFO")
     setup_logging(level=log_level, json_output=json_output)
 
-    mcp = init_app()
+    try:
+        loaded_config = load_config()
+    except ValueError as exc:
+        # The message names the setting and how to fix it; a traceback adds nothing.
+        logger.critical("Cannot start: %s", exc, extra={"event": "config_invalid"})
+        sys.exit(1)
+    mcp = init_app(loaded_config)
     assert _config is not None
     assert _ingester is not None
     assert _kb is not None
@@ -2157,7 +2184,17 @@ def run_server() -> None:
 
     app = build_app(mcp, cfg)
     try:
-        uvicorn.run(app, host=cfg.server_host, port=cfg.server_port, log_level="info")
+        # proxy_headers=False: the socket peer stays the real one. The access
+        # check trusts a loopback peer, and with proxy headers on uvicorn would
+        # take the client from X-Forwarded-For whenever the peer is listed in
+        # FORWARDED_ALLOW_IPS.
+        uvicorn.run(
+            app,
+            host=cfg.server_host,
+            port=cfg.server_port,
+            log_level="info",
+            proxy_headers=False,
+        )
     finally:
         supervisor.stop()
         ingester.stop()  # no-op if Ingester.start() was never called

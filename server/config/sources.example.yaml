@@ -13,6 +13,8 @@
 #                           in the entire repo, including README.md and any .md
 #                           files in subdirectories. Set this explicitly if you
 #                           only want to index specific directories.
+#   public     (optional) - true serves this source to anonymous (public
+#                           scope) requests too. Default: false (private).
 
 sources:
   # Example: index ALL markdown files in a local directory (default behavior).
@@ -47,3 +49,26 @@ poll_interval: 1800
 
 # Where to store the SQLite database and ChromaDB data
 data_dir: "/data"
+
+# Access (who gets private scope). Each key has an env var that wins over it:
+# DOCSERVER_ACCESS_MODE, DOCSERVER_ACCESS_TEAM_DOMAIN, DOCSERVER_ACCESS_AUDS
+# (comma-separated), DOCSERVER_SERVICE_TOKENS (name:sha256hex,...) and
+# DOCSERVER_PROXY_SECRET. Prefer the env vars for the two secrets-adjacent
+# keys, so they stay out of this file.
+#
+#   off     - everyone is private, nothing is checked (local development)
+#   log     - verify each request and log the scope it would get, but grant
+#             private (for a rollout: watch the logs before enforcing)
+#   enforce - (default) a request without a valid identity gets the read-only
+#             public scope
+#
+# log and enforce refuse to start without access_team_domain and at least one
+# entry in access_auds.
+# access_mode: "enforce"
+# access_team_domain: "myteam.cloudflareaccess.com"   # bare host, no https://
+# access_auds:                                         # Access application AUD tags
+#   - "<aud tag of the app in front of the webapp>"
+#   - "<aud tag of the app in front of /mcp>"
+# service_tokens:          # Authorization: Bearer <token> → private, logged as the name
+#   sre-agent: "<sha256 hex of the token>"   # printf %s "$TOKEN" | sha256sum
+# proxy_secret: "<shared with the webapp's DOCS_PROXY_SECRET>"

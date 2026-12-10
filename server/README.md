@@ -206,6 +206,21 @@ Notable fields:
 This endpoint is used by the Docker health check configured in `docker-compose.yml` and by the webapp's
 `depends_on: condition: service_healthy` gate. `docs/operations.md` → *Health Endpoint* lists every field.
 
+## Access and the session endpoint
+
+Every request, REST and `/mcp` alike, gets a scope from the first identity that checks out: a Cloudflare Access JWT
+in `Cf-Access-Jwt-Assertion` (RS256, exact `iss`, an allowed `aud`; a user's or a service token's), then an
+`Authorization: Bearer` token listed in `DOCSERVER_SERVICE_TOKENS`, then a loopback peer (`docker exec ... curl
+localhost` inside the container). Any of these is **private**; anything else is **public** (anonymous).
+`DOCSERVER_ACCESS_MODE` decides what that means (see the table below); each request logs one `access_decision`
+event with a label (`user`, `service`, the token's name, `loopback`, `anonymous`), never a token or an email.
+
+The loopback rule trusts the socket peer only (uvicorn runs with `proxy_headers=False`). Behind the webapp or
+cloudflared the peer is another container or host, so it is never loopback in production. In local dev everything is
+loopback, which is fine because local dev runs with `DOCSERVER_ACCESS_MODE=off`.
+
+`GET /api/session` returns `{"scope": "private"}` or `{"scope": "public"}` for the caller.
+
 ## Quick Start
 
 Run these from `server/` in [`johnmathews/documentation`](https://github.com/johnmathews/documentation).
@@ -345,6 +360,11 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_MAX_CONVERSATIONS`     | `1000`                 | Chat conversations kept; older ones are pruned.                                                    |
 | `DOCSERVER_MODEL_DIR`             | `/data/models/all-mpnet-base-v2` | Embedding model directory.                                                               |
 | `DOCSERVER_RERANKER_MODEL_DIR`    | `/data/models/ms-marco-MiniLM-L6-v2` | Reranker model directory.                                                            |
+| `DOCSERVER_ACCESS_MODE`           | `enforce`              | `off` (everyone private; local dev), `log` (verify and log each request's would-be scope, grant private), or `enforce` (a request without a valid identity gets the read-only public scope). `log` and `enforce` refuse to start without the two settings below. YAML `access_mode`. |
+| `DOCSERVER_ACCESS_TEAM_DOMAIN`    | unset                  | Cloudflare Access team domain, e.g. `myteam.cloudflareaccess.com` (bare host). Keys come from `https://<domain>/cdn-cgi/access/certs`. YAML `access_team_domain`. |
+| `DOCSERVER_ACCESS_AUDS`           | unset                  | Comma-separated Access application AUD tags a `Cf-Access-Jwt-Assertion` may carry. YAML `access_auds` (a list). |
+| `DOCSERVER_SERVICE_TOKENS`        | unset                  | LAN callers' bearer tokens, `name:sha256hex,...` (SHA-256 of the token, 64 hex characters). `Authorization: Bearer <token>` with a match is private, logged as `name`. YAML `service_tokens` (a name → hash map). |
+| `DOCSERVER_PROXY_SECRET`          | unset                  | Shared secret with the webapp. Only a request whose `X-Docs-Proxy-Secret` matches has its `X-Docs-Client-IP` trusted as the client IP (for rate limits); otherwise the socket peer is used. YAML `proxy_secret`. |
 
 See `docs/operations.md` for the full table, and *Ingestion limits* there for how the two timeouts behave.
 

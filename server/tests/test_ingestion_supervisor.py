@@ -600,6 +600,7 @@ def test_forced_stall_reported_in_health(tmp_path, monkeypatch):
         "PYTHONPATH", f"{tmp_path}{os.pathsep}{existing}" if existing else str(tmp_path)
     )
     config = Config(
+        access_mode="off",
         sources=[],
         data_dir=str(tmp_path / "data"),
         poll_interval_seconds=9999,

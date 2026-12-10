@@ -164,6 +164,7 @@ def _seed_doc(doc_id: str, title: str, chunk: str, doc_type: str) -> None:
 @pytest.fixture(scope="module")
 def client(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TestClient]:
     config = Config(
+        access_mode="off",
         sources=[RepoSource(name="docs", path="https://github.com/example/docs.git")],
         data_dir=str(tmp_path_factory.mktemp("contract") / "data"),
         poll_interval_seconds=9999,

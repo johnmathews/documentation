@@ -109,6 +109,11 @@ services:
       # in-process PersistentClient).
       - DOCSERVER_CHROMA_HOST=chroma
       - DOCSERVER_CHROMA_PORT=8000
+      # Who gets private scope. This compose file is for a local stack, so
+      # access checks are off unless you set the mode (and, for log or
+      # enforce, DOCSERVER_ACCESS_TEAM_DOMAIN and DOCSERVER_ACCESS_AUDS).
+      # The server's own default is enforce.
+      - DOCSERVER_ACCESS_MODE=${DOCSERVER_ACCESS_MODE:-off}
     logging:
       driver: json-file
       options:

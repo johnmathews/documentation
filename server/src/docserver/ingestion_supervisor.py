@@ -66,7 +66,9 @@ def _signal_worker(proc: subprocess.Popen[str], sig: int) -> None:
     try:
         leads_group = os.getpgid(proc.pid) == proc.pid
     except ProcessLookupError:
-        return  # already gone
+        # The worker is already reaped, but its children may still hold the
+        # group, which keeps the worker's PID as its ID.
+        leads_group = True
     try:
         if leads_group:
             os.killpg(proc.pid, sig)
@@ -74,7 +76,8 @@ def _signal_worker(proc: subprocess.Popen[str], sig: int) -> None:
             # Not spawned in its own session: signal the process alone rather
             # than the group it shares (with this server, for example).
             proc.send_signal(sig)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # No such group left, or (macOS) a group holding only zombies.
         pass
 
 
@@ -424,7 +427,9 @@ class IngesterSupervisor:
         last_output = [started]
         # Latest scan_progress phase. ``git clone`` and ``git fetch`` print
         # nothing, so the stall clock is paused while the phase is "syncing";
-        # the total timeout still applies.
+        # the total timeout still applies. The worker's silent discovery pass
+        # (hashing every file) also runs under "syncing": the phase changes
+        # only when it emits "discovery_done".
         phase: list[object] = [None]
         killed: list[IngestionTimeout] = []
 

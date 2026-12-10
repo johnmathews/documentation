@@ -724,3 +724,36 @@ def test_watchdog_kill_takes_worker_children(supervisor_factory, tmp_path):
         os.kill(child_pid, 9)
     assert not alive, "the worker's child outlived the watchdog kill"
     assert elapsed < 15, f"cycle took {elapsed:.0f}s: the read loop waited for the orphan"
+
+
+def test_stop_kills_worker_children(supervisor_factory, tmp_path):
+    """stop() (server shutdown) must also end the worker's git children."""
+    import threading
+
+    pid_file = tmp_path / "stop-child.pid"
+    body = f"""
+    import subprocess, sys, time
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    open({str(pid_file)!r}, "w").write(str(child.pid))
+    print("spawned", flush=True)
+    time.sleep(60)
+    """
+    sup = supervisor_factory(body, timeout=120.0, stall=0)
+    runner = threading.Thread(target=sup.run_subprocess_cycle, daemon=True)
+    runner.start()
+    deadline = time.time() + 10.0
+    while time.time() < deadline and not (pid_file.exists() and pid_file.read_text()):
+        time.sleep(0.05)
+    child_pid = int(pid_file.read_text())
+
+    sup.stop(terminate_timeout=2.0)
+
+    deadline = time.time() + 5.0
+    while time.time() < deadline and _pid_alive(child_pid):
+        time.sleep(0.1)
+    alive = _pid_alive(child_pid)
+    if alive:
+        os.kill(child_pid, 9)
+    runner.join(timeout=5.0)
+    assert not alive, "stop() left the worker's child running"
+    assert not runner.is_alive()

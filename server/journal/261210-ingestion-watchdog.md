@@ -20,7 +20,8 @@ for the full 600 s. A second gap turned up while planning: a timeout raised `Ing
   the stall limit. A stall logs `ingest_stalled`. With both limits at 0 no watchdog thread starts.
 - **Sync is exempt from the stall clock.** `git clone` and `git fetch` print nothing, so a large first clone would
   look stalled. The worker already reports `scan_progress` phase `syncing` before the git work and `discovery_done`
-  after it; the stall clock is paused while the last phase is `syncing`. The total timeout still applies.
+  after it; the stall clock is paused while the last phase is `syncing`. The total timeout still applies. The
+  discovery pass, which hashes every file without printing, also runs before `discovery_done`, so it is exempt too.
 - **Kills reach git children.** The worker runs in its own session (`start_new_session=True`), and every signal goes
   to its process group (`os.killpg`), in the watchdog and in `stop()`. Before this, a killed worker's `git` child
   kept running, kept writing into the clone directory, and held the stdout pipe open, so the supervisor's read loop
@@ -62,6 +63,8 @@ because the orphan held the pipe.
 - Round 2 adds `test_completed_cycle_killed_in_teardown_is_success`, `test_stall_clock_paused_while_syncing`,
   `test_stall_clock_resumes_after_syncing`, `test_total_timeout_applies_while_syncing`,
   `test_watchdog_kill_takes_worker_children`, `test_ingest_timeouts_reject_non_finite` and
-  `test_ingest_timeouts_empty_env_means_unset`.
-- The existing timeout, progress-clearing and stop tests pass unchanged. Full suite: 599 passed. `ruff check` and
+  `test_ingest_timeouts_empty_env_means_unset`. After the round-2 PASS, `test_stop_kills_worker_children` covers
+  `stop()` (it fails if `stop()` signals the worker alone), and `_signal_worker` tolerates `PermissionError` and a
+  reaped worker.
+- The existing timeout, progress-clearing and stop tests pass unchanged. Full suite: 600 passed. `ruff check` and
   `ruff format --check` are clean.

@@ -45,6 +45,10 @@ The server exposes seven tools at `/mcp` over streamable HTTP. The transport is 
 Chat and MCP share one implementation of each tool (`src/docserver/tools.py`); they differ only in how much each may
 return (`MCP_CAPS` here, the smaller `CHAT_CAPS` for the chat agent).
 
+Each tool carries a title and MCP annotations. The six read tools are `readOnlyHint=true`, `openWorldHint=false`.
+`reindex` is `readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=true`: it changes
+the index from the sources' git remotes and is safe to repeat.
+
 ### `search_docs` -- Hybrid search with reranking
 
 Find documentation relevant to a natural language question. Two-stage hybrid
@@ -72,18 +76,27 @@ match the tool returns `No matching documents found.`
 
 ### `query_docs` -- Structured metadata query
 
-Query parent-document metadata by source, path, title, or date range. Useful for questions like "list all docs in
-source Y" or "what was added after date Z". Returns a JSON list.
+Query parent-document metadata by source, path, title, date range or type. Useful for questions like "list all docs in
+source Y" or "what changed after date Z". Returns a JSON list.
 
-| Parameter            | Type  | Default | Description                                         |
-| -------------------- | ----- | ------- | --------------------------------------------------- |
-| `source`             | `str` | `""`    | Filter by source name.                              |
-| `file_path_contains` | `str` | `""`    | Filter by substring in file path.                   |
-| `title_contains`     | `str` | `""`    | Filter by substring in title.                       |
-| `created_after`      | `str` | `""`    | ISO date string, e.g. `"2024-01-01"`.               |
-| `created_before`     | `str` | `""`    | ISO date string.                                    |
-| `limit`              | `int` | `20`    | Maximum number of results, clamped to 1--100.       |
-| `exclude_types`      | `str` | `""`    | Comma-separated doc types to leave out.             |
+| Parameter            | Type  | Default     | Description                                                      |
+| -------------------- | ----- | ----------- | ---------------------------------------------------------------- |
+| `source`             | `str` | `""`        | Filter by source name.                                           |
+| `file_path_contains` | `str` | `""`        | Text the file path contains: literal (`_` and `%` are not wildcards), ASCII case-insensitive. |
+| `title_contains`     | `str` | `""`        | Text the title contains, matched the same way.                   |
+| `created_after`      | `str` | `""`        | ISO 8601 date or timestamp, e.g. `"2024-01-01"`.                 |
+| `created_before`     | `str` | `""`        | ISO 8601 date or timestamp.                                      |
+| `modified_after`     | `str` | `""`        | ISO 8601 date or timestamp.                                      |
+| `modified_before`    | `str` | `""`        | ISO 8601 date or timestamp.                                      |
+| `order_by`           | `str` | `"indexed"` | `indexed`, `modified` or `created` (newest first), or `path` (A-Z). |
+| `limit`              | `int` | `20`        | Maximum number of results, clamped to 1--100.                    |
+| `exclude_types`      | `str` | `""`        | Comma-separated doc types to leave out.                          |
+
+Date bounds compare as strings with the stored ISO timestamps. A bare date includes its whole day in `*_after` and
+excludes it in `*_before`, so `created_after="2026-12-01", created_before="2026-12-08"` is that week. A full timestamp
+bound is inclusive. A value that is not ISO 8601 (such as `"yesterday"`) and an unknown `order_by` are errors.
+`created_at` comes from git history; `modified_at` is the file's mtime in the server's clone, so it moves when a pull
+rewrites the file, not only when someone edits it.
 
 ### `get_document` -- Retrieve by ID, one page at a time
 

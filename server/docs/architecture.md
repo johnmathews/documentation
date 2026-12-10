@@ -306,12 +306,16 @@ source names) so that MCP clients can determine when these tools are relevant:
 | Tool               | Use Case                                                          |
 |--------------------|-------------------------------------------------------------------|
 | `search_docs`      | Natural language questions ("what ports does VM X use?")          |
-| `query_docs`       | Structured filters (source, path, title, date range, doc type)    |
+| `query_docs`       | Structured filters (source, path, title, created/modified range, doc type), sorted by `order_by` |
 | `get_document`     | Retrieve a document by ID, one page of text at a time             |
 | `list_sources`     | Show all sources with file/chunk counts and last indexed time     |
 | `ingestion_status` | Configured vs indexed sources, plus the running/last ingestion cycle |
 | `reindex`          | Start an ingestion cycle in the background; returns at once       |
 | `get_bookmarks`    | The user's bookmarked documents                                   |
+
+Each tool has a title and MCP annotations: the six read tools are read-only and
+closed-world; `reindex` is not read-only, not destructive, idempotent and
+open-world (`_read_tool` / `_reindex_tool` in `server.py`).
 
 Every MCP tool runs its body on a worker thread through `_run_tool`, which logs
 one `mcp_tool_call` event per call. The chat agent calls the same `tools.run_*`

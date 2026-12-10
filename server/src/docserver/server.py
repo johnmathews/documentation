@@ -7,6 +7,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import socket
 import sys
 import threading
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from starlette.requests import Request
+from docserver import tools
 from docserver.ingestion import Ingester
 from docserver.ingestion_supervisor import (
     IngesterSupervisor,
@@ -39,12 +41,11 @@ from docserver.ingestion_supervisor import (
 )
 from docserver.knowledge_base import (
     KnowledgeBase,
-    SearchOutcome,
     SourceStatus,
     SourceSummary,
-    parent_doc_id,
 )
 from docserver.logging_config import setup_logging
+from docserver.tools import CHAT_CAPS, MCP_CAPS
 
 # Scalar type alias matching knowledge_base.Scalar
 Scalar = str | int | float | bool | None
@@ -182,11 +183,19 @@ CHAT_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_document",
-        "description": "Retrieve a document by ID (format: 'source:path').",
+        "description": (
+            "Retrieve a document by ID (format: 'source:path'). Returns up to "
+            "6000 characters; when next_offset is set, call again with "
+            "offset=next_offset for the next part."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "doc_id": {"type": "string", "description": "Document ID."},
+                "offset": {
+                    "type": "integer",
+                    "description": "Character offset to start from (default 0).",
+                },
             },
             "required": ["doc_id"],
         },
@@ -286,75 +295,12 @@ def _safe_int(value: Any, *, default: int, lo: int, hi: int) -> int:  # pyright:
         return default
 
 
-_SEARCH_CONTENT_MAX = 300  # Max chars per search result chunk
-
-# The most results search_docs returns: the L1 output size, so asking for more
-# could never return more.
-_SEARCH_DOCS_MAX_RESULTS = 50
-
-_PROC_STATUS = Path("/proc/self/status")
-
-
-def _process_memory_mb(status_path: Path = _PROC_STATUS) -> tuple[float | None, float | None]:
-    """Return this process's resident and swapped memory in MB, as ``(rss, swap)``.
-
-    Read from ``VmRSS`` and ``VmSwap`` in ``/proc/self/status``; ``(None, None)``
-    off Linux or when the file cannot be read or decoded. Never raises: a log
-    field must not fail a search that worked.
-    """
-    try:
-        text = status_path.read_text()
-    except Exception:
-        return None, None
-    values: dict[str, float] = {}
-    for line in text.splitlines():
-        key, _, rest = line.partition(":")
-        if key in ("VmRSS", "VmSwap"):
-            parts = rest.split()
-            if parts and parts[0].isdigit():
-                values[key] = round(int(parts[0]) / 1024, 1)
-    return values.get("VmRSS"), values.get("VmSwap")
-
-
-def _search_log_extra(
-    event: str,
-    outcome: SearchOutcome[Any],  # pyright: ignore[reportExplicitAny]
-    duration_ms: int,
-    caller: str,
-) -> dict[str, object]:
-    """Fields for a search log line: stage timings plus process context.
-
-    *caller* says which entry point ran the search: ``mcp`` (the MCP tool),
-    ``chat`` (the chat agent's tool) or ``api`` (``/api/search``).
-    """
-    rss_mb, swap_mb = _process_memory_mb()
-    supervisor = _supervisor
-    return {
-        "event": event,
-        "duration_ms": duration_ms,
-        **outcome.timings.as_log_fields(),
-        "degraded": outcome.degraded,
-        "ingestion_running": supervisor.ingestion_running if supervisor is not None else None,
-        "rss_mb": rss_mb,
-        "swap_mb": swap_mb,
-        "caller": caller,
-    }
-
-
-def _log_search_docs(query: str, outcome: SearchOutcome[Any], t0: float, caller: str) -> None:  # pyright: ignore[reportExplicitAny]
-    """Emit the ``search`` log line for one ``search_docs`` call."""
-    duration_ms = int((time.monotonic() - t0) * 1000)
-    logger.info(
-        "search_docs query=%r results=%d duration_ms=%d",
-        query,
-        len(outcome.results),
-        duration_ms,
-        extra=_search_log_extra("search", outcome, duration_ms, caller),
-    )
-
-
-_GET_DOC_MAX = 6000  # Max chars for get_document response
 _TOOL_RESULT_COMPACT_THRESHOLD = 200  # Compact old tool results above this size
+
+
+def _ingestion_running() -> bool | None:
+    """Whether an ingestion cycle is running now; None before init_app."""
+    return _supervisor.ingestion_running if _supervisor is not None else None
 
 
 def _compact_old_tool_results(messages: list[MessageParam]) -> None:
@@ -419,111 +365,67 @@ def _execute_chat_tool(
     tool_input: dict[str, Any],  # pyright: ignore[reportExplicitAny]
     request_exclude_types: list[str] | None = None,
 ) -> str:
-    """Execute a chat tool call and return the result as a string.
+    """Run one chat tool call through :mod:`docserver.tools` and return its text.
+
+    The model's input is coerced here (it may send strings or nothing for
+    numbers); the tool itself is the same function the MCP server calls,
+    with :data:`~docserver.tools.CHAT_CAPS`. A :class:`~docserver.tools.ToolError`
+    comes back as its message, which the model reads as the result.
 
     *request_exclude_types* is the policy supplied in the HTTP request body
-    (see W2.4 and W3.6 — UI-driven exclusion). It is unioned with any
-    exclude_types the model chooses to pass so a UI-enforced policy always
-    wins.
+    (UI-driven exclusion). It is unioned with any exclude_types the model
+    passes, so a UI-enforced policy always wins.
     """
-    if tool_name == "search_docs":
-        query = str(tool_input.get("query", ""))
-        num_results = _safe_int(tool_input.get("num_results"), default=3, lo=1, hi=10)
-        source_filter = str(tool_input.get("source", "")) or None
-        exclude_types = _merge_exclude_types(
-            tool_input.get("exclude_types"), request_exclude_types
-        )
-        t0 = time.monotonic()
-        outcome = kb.search_detailed(
-            query=query,
-            n_results=num_results,
-            source_filter=source_filter,
-            exclude_types=exclude_types,
-        )
-        _log_search_docs(query, outcome, t0, caller="chat")
-        results = outcome.results
-        if not results:
-            return "No matching documents found."
-        parts: list[str] = []
-        for r in results:
-            meta = r.get("metadata", {})
-            content = str(r.get("content", ""))
-            if len(content) > _SEARCH_CONTENT_MAX:
-                content = content[:_SEARCH_CONTENT_MAX] + "..."
-            parts.append(
-                f"[{meta.get('source', '?')}:{meta.get('file_path', '?')}] "
-                f"{meta.get('title', 'Untitled')} "
-                f"(score:{r.get('score', 0):.2f})\n{content}"
+    try:
+        if tool_name == "search_docs":
+            return tools.run_search_docs(
+                kb,
+                CHAT_CAPS,
+                str(tool_input.get("query", "")),
+                num_results=_safe_int(
+                    tool_input.get("num_results"),
+                    default=CHAT_CAPS.search_default,
+                    lo=1,
+                    hi=CHAT_CAPS.search_max,
+                ),
+                source=str(tool_input.get("source", "")) or None,
+                exclude_types=_merge_exclude_types(
+                    tool_input.get("exclude_types"), request_exclude_types
+                ),
+                ingestion_running=_ingestion_running(),
             )
-        return "\n\n".join(parts)
-
-    if tool_name == "query_docs":
-        docs = kb.query_documents(
-            source=str(tool_input.get("source", "")) or None,
-            file_path_contains=str(tool_input.get("file_path_contains", "")) or None,
-            title_contains=str(tool_input.get("title_contains", "")) or None,
-            created_after=str(tool_input.get("created_after", "")) or None,
-            created_before=str(tool_input.get("created_before", "")) or None,
-            limit=_safe_int(tool_input.get("limit"), default=20, lo=1, hi=20),
-            exclude_types=_merge_exclude_types(
-                tool_input.get("exclude_types"),
-                request_exclude_types,
-            ),
-        )
-        if not docs:
-            return "No matching documents found."
-        # Return only key fields to save tokens
-        compact = [
-            {
-                "doc_id": d.get("doc_id"),
-                "title": d.get("title"),
-                "source": d.get("source"),
-                "file_path": d.get("file_path"),
-            }
-            for d in docs
-        ]
-        return json.dumps(compact, default=str)
-
-    if tool_name == "get_document":
-        doc_id = str(tool_input.get("doc_id", ""))
-        doc = kb.get_document(doc_id)
-        if doc is None:
-            return f"Document '{doc_id}' not found."
-        result = json.dumps(doc, indent=2, default=str)
-        if len(result) > _GET_DOC_MAX:
-            result = (
-                result[:_GET_DOC_MAX]
-                + "\n\n... [truncated — use search_docs for specific sections]"
+        if tool_name == "query_docs":
+            return tools.run_query_docs(
+                kb,
+                CHAT_CAPS,
+                source=str(tool_input.get("source", "")) or None,
+                file_path_contains=str(tool_input.get("file_path_contains", "")) or None,
+                title_contains=str(tool_input.get("title_contains", "")) or None,
+                created_after=str(tool_input.get("created_after", "")) or None,
+                created_before=str(tool_input.get("created_before", "")) or None,
+                limit=_safe_int(tool_input.get("limit"), default=20, lo=1, hi=CHAT_CAPS.query_max),
+                exclude_types=_merge_exclude_types(
+                    tool_input.get("exclude_types"), request_exclude_types
+                ),
             )
-        return result
-
-    if tool_name == "list_sources":
-        summary = kb.get_sources_summary()
-        if not summary:
-            return "No sources have been indexed yet."
-        return json.dumps(summary, default=str)
-
-    if tool_name == "get_bookmarks":
-        bookmarks_store = _get_bookmarks()
-        user_id = str(tool_input.get("user_id", "default")) or "default"
-        bookmarks = bookmarks_store.list_all(user_id)
-        if not bookmarks:
-            return "No bookmarked documents."
-        # Enrich with document metadata
-        enriched: list[dict[str, str | None]] = []
-        for bm in bookmarks:
-            doc = kb.get_document(bm["doc_id"])
-            enriched.append(
-                {
-                    "doc_id": bm["doc_id"],
-                    "bookmarked_at": bm["created_at"],
-                    "title": str(doc.get("title", "")) if doc else None,
-                    "source": str(doc.get("source", "")) if doc else None,
-                    "file_path": str(doc.get("file_path", "")) if doc else None,
-                }
+        if tool_name == "get_document":
+            return tools.run_get_document(
+                kb,
+                CHAT_CAPS,
+                str(tool_input.get("doc_id", "")),
+                offset=_safe_int(tool_input.get("offset"), default=0, lo=0, hi=sys.maxsize),
             )
-        return json.dumps(enriched, default=str)
-
+        if tool_name == "list_sources":
+            return tools.run_list_sources(kb, CHAT_CAPS)
+        if tool_name == "get_bookmarks":
+            return tools.run_get_bookmarks(
+                kb,
+                CHAT_CAPS,
+                _get_bookmarks(),
+                str(tool_input.get("user_id", "default")) or "default",
+            )
+    except tools.ToolError as exc:
+        return str(exc)
     return f"Unknown tool: {tool_name}"
 
 
@@ -751,12 +653,16 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
     )
 
 
+# The first line of each search_docs result: "[n] title — source:path".
+_SEARCH_RESULT_HEADER = re.compile(r"^\[\d+\] ", re.MULTILINE)
+
+
 def _tool_result_summary(tool_name: str, result_text: str) -> str:
     """Return a concise human-readable summary of a tool result."""
     if "No matching documents found" in result_text or "not found" in result_text:
         return "No results"
     if tool_name == "search_docs":
-        count = result_text.count("\n\n") + 1 if result_text.strip() else 0
+        count = len(_SEARCH_RESULT_HEADER.findall(result_text))
         return f"{count} result{'s' if count != 1 else ''} found"
     if tool_name == "query_docs":
         try:
@@ -1234,7 +1140,9 @@ def create_mcp(config: Config) -> FastMCP:
                 query,
                 len(outcome.results),
                 duration_ms,
-                extra=_search_log_extra("api_search", outcome, duration_ms, caller="api"),
+                extra=tools.search_log_extra(
+                    "api_search", outcome, duration_ms, "api", _ingestion_running()
+                ),
             )
             return _cors_json(outcome.results)
         except Exception:
@@ -1760,37 +1668,15 @@ def create_mcp(config: Config) -> FastMCP:
     # clients; the bodies do the blocking work.
 
     def _search_docs_body(query: str, num_results: int, source: str, exclude_types: str) -> str:
-        kb = _get_kb()
-        num_results = max(1, min(num_results, _SEARCH_DOCS_MAX_RESULTS))
-        exclude_list = [t.strip() for t in exclude_types.split(",") if t.strip()] or None
-        t0 = time.monotonic()
-        outcome = kb.search_detailed(
-            query=query,
-            n_results=num_results,
-            source_filter=source or None,
-            exclude_types=exclude_list,
+        return tools.run_search_docs(
+            _get_kb(),
+            MCP_CAPS,
+            query,
+            num_results=num_results,
+            source=source or None,
+            exclude_types=exclude_types,
+            ingestion_running=_ingestion_running(),
         )
-        _log_search_docs(query, outcome, t0, caller="mcp")
-        results = outcome.results
-
-        if not results:
-            return "No matching documents found."
-
-        output_parts: list[str] = []
-        for r in results:
-            meta = r.get("metadata", {})
-            chunk_id = r["doc_id"]
-            output_parts.append(
-                f"--- {meta.get('title', 'Untitled')} ---\n"
-                + f"Source: {meta.get('source', '?')} | "
-                + f"File: {meta.get('file_path', '?')} | "
-                + f"Score: {r.get('score', '?'):.4f}\n"
-                + f"doc_id: {parent_doc_id(chunk_id)} | chunk: {chunk_id} | "
-                + f"section: {meta.get('section_path') or '-'}\n\n"
-                + f"{r.get('content', '')}\n"
-            )
-
-        return "\n".join(output_parts)
 
     @server.tool()
     async def search_docs(  # pyright: ignore[reportUnusedFunction]
@@ -1832,23 +1718,17 @@ def create_mcp(config: Config) -> FastMCP:
         limit: int,
         exclude_types: str,
     ) -> str:
-        kb = _get_kb()
-        limit = max(1, min(limit, 100))
-        exclude_list = [t.strip() for t in exclude_types.split(",") if t.strip()] or None
-        docs = kb.query_documents(
-            source=source or None,
-            file_path_contains=file_path_contains or None,
-            title_contains=title_contains or None,
-            created_after=created_after or None,
-            created_before=created_before or None,
+        return tools.run_query_docs(
+            _get_kb(),
+            MCP_CAPS,
+            source=source,
+            file_path_contains=file_path_contains,
+            title_contains=title_contains,
+            created_after=created_after,
+            created_before=created_before,
             limit=limit,
-            exclude_types=exclude_list,
+            exclude_types=exclude_types,
         )
-
-        if not docs:
-            return "No matching documents found."
-
-        return json.dumps(docs, indent=2, default=str)
 
     @server.tool()
     async def query_docs(  # pyright: ignore[reportUnusedFunction]
@@ -1888,29 +1768,35 @@ def create_mcp(config: Config) -> FastMCP:
             exclude_types,
         )
 
-    def _get_document_body(doc_id: str) -> str:
-        doc = _get_kb().get_document(doc_id)
-        if doc is None:
-            return f"Document '{doc_id}' not found."
-        return json.dumps(doc, indent=2, default=str)
+    def _get_document_body(doc_id: str, offset: int, max_chars: int) -> str:
+        return tools.run_get_document(
+            _get_kb(), MCP_CAPS, doc_id, offset=offset, max_chars=max_chars
+        )
 
     @server.tool()
-    async def get_document(doc_id: str) -> str:  # pyright: ignore[reportUnusedFunction]
-        """Retrieve a specific document by its ID.
+    async def get_document(  # pyright: ignore[reportUnusedFunction]
+        doc_id: str,
+        offset: int = 0,
+        max_chars: int = MCP_CAPS.doc_default_chars,
+    ) -> str:
+        """Retrieve a document by its ID, one page of text at a time.
 
         Document IDs have the format "source_name:relative/path" for parent
-        documents, or "source_name:relative/path#chunkN" for chunks.
+        documents, or "source_name:relative/path#chunkN" for chunks; search
+        results give both. Returns JSON: the document's metadata plus
+        ``total_chars``, ``offset``, ``returned_chars``, ``next_offset`` and
+        ``content``. When ``next_offset`` is not null, call again with
+        ``offset=next_offset`` for the next page. An unknown ID is an error.
 
         Args:
             doc_id: The document ID to retrieve.
+            offset: Character offset to start from (default 0).
+            max_chars: Characters per page (default 20000, at most 100000).
         """
-        return await _run_tool("get_document", _get_document_body, doc_id)
+        return await _run_tool("get_document", _get_document_body, doc_id, offset, max_chars)
 
     def _list_sources_body() -> str:
-        summary = _get_kb().get_sources_summary()
-        if not summary:
-            return "No sources have been indexed yet."
-        return json.dumps(summary, indent=2, default=str)
+        return tools.run_list_sources(_get_kb(), MCP_CAPS)
 
     @server.tool()
     async def list_sources() -> str:  # pyright: ignore[reportUnusedFunction]
@@ -1992,24 +1878,7 @@ def create_mcp(config: Config) -> FastMCP:
         return await _run_tool("reindex", _reindex_body, source, force)
 
     def _get_bookmarks_body(user_id: str) -> str:
-        bookmarks_store = _get_bookmarks()
-        kb = _get_kb()
-        bookmarks = bookmarks_store.list_all(user_id)
-        if not bookmarks:
-            return "No bookmarked documents."
-        enriched: list[dict[str, str | None]] = []
-        for bm in bookmarks:
-            doc = kb.get_document(bm["doc_id"])
-            enriched.append(
-                {
-                    "doc_id": bm["doc_id"],
-                    "bookmarked_at": bm["created_at"],
-                    "title": str(doc.get("title", "")) if doc else None,
-                    "source": str(doc.get("source", "")) if doc else None,
-                    "file_path": str(doc.get("file_path", "")) if doc else None,
-                }
-            )
-        return json.dumps(enriched, indent=2, default=str)
+        return tools.run_get_bookmarks(_get_kb(), MCP_CAPS, _get_bookmarks(), user_id)
 
     @server.tool()
     async def get_bookmarks(user_id: str = "default") -> str:  # pyright: ignore[reportUnusedFunction]

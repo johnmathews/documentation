@@ -163,18 +163,16 @@ class TestSearchDocs:
 
     def test_output_includes_doc_id(self, app):
         result = _call_tool(app, "search_docs", query="what port does the web server use")
-        assert (
-            "doc_id: docs:setup.md | chunk: docs:setup.md#chunk0 | section: Setup > Ports"
-            in result
-        )
+        assert "Setup Guide — docs:setup.md § Setup > Ports\n" in result
+        assert "doc_id: docs:setup.md | chunk: docs:setup.md#chunk0 | score: " in result
 
     def test_bm25_only_hit_not_file_question_mark(self, app):
         """A chunk found only by BM25 still shows its file path, not '?'."""
         kb = server_module._get_kb()
         with patch.object(kb, "_dense_search", return_value=[]):
             result = _call_tool(app, "search_docs", query="nginx https")
-        assert "File: setup.md" in result
-        assert "File: ?" not in result
+        assert "— docs:setup.md" in result
+        assert ":?" not in result
 
 
 _STAGE_LOG_FIELDS = (

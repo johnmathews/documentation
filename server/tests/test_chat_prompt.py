@@ -421,6 +421,7 @@ class TestExecuteChatTool:
                 return []
             return [
                 {
+                    "doc_id": "test-source:docs/test.md#chunk0",
                     "content": f"Result for: {query}",
                     "score": 0.95,
                     "metadata": {
@@ -480,6 +481,7 @@ class TestExecuteChatTool:
             def _results(query: str) -> list:
                 return [
                     {
+                        "doc_id": "s:f.md#chunk0",
                         "content": "x" * 500,
                         "score": 0.9,
                         "metadata": {"title": "Long", "source": "s", "file_path": "f.md"},

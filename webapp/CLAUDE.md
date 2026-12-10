@@ -42,11 +42,14 @@ Practical defaults that follow from this:
 ## Project Structure
 
 - `src/lib/` - Shared library code
-  - `api.ts` - Client-side API functions (types + fetch wrappers)
+  - `api.ts` - Client-side API functions (types + fetch wrappers). The types are hand-written to match the server;
+    `../server/tests/test_web_contract.py` checks them against real responses, so update both sides together
+  - `resize.ts` - Width maths and the `splitter` action behind the resizable Files and Search panels (WAI-ARIA window
+    splitter: arrow keys, Home/End, pointer drag)
   - `links.ts` - Document link resolution (rewrites relative markdown links to app URLs) and `parseFrontmatter` (splits a leading YAML frontmatter block off the body so it renders as a clean metadata table, not a Marked-mangled blob)
   - `datetime.ts` - `formatDateTime` — the single date+time formatter (created/modified shown with time-of-day, en-GB); all display sites delegate to it
   - `tree.ts` - Pure helpers that build a nested `FolderNode` tree from a flat list of `TreeDocument`, plus `findFolderNode` (descend to a sub-path node — backs the folder-browse route)
-  - `stores.svelte.ts` - Shared reactive state: current doc ID, sidebar expansion state, `DOC_TYPES` (vocabulary used by SearchPanel's type-select dropdown), and `excludeNotDocs` (SearchPanel "exclude non-documentation files" toggle, persists to `exclude-not-docs` localStorage key).
+  - `stores.svelte.ts` - Shared reactive state: current doc ID, sidebar expansion state, `DOC_TYPES` (the SearchPanel type-select options, built from `DOC_TYPE_VALUES` in `api.ts`), and `excludeNotDocs` (SearchPanel "exclude non-documentation files" toggle, persists to `exclude-not-docs` localStorage key).
   - `server/api.ts` - Server-side proxy utilities
   - `components/` - Svelte components (Sidebar, TreeNode, SearchPanel, ChatPanel, Breadcrumbs, …). `ChatPanel` is now the conversation-area component used *by the `/chat` page* — it is no longer a docked right-side panel.
 - `src/routes/` - SvelteKit pages and API proxy routes
@@ -59,6 +62,9 @@ Practical defaults that follow from this:
 - `npm run dev` - Start dev server
 - `npm run build` - Production build
 - `npm run preview` - Preview production build
+- `npm test` - Run the vitest suite (`npm run test:coverage` for coverage)
+- `npm run check` - svelte-check; fails on any warning, a11y warnings included
+- `npm run lint` - ESLint
 
 ## Architecture Decisions
 
@@ -70,7 +76,7 @@ Practical defaults that follow from this:
 - **Chat is a page, not a panel** — `/chat` (`src/routes/chat/+page.svelte`) is a standalone two-column page: conversation history on the left, the active conversation + input on the right (the `ChatPanel` component). The old docked/resizable right-side panel was removed entirely; the header "Chat" item is a nav link.
 - **Folder tree per source** — The Sidebar still renders the recursive `TreeNode.svelte` concertina built from `buildFolderTree` (pure helper in `src/lib/tree.ts`). Both source routes — root (`/source/[name]`) and folder (`/source/[name]/[...path]`) — render **one flat table per directory** (no nesting). On the root route each directory is a sibling group with `Root Documents` first; on the folder route the current folder's docs render in a `Files` group and any descendant directories become sibling groups. Columns on both routes: **Title / Filename (basename) / Modified / Created / Lines**, with a Recent / A–Z sort toggle. The folder-route masthead carries a GOV.UK caption-xl above the H1 chaining the source + parent folder labels (e.g. "SRE Agent › Documentation"), and the H1 itself is the formatted current folder. Source-tree data comes from `GET /api/sources/tree` (bulk) and `GET /api/sources/:name/tree` (single); `line_count` is derived server-side from stored content. Breadcrumb segments remain clickable links resolving to the `[...path]` route.
 - **"View on GitHub"** — When a source's repo is github-backed, the doc page shows a link to the file on GitHub. The backend exposes `repo_url`/`branch` per source on `/health`; the webapp builds the blob URL via `githubFileUrl` in `api.ts`.
-- **Per-document types** — The backend classifies each doc into one of `documentation`, `journal`, `prompt`, or `not-docs` and ships the value as `type` on every API payload. The frontend uses this vocabulary only in SearchPanel (a type-select dropdown that surfaces `not-docs` as "Not documentation" and an "exclude non-documentation files" checkbox that maps to `exclude_types=not-docs`; an `(?)` info icon on the checkbox carries the help-text explaining the relationship between the two controls). The earlier per-document filter pills, location-category pills, and inline type badges in the tree were removed — they added visual noise without enough value to justify the complexity.
+- **Per-document types** — The backend classifies each doc into one of `documentation`, `journal`, `prompt`, or `not-docs` and ships the value as `type` on every API payload. The frontend uses this vocabulary only in SearchPanel: a type-select dropdown that surfaces `not-docs` as "Not documentation", and an "exclude non-documentation files" checkbox. **Both filter server-side:** `searchDocuments` sends one comma-joined `exclude_types`, and a chosen type wins over the checkbox (it excludes every other type). A native `<details>` under the checkbox explains the two controls. The earlier per-document filter pills, location-category pills, and inline type badges in the tree were removed — they added visual noise without enough value to justify the complexity.
 - **Folder-label override** — `displayFolderName` in `src/lib/titles.ts` rewrites the on-disk `docs/` folder to "Documentation" wherever it surfaces in the UI (breadcrumbs, sidebar tree, source-page group headings). Other folder names are passed through unchanged. Routes and `href`s still use the real on-disk segment (`/source/<name>/docs/...`) — only the visible text is rewritten.
 - **Document link resolution** — Relative markdown links (e.g. `[text](other.md)`) are rewritten at render time by `src/lib/links.ts`. Links to `.md` files resolve to `/doc/{docId}`, other files to `/api/files/{docId}`. The original markdown is unchanged, so links still work on GitHub and locally
 

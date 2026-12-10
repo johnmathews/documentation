@@ -79,8 +79,13 @@ npm run build          # Production build
 npm run preview        # Preview production build
 npm run test           # Run unit tests
 npm run test:coverage  # Run unit tests with coverage (HTML report at coverage/index.html)
-npm run test:e2e       # Run end-to-end tests
+npm run test:e2e       # Run end-to-end tests (Playwright, e2e/)
+npm run check          # svelte-check: types and a11y; fails on any warning
+npm run lint           # ESLint
 ```
+
+The server's `server/tests/test_web_contract.py` parses `src/lib/api.ts` and checks its types against real server
+responses. Change a response type here and that test fails in `server/` CI until both sides agree.
 
 `test:coverage` uses the `@vitest/coverage-v8` provider. The text summary
 prints to stdout and the HTML report is written to `coverage/`
@@ -91,23 +96,27 @@ prints to stdout and the HTML report is written to `coverage/`
 ```
 src/
   lib/
-    api.ts                # Client-side API types, fetch wrappers, SSE streaming
+    api.ts                # Client-side API types and fetch wrappers; streamChat/parseSSE for chat SSE
+    api.test.ts           # searchDocuments params (exclude_types, limit) and result filtering
     sse.test.ts           # Tests for SSE parser and streaming chat
+    resize.ts             # Panel width maths + `splitter` action (WAI-ARIA window splitter)
+    resize.test.ts        # Keys, drag, clamping, cleanup
     tree.ts               # Pure helpers that build a nested FolderNode from a flat doc list
     tree.test.ts          # Unit tests for buildFolderTree / collectAllDocs
-    stores.svelte.ts      # Shared reactive state (doc ID, sidebar/chat state, legacy category filters)
+    stores.svelte.ts      # Shared reactive state (doc ID, sidebar state, DOC_TYPES, excludeNotDocs)
     colors.ts             # Deterministic source tag colors
     titles.ts             # Display formatting for sources and titles
     links.ts              # Relative-link rewriter; sanitises marked output before return
     sanitise.ts           # sanitiseHtml() — DOMPurify wrapper for both {@html} surfaces
     server/
-      api.ts              # Server-side proxy utilities (proxyGet/proxyPost)
+      api.ts              # Server-side proxy utilities (proxyGet/proxyPost/proxyDelete/proxyGetRaw)
+      api.test.ts         # Proxy helpers: URLs, timeouts, 502s, logging
     components/
       Sidebar.svelte      # Source-rooted folder tree navigation (uses TreeNode)
       TreeNode.svelte     # Recursive collapsible folder/leaf renderer
       TocPanel.svelte     # Table of contents for the current document (active heading tracking)
       FloatingDocControls.svelte  # Bottom-right pill: scroll progress + bookmark toggle (44px touch targets)
-      SearchPanel.svelte   # Search with source and date filters
+      SearchPanel.svelte  # Search: source, type, exclude-non-docs (with <details> help) and date filters
       ChatPanel.svelte    # Conversation area used by the /chat page (.messages is aria-live)
       Breadcrumbs.svelte  # Breadcrumb navigation (clickable folder segments; supports a generic `crumbs` prop)
       BookmarkButton.svelte  # Bookmark toggle (inline in the doc-meta bar)
@@ -121,13 +130,16 @@ src/
     status/
       +page.svelte        # Server status (sort persisted to URL; polls health every 30s)
       page-logic.ts       # Pure helpers: parseSortParams / buildSortQuery / POLL_INTERVAL_MS
-    api/                  # Server-side proxy routes
-      tree/
-      search/
-      health/
-      documents/[...id]/
-      files/[...id]/
-      chat/
+    api/                  # Server-side proxy routes (13; see docs/architecture.md)
+      proxy-routes.test.ts  # One case per route; fails if a +server.ts has no case
+      health/  scan/  search/
+      sources/tree/  sources/[name]/tree/
+      documents/[...id]/  files/[...id]/
+      chat/stream/
+      conversations/  conversations/[id]/
+      bookmarks/  bookmarks/check/  bookmarks/[...id]/
+  hooks.server.ts         # Request id, CSP header, request logging
+  hooks.server.test.ts
 ```
 
 ## Docker
@@ -144,8 +156,8 @@ In production, both services run via `server/docker-compose.yml` where the UI co
 
 ## Logs
 
-The server emits structured JSON logs to stdout (errors to stderr). One line per request plus a line per upstream
-proxy call. View them with:
+The server emits structured JSON logs to stdout (errors to stderr). One line per request, plus a line for
+each upstream call that fails, returns 4xx/5xx or takes 1 s or more. View them with:
 
 ```bash
 # In Docker

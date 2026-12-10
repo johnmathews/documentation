@@ -106,6 +106,7 @@ describe("searchDocuments with filters", () => {
    modified_at: "2025-03-01T00:00:00Z",
    score: 0.5,
    snippet: "About doc A",
+   type: "documentation",
   },
   {
    doc_id: "repo:docs/b.md",
@@ -116,6 +117,7 @@ describe("searchDocuments with filters", () => {
    modified_at: "2025-07-20T00:00:00Z",
    score: 0.6,
    snippet: "About doc B",
+   type: "journal",
   },
   {
    doc_id: "other:docs/c.md",
@@ -126,6 +128,7 @@ describe("searchDocuments with filters", () => {
    modified_at: null,
    score: 0.7,
    snippet: "About doc C",
+   type: "not-docs",
   },
  ];
 
@@ -197,6 +200,83 @@ describe("searchDocuments with filters", () => {
    modifiedBefore: "2025-12-31",
   });
   expect(results.map((r) => r.doc_id)).toContain("other:docs/c.md");
+ });
+
+ // Contract C1: the server reads `exclude_types` (comma-separated). The
+ // pre-W13 client sent one repeated `exclude_type` per type.
+ function searchUrl(): URL {
+  const calls = vi.mocked(fetch).mock.calls;
+  expect(calls).toHaveLength(1);
+  return new URL(String(calls[0][0]), "http://localhost");
+ }
+
+ it("sends exclude_types comma-joined", async () => {
+  const { searchDocuments } = await import("$lib/api");
+  await searchDocuments("test", { excludeTypes: ["not-docs", "prompt"] });
+  const url = searchUrl();
+  expect(url.searchParams.get("exclude_types")).toBe("not-docs,prompt");
+  expect(url.searchParams.has("exclude_type")).toBe(false);
+ });
+
+ it("sends no exclude_types when nothing is excluded", async () => {
+  const { searchDocuments } = await import("$lib/api");
+  await searchDocuments("test", { excludeTypes: [] });
+  expect(searchUrl().searchParams.has("exclude_types")).toBe(false);
+ });
+
+ it("docType maps to exclude_types of the other types", async () => {
+  const { searchDocuments, DOC_TYPE_VALUES } = await import("$lib/api");
+  await searchDocuments("test", { docType: "journal" });
+  const sent = searchUrl().searchParams.get("exclude_types")!.split(",");
+  expect(sent.sort()).toEqual(DOC_TYPE_VALUES.filter((t) => t !== "journal").sort());
+ });
+
+ it("explicit docType wins over excludeNotDocs", async () => {
+  const { searchDocuments } = await import("$lib/api");
+  const results = await searchDocuments("test", {
+   docType: "not-docs",
+   excludeTypes: ["not-docs"],
+  });
+  const sent = searchUrl().searchParams.get("exclude_types")!.split(",");
+  expect(sent).not.toContain("not-docs");
+  expect(results.map((r) => r.doc_id)).toEqual(["other:docs/c.md"]);
+ });
+
+ it("sets limit=100 only when narrowing and caps results at 20", async () => {
+  const many = Array.from({ length: 60 }, (_, i) => ({
+   ...mockResults[0],
+   doc_id: `repo:docs/n${i}.md`,
+   created_at: "2025-06-01T00:00:00Z",
+  }));
+  vi.stubGlobal(
+   "fetch",
+   vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(many) }),
+  );
+  const { searchDocuments } = await import("$lib/api");
+
+  const narrowed = await searchDocuments("test", { createdAfter: "2025-01-01" });
+  expect(searchUrl().searchParams.get("limit")).toBe("100");
+  expect(narrowed).toHaveLength(20);
+
+  vi.mocked(fetch).mockClear();
+  const plain = await searchDocuments("test", { source: "repo", excludeTypes: ["not-docs"] });
+  expect(searchUrl().searchParams.has("limit")).toBe(false);
+  expect(plain).toHaveLength(20);
+ });
+
+ it("strict docType filter drops mismatched types", async () => {
+  const rows = [
+   ...mockResults,
+   // A row with no `type` must not slip through a docType filter.
+   { ...mockResults[0], doc_id: "repo:docs/untyped.md", type: undefined },
+  ];
+  vi.stubGlobal(
+   "fetch",
+   vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(rows) }),
+  );
+  const { searchDocuments } = await import("$lib/api");
+  const results = await searchDocuments("test", { docType: "documentation" });
+  expect(results.map((r) => r.doc_id)).toEqual(["repo:docs/a.md"]);
  });
 });
 

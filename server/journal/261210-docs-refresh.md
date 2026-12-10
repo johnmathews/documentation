@@ -85,12 +85,29 @@ The production deploy section comes from reading home-server's `proxmox-setup` r
 - The audit also found nine emitted events missing from the events table. They are now in it. Routine events (batch
   flushes, model downloads, bookmarks) stay out of the table.
 
-## 5. What is deliberately not done
+## 5. Gate notes
+
+The coordinator's gate passed W19 with three minor wrong claims to fix before landing (no re-gate). They are fixed in
+`0a79abb`:
+
+1. Without `document-types.yml`, not every doc is `documentation`. The built-in rules apply first (`journal/`,
+   `prompts/`, lock files and `.DS_Store`), and only unmatched files fall through. Fixed in the README and operations
+   env tables. `README.md:217` already said so.
+2. The production compose template does not set `DOCSERVER_INGEST_TIMEOUT` or `DOCSERVER_INGEST_STALL_TIMEOUT`, so
+   production runs on 3600 s and 300 s (confirmed by grepping the home-server template, read-only). *Production
+   deploy* now says that this is where they would be added, not where they live.
+3. `audit.yml` fails differently per job: the server job on any fixable advisory, and the webapp job only on a high or
+   critical production advisory fixable within the current major (`audit.yml:69-77`).
+
+The same pass rewrapped the root `CLAUDE.md` lines this unit touched to the file's 120-column width.
+
+## 6. What is deliberately not done
 
 - No ADR for W9's bad-key probe or W6's async `reindex`. The digest notes the probe as an extension of ADR 0003 with
   no ADR of its own; whether either deserves one is a later call.
 - The webapp's docs belong to lane c (W18) and are not touched here.
-- `.github/workflows/server.yml:9` still calls the web contract test "planned". The workflow is outside W19's
-  footprint, so it is left for its owner.
+- `.github/workflows/server.yml:9` still calls the web contract test "planned", and the `get_document` docstring in
+  `tools.py` repeats the "PDF rebuilt from chunks" claim. Both files are outside W19's footprint. The coordinator
+  took both into the run's Phase 4.
 - The GHCR publish denial is not documented as a known issue: it is an access grant the owner makes once, and the CI
   section says which setting fixes it.

@@ -47,6 +47,11 @@ thread enforces a hard 600 s timeout (configurable). At most one
 worker runs per supervisor — concurrent calls raise
 `IngestionAlreadyRunning`.
 
+> Note added 2026-12-10: the timeout is now `DOCSERVER_INGEST_TIMEOUT`
+> (default 3600 s), with a second, stall limit,
+> `DOCSERVER_INGEST_STALL_TIMEOUT` (default 300 s). See `operations.md` →
+> *Ingestion limits*. The decision above is unchanged.
+
 The worker reuses `Ingester.run_once` verbatim. The indexing logic
 itself is unchanged.
 

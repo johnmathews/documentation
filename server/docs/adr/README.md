@@ -18,6 +18,8 @@ it is omitted.
 
 ## Index
 
+For what is decided now, read the digest first: [Decisions in force](in-force.md).
+
 | #    | Title                                                     | Status   |
 |------|-----------------------------------------------------------|----------|
 | 0001 | [Run ChromaDB as a sidecar service](0001-chroma-sidecar.md) | Accepted |

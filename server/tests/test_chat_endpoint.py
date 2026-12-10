@@ -4,12 +4,16 @@ Covers request validation, the agentic tool-use loop, SSE event formatting,
 error handling (rate limits, API errors), and structured logging.
 """
 
+import asyncio
 import json
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from anthropic.types import TextBlock, ToolUseBlock
 from starlette.testclient import TestClient
@@ -366,6 +370,38 @@ class TestChatEndpoint:
 # ---------------------------------------------------------------------------
 # /api/chat/stream — SSE endpoint
 # ---------------------------------------------------------------------------
+
+
+class TestChatDoesNotBlockLoop:
+    @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
+    async def test_api_chat_does_not_block_health(self, app):
+        """The non-streaming /api/chat calls the Anthropic SDK synchronously;
+        that call must run off the event loop so /health still answers."""
+        entered = threading.Event()
+
+        def slow_create(**_kwargs):
+            entered.set()
+            time.sleep(1.0)
+            return _FakeResponse()
+
+        mock_client = MagicMock()
+        mock_client.messages.create.side_effect = slow_create
+        transport = httpx.ASGITransport(app=app.streamable_http_app())
+        with patch("docserver.server.anthropic.Anthropic", MagicMock(return_value=mock_client)):
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                assert (await client.get("/health")).status_code == 200  # warm up
+                t0 = time.monotonic()
+                chat = asyncio.create_task(client.post("/api/chat", json={"message": "hi"}))
+                while not entered.is_set():
+                    await asyncio.sleep(0.005)
+                health = await client.get("/health")
+                elapsed = time.monotonic() - t0
+                still_running = not chat.done()
+                chat_response = await chat
+        assert health.status_code == 200
+        assert elapsed < 0.3, f"/health took {elapsed:.2f}s behind a running chat"
+        assert still_running
+        assert chat_response.status_code == 200
 
 
 def _parse_sse_events(raw: str) -> list[dict]:

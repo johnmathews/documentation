@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from functools import cached_property
 from pathlib import Path
 from typing import Any, cast
@@ -41,6 +42,13 @@ _HF_FILES = {
 
 
 _IMAGE_CACHE = Path("/app/models-cache")
+
+# One ONNX forward pass at a time in this process, across the embedding model
+# and the reranker. Their activation tensors are the transient peak of a
+# search (see the batch-size notes above and in reranker.py); two at once can
+# push the 1 GiB docserver container into OOM. Each model also loads its
+# session while holding this slot, so a cold load never overlaps inference.
+INFERENCE_SLOT = threading.BoundedSemaphore(1)
 
 
 def _default_model_dir() -> Path:
@@ -108,6 +116,9 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
         self._model_dir = Path(model_dir) if model_dir else _default_model_dir()
         self._model_ready = False
         self._batch_size = self._resolve_batch_size(batch_size)
+        # Guards the lazy load: functools.cached_property has no lock, so
+        # concurrent first calls would each build an ONNX session.
+        self._load_lock = threading.Lock()
 
         try:
             import onnxruntime
@@ -204,10 +215,11 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
         was not loaded.
         """
         unloaded = False
-        for attr in ("_session", "_tokenizer"):
-            if attr in self.__dict__:
-                del self.__dict__[attr]
-                unloaded = True
+        with INFERENCE_SLOT, self._load_lock:
+            for attr in ("_session", "_tokenizer"):
+                if attr in self.__dict__:
+                    del self.__dict__[attr]
+                    unloaded = True
         if unloaded:
             logger.info(
                 "Embedding model unloaded from memory",
@@ -283,9 +295,21 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
 
         return np.concatenate(all_embeddings)
 
+    def _load(self) -> None:
+        """Make sure the model files, tokenizer and ONNX session are ready.
+
+        Idempotent and cheap once loaded. The lock means concurrent first
+        calls build exactly one session.
+        """
+        with self._load_lock:
+            self._ensure_model()
+            _ = self._tokenizer
+            _ = self._session
+
     def __call__(self, input: Documents) -> Embeddings:
-        self._ensure_model()
-        embeddings = self._forward(input)
+        with INFERENCE_SLOT:
+            self._load()
+            embeddings = self._forward(input)
         return cast(
             "Embeddings",
             [np.array(e, dtype=np.float32) for e in embeddings],

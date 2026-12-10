@@ -28,7 +28,7 @@ from docserver.config import Config, load_config, load_doc_types_config_and_path
 from docserver.conversations import ConversationStore
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from starlette.requests import Request
 from docserver.ingestion import Ingester
@@ -703,7 +703,7 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
         },
     ]
 
-    inventory = _get_cached_inventory(kb)
+    inventory = await asyncio.to_thread(_get_cached_inventory, kb)
 
     page_hint = ""
     if current_doc_id:
@@ -783,6 +783,115 @@ def _tool_result_summary(tool_name: str, result_text: str) -> str:
     return f"{len(result_text):,} chars"
 
 
+async def _run_tool[**P](
+    name: str,
+    fn: Callable[P, str],
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> str:
+    """Run an MCP tool's body on a worker thread and log one ``mcp_tool_call``.
+
+    The bodies make blocking calls (SQLite, Chroma, ONNX inference). Run on
+    the event loop, one slow search stalls every other request, /health
+    included. A failure is logged and re-raised; FastMCP turns it into an
+    error result for the client.
+
+    Cancellation counts as a failure too: when a client drops a slow call,
+    the handler is cancelled (``asyncio.CancelledError``, a BaseException)
+    and the event says ``ok=false``. The worker thread itself cannot be
+    stopped and runs to the end of its body.
+    """
+    t0 = time.monotonic()
+    error: BaseException | None = None
+    try:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        logger.log(
+            logging.INFO if error is None else logging.WARNING,
+            "mcp_tool_call tool=%s ok=%s duration_ms=%d",
+            name,
+            error is None,
+            duration_ms,
+            extra={
+                "event": "mcp_tool_call",
+                "tool": name,
+                "duration_ms": duration_ms,
+                "ok": error is None,
+                "error_type": type(error).__name__ if error is not None else None,
+            },
+        )
+
+
+def _start_background_cycle(
+    supervisor: IngesterSupervisor,
+    sources: list[str] | None,
+    force: bool,
+    origin: str,
+) -> dict[str, object]:
+    """Start one ingestion cycle on a daemon thread and return at once.
+
+    Shared by ``POST /rescan`` and the ``reindex`` tool; ``origin`` names
+    the caller in log messages and events (``rescan``, ``rescan_timeout``,
+    ...). Returns ``{"status": "already_running"}`` when a cycle is in
+    flight, else ``{"status": "started", "force", "sources"}``. The cycle's
+    outcome lands in the supervisor's ``last_ingestion`` /
+    ``last_failure``, which ``/health`` and ``ingestion_status`` report.
+
+    Concurrency is owned by the supervisor: only one cycle runs at a time,
+    whoever triggered it. The ``ingestion_running`` check here is a cheap
+    pre-check; the supervisor enforces the rule inside its spawn.
+    """
+    label = origin.capitalize()
+    if supervisor.ingestion_running:
+        logger.info(
+            "%s trigger ignored: ingestion already running.",
+            label,
+            extra={
+                "event": f"{origin}_noop_already_running",
+                "force": force,
+                "sources": sources or "all",
+            },
+        )
+        return {"status": "already_running"}
+
+    def _run() -> None:
+        try:
+            t0 = time.monotonic()
+            stats = supervisor.run_subprocess_cycle(sources=sources, force=force)
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            logger.info(
+                "%s completed in %dms: stats=%s",
+                label,
+                duration_ms,
+                stats,
+                extra={"event": origin, "duration_ms": duration_ms, "stats": stats},
+            )
+        except IngestionAlreadyRunning:
+            # Another cycle (scheduler or an earlier trigger) raced with us
+            # between the pre-check and the subprocess spawn; nothing to do.
+            logger.info(
+                "%s skipped: supervisor reports another cycle in flight.",
+                label,
+                extra={"event": f"{origin}_skipped_overlap"},
+            )
+        except IngestionTimeout as exc:
+            logger.error(
+                "%s worker timed out: %s",
+                label,
+                exc,
+                extra={"event": f"{origin}_timeout"},
+            )
+        except Exception:
+            logger.exception("%s failed.", label, extra={"event": f"{origin}_failed"})
+
+    threading.Thread(target=_run, name=f"{origin}-cycle", daemon=True).start()
+    return {"status": "started", "force": force, "sources": sources or "all"}
+
+
 def create_mcp(config: Config) -> FastMCP:
     """Create and return the FastMCP server instance with all tools registered."""
     source_names = [s.name for s in config.sources]
@@ -807,6 +916,10 @@ def create_mcp(config: Config) -> FastMCP:
         ),
         host=config.server_host,
         port=config.server_port,
+        # No MCP session state: each POST stands alone. Nothing here needs a
+        # session, and a stateful session's standalone SSE stream logged
+        # "Error in standalone SSE writer" on every client disconnect.
+        stateless_http=True,
     )
 
     # ---- Health endpoint ------------------------------------------------
@@ -853,9 +966,13 @@ def create_mcp(config: Config) -> FastMCP:
         try:
             kb = _get_kb()
             ingester = _get_ingester()
-            summary = kb.get_sources_summary()
-            last_check_times = ingester.get_last_check_times()
-            source_statuses = kb.get_source_statuses()
+            summary, last_check_times, source_statuses = await asyncio.to_thread(
+                lambda: (
+                    kb.get_sources_summary(),
+                    ingester.get_last_check_times(),
+                    kb.get_source_statuses(),
+                )
+            )
             poll_interval = config.poll_interval_seconds
 
             # Live-ping Chroma so we don't keep returning healthy when the
@@ -942,61 +1059,13 @@ def create_mcp(config: Config) -> FastMCP:
         in-flight cycle returns 409.
         """
         try:
-            supervisor = _get_supervisor()
             source = request.query_params.get("source", "")
             force = request.query_params.get("force", "").lower() == "true"
             sources = [source] if source else None
-
-            def _run_rescan() -> None:
-                try:
-                    t0 = time.monotonic()
-                    stats = supervisor.run_subprocess_cycle(sources=sources, force=force)
-                    duration_ms = int((time.monotonic() - t0) * 1000)
-                    logger.info(
-                        "Rescan completed in %dms: stats=%s",
-                        duration_ms,
-                        stats,
-                        extra={
-                            "event": "rescan",
-                            "duration_ms": duration_ms,
-                            "stats": stats,
-                        },
-                    )
-                except IngestionAlreadyRunning:
-                    # Another cycle (scheduler or earlier rescan) raced with
-                    # us between the pre-check below and the subprocess
-                    # spawn; nothing to do.
-                    logger.info(
-                        "Rescan skipped: supervisor reports another cycle in flight.",
-                        extra={"event": "rescan_skipped_overlap"},
-                    )
-                except IngestionTimeout as exc:
-                    logger.error(
-                        "Rescan worker timed out: %s",
-                        exc,
-                        extra={"event": "rescan_timeout"},
-                    )
-                except Exception:
-                    logger.exception("Rescan failed.")
-
-            # Cheap pre-check so we can return 409 synchronously when a cycle
-            # is obviously already running. The supervisor enforces the
-            # invariant authoritatively inside _spawn_and_stream.
-            if supervisor.ingestion_running:
-                logger.info(
-                    "Rescan trigger ignored: ingestion already running.",
-                    extra={
-                        "event": "rescan_noop_already_running",
-                        "force": force,
-                        "sources": sources or "all",
-                    },
-                )
-                return JSONResponse({"status": "already_running"}, status_code=409)
-
-            thread = threading.Thread(target=_run_rescan, daemon=True)
-            thread.start()
-
-            return JSONResponse({"status": "started", "force": force, "sources": sources or "all"})
+            result = _start_background_cycle(_get_supervisor(), sources, force, "rescan")
+            if result["status"] == "already_running":
+                return JSONResponse(result, status_code=409)
+            return JSONResponse(result)
         except Exception:
             logger.exception("Rescan failed to start.")
             return JSONResponse({"status": "error"}, status_code=500)
@@ -1008,7 +1077,7 @@ def create_mcp(config: Config) -> FastMCP:
         """Return document tree: sources → categories → documents."""
         try:
             kb = _get_kb()
-            tree = kb.get_document_tree()
+            tree = await asyncio.to_thread(kb.get_document_tree)
             return _cors_json(tree)
         except Exception:
             logger.exception("API tree failed.")
@@ -1027,10 +1096,12 @@ def create_mcp(config: Config) -> FastMCP:
             # Iterate configured sources rather than only those with rows in
             # the KB so newly-configured but not-yet-indexed sources still
             # appear in the webapp sidebar.
-            payload = [
-                {"source": src.name, "files": kb.get_source_files(src.name)}
-                for src in config.sources
-            ]
+            payload = await asyncio.to_thread(
+                lambda: [
+                    {"source": src.name, "files": kb.get_source_files(src.name)}
+                    for src in config.sources
+                ]
+            )
             return _cors_json({"sources": payload})
         except Exception:
             logger.exception("API sources tree (bulk) failed.")
@@ -1050,7 +1121,7 @@ def create_mcp(config: Config) -> FastMCP:
             configured = {src.name for src in config.sources}
             if name not in configured:
                 return _cors_json({"error": "Source not found"}, 404)
-            files = kb.get_source_files(name)
+            files = await asyncio.to_thread(kb.get_source_files, name)
             return _cors_json({"source": name, "files": files})
         except Exception:
             logger.exception("API source tree failed.")
@@ -1150,8 +1221,12 @@ def create_mcp(config: Config) -> FastMCP:
                 params.getlist("exclude_types"), params.getlist("exclude_type")
             )
             t0 = time.monotonic()
-            outcome = kb.search_documents_detailed(
-                query, n_results=limit, source_filter=source, exclude_types=exclude_types
+            outcome = await asyncio.to_thread(
+                kb.search_documents_detailed,
+                query,
+                n_results=limit,
+                source_filter=source,
+                exclude_types=exclude_types,
             )
             duration_ms = int((time.monotonic() - t0) * 1000)
             logger.info(
@@ -1207,7 +1282,8 @@ def create_mcp(config: Config) -> FastMCP:
             )
 
             kb = _get_kb()
-            response = req.client.messages.create(
+            response = await asyncio.to_thread(
+                req.client.messages.create,
                 model=req.model,
                 max_tokens=CHAT_MAX_TOKENS,
                 system=req.system_blocks,  # type: ignore[arg-type]
@@ -1228,7 +1304,8 @@ def create_mcp(config: Config) -> FastMCP:
                     if isinstance(block, ToolUseBlock):
                         tool_input = block.input if isinstance(block.input, dict) else {}
                         tool_t0 = time.monotonic()
-                        result_text = _execute_chat_tool(
+                        result_text = await asyncio.to_thread(
+                            _execute_chat_tool,
                             kb,
                             block.name,
                             tool_input,
@@ -1263,7 +1340,8 @@ def create_mcp(config: Config) -> FastMCP:
                 req.messages.append({"role": "user", "content": tool_results})  # type: ignore[arg-type]
                 _compact_old_tool_results(req.messages)
 
-                response = req.client.messages.create(
+                response = await asyncio.to_thread(
+                    req.client.messages.create,
                     model=req.model,
                     max_tokens=CHAT_MAX_TOKENS,
                     system=req.system_blocks,  # type: ignore[arg-type]
@@ -1284,9 +1362,13 @@ def create_mcp(config: Config) -> FastMCP:
             chat_messages.append({"role": "assistant", "content": reply})
 
             if req.conversation_id:
-                conversations.update(req.conversation_id, chat_messages, req.page_context)
+                await asyncio.to_thread(
+                    conversations.update, req.conversation_id, chat_messages, req.page_context
+                )
             else:
-                req.conversation_id = conversations.create(chat_messages, req.page_context)
+                req.conversation_id = await asyncio.to_thread(
+                    conversations.create, chat_messages, req.page_context
+                )
 
             duration_ms = int((time.monotonic() - t0) * 1000)
             logger.info(
@@ -1478,9 +1560,13 @@ def create_mcp(config: Config) -> FastMCP:
                 chat_messages.append({"role": "assistant", "content": reply})
 
                 if req.conversation_id:
-                    conversations.update(req.conversation_id, chat_messages, req.page_context)
+                    await asyncio.to_thread(
+                        conversations.update, req.conversation_id, chat_messages, req.page_context
+                    )
                 else:
-                    req.conversation_id = conversations.create(chat_messages, req.page_context)
+                    req.conversation_id = await asyncio.to_thread(
+                        conversations.create, chat_messages, req.page_context
+                    )
 
                 duration_ms = int((time.monotonic() - t0) * 1000)
                 logger.info(
@@ -1667,34 +1753,13 @@ def create_mcp(config: Config) -> FastMCP:
             return _cors_json({"error": "Internal error"}, 500)
 
     # ---- Tools ----------------------------------------------------------
+    #
+    # Each tool is an async shell that hands its sync ``_<tool>_body`` to _run_tool,
+    # which runs it on a worker thread and logs an mcp_tool_call event. The
+    # shells carry the signatures and docstrings FastMCP publishes to
+    # clients; the bodies do the blocking work.
 
-    @server.tool()
-    def search_docs(  # pyright: ignore[reportUnusedFunction]
-        query: str,
-        num_results: int = 10,
-        source: str = "",
-        exclude_types: str = "",
-    ) -> str:
-        """Semantic search across all indexed documentation from John's home
-        server infrastructure and software projects.
-
-        Use this to find documentation relevant to a natural language question,
-        e.g. "how does service X communicate with service Y", "what ports
-        are used on the foo VM", or "how is Prometheus configured".
-
-        Covers: project docs, dev journals, learning notes, engineering team
-        reports, runbooks, and architecture decision records.
-
-        Args:
-            query: Natural language search query.
-            num_results: Maximum number of results to return (default 10,
-                at most 50).
-            source: Optional source name to filter results to a specific
-                repository. Use list_sources to see available source names.
-            exclude_types: Comma-separated document types to exclude (e.g.
-                "not-docs" or "journal,not-docs"). Known types:
-                documentation, journal, prompt, not-docs.
-        """
+    def _search_docs_body(query: str, num_results: int, source: str, exclude_types: str) -> str:
         kb = _get_kb()
         num_results = max(1, min(num_results, _SEARCH_DOCS_MAX_RESULTS))
         exclude_list = [t.strip() for t in exclude_types.split(",") if t.strip()] or None
@@ -1728,7 +1793,65 @@ def create_mcp(config: Config) -> FastMCP:
         return "\n".join(output_parts)
 
     @server.tool()
-    def query_docs(  # pyright: ignore[reportUnusedFunction]
+    async def search_docs(  # pyright: ignore[reportUnusedFunction]
+        query: str,
+        num_results: int = 10,
+        source: str = "",
+        exclude_types: str = "",
+    ) -> str:
+        """Semantic search across all indexed documentation from John's home
+        server infrastructure and software projects.
+
+        Use this to find documentation relevant to a natural language question,
+        e.g. "how does service X communicate with service Y", "what ports
+        are used on the foo VM", or "how is Prometheus configured".
+
+        Covers: project docs, dev journals, learning notes, engineering team
+        reports, runbooks, and architecture decision records.
+
+        Args:
+            query: Natural language search query.
+            num_results: Maximum number of results to return (default 10,
+                at most 50).
+            source: Optional source name to filter results to a specific
+                repository. Use list_sources to see available source names.
+            exclude_types: Comma-separated document types to exclude (e.g.
+                "not-docs" or "journal,not-docs"). Known types:
+                documentation, journal, prompt, not-docs.
+        """
+        return await _run_tool(
+            "search_docs", _search_docs_body, query, num_results, source, exclude_types
+        )
+
+    def _query_docs_body(
+        source: str,
+        file_path_contains: str,
+        title_contains: str,
+        created_after: str,
+        created_before: str,
+        limit: int,
+        exclude_types: str,
+    ) -> str:
+        kb = _get_kb()
+        limit = max(1, min(limit, 100))
+        exclude_list = [t.strip() for t in exclude_types.split(",") if t.strip()] or None
+        docs = kb.query_documents(
+            source=source or None,
+            file_path_contains=file_path_contains or None,
+            title_contains=title_contains or None,
+            created_after=created_after or None,
+            created_before=created_before or None,
+            limit=limit,
+            exclude_types=exclude_list,
+        )
+
+        if not docs:
+            return "No matching documents found."
+
+        return json.dumps(docs, indent=2, default=str)
+
+    @server.tool()
+    async def query_docs(  # pyright: ignore[reportUnusedFunction]
         source: str = "",
         file_path_contains: str = "",
         title_contains: str = "",
@@ -1753,26 +1876,26 @@ def create_mcp(config: Config) -> FastMCP:
                 "not-docs"). Known types: documentation, journal, prompt,
                 not-docs.
         """
-        kb = _get_kb()
-        limit = max(1, min(limit, 100))
-        exclude_list = [t.strip() for t in exclude_types.split(",") if t.strip()] or None
-        docs = kb.query_documents(
-            source=source or None,
-            file_path_contains=file_path_contains or None,
-            title_contains=title_contains or None,
-            created_after=created_after or None,
-            created_before=created_before or None,
-            limit=limit,
-            exclude_types=exclude_list,
+        return await _run_tool(
+            "query_docs",
+            _query_docs_body,
+            source,
+            file_path_contains,
+            title_contains,
+            created_after,
+            created_before,
+            limit,
+            exclude_types,
         )
 
-        if not docs:
-            return "No matching documents found."
-
-        return json.dumps(docs, indent=2, default=str)
+    def _get_document_body(doc_id: str) -> str:
+        doc = _get_kb().get_document(doc_id)
+        if doc is None:
+            return f"Document '{doc_id}' not found."
+        return json.dumps(doc, indent=2, default=str)
 
     @server.tool()
-    def get_document(doc_id: str) -> str:  # pyright: ignore[reportUnusedFunction]
+    async def get_document(doc_id: str) -> str:  # pyright: ignore[reportUnusedFunction]
         """Retrieve a specific document by its ID.
 
         Document IDs have the format "source_name:relative/path" for parent
@@ -1781,36 +1904,25 @@ def create_mcp(config: Config) -> FastMCP:
         Args:
             doc_id: The document ID to retrieve.
         """
-        kb = _get_kb()
-        doc = kb.get_document(doc_id)
-        if doc is None:
-            return f"Document '{doc_id}' not found."
-        return json.dumps(doc, indent=2, default=str)
+        return await _run_tool("get_document", _get_document_body, doc_id)
+
+    def _list_sources_body() -> str:
+        summary = _get_kb().get_sources_summary()
+        if not summary:
+            return "No sources have been indexed yet."
+        return json.dumps(summary, indent=2, default=str)
 
     @server.tool()
-    def list_sources() -> str:  # pyright: ignore[reportUnusedFunction]
+    async def list_sources() -> str:  # pyright: ignore[reportUnusedFunction]
         """List all configured documentation sources and their indexing status.
 
         Returns source names, file counts, chunk counts, and last indexed time.
         """
-        kb = _get_kb()
-        summary = kb.get_sources_summary()
+        return await _run_tool("list_sources", _list_sources_body)
 
-        if not summary:
-            return "No sources have been indexed yet."
-
-        return json.dumps(summary, indent=2, default=str)
-
-    @server.tool()
-    def ingestion_status() -> str:  # pyright: ignore[reportUnusedFunction]
-        """Get detailed indexing status for all documentation sources.
-
-        Returns per-source stats including file counts, chunk counts,
-        last indexed time, and configured source names. Use this to
-        answer questions about whether sources are fully indexed.
-        """
-        kb = _get_kb()
-        summary = kb.get_sources_summary()
+    def _ingestion_status_body() -> str:
+        summary = _get_kb().get_sources_summary()
+        supervisor = _get_supervisor()
         configured = [s.name for s in config.sources]
 
         indexed_names = {s["source"] for s in summary}
@@ -1824,57 +1936,62 @@ def create_mcp(config: Config) -> FastMCP:
             "missing_sources": missing,
             "fully_indexed": len(missing) == 0
             and all(s.get("file_count", 0) > 0 for s in summary),
+            "ingestion_running": supervisor.ingestion_running,
+            "last_ingestion": supervisor.last_ingestion,
+            "last_ingestion_failure": supervisor.last_failure,
+            "current_progress": supervisor.current_progress,
         }
         return json.dumps(result, indent=2, default=str)
 
     @server.tool()
-    def reindex(source: str = "") -> str:  # pyright: ignore[reportUnusedFunction]
-        """Trigger an immediate re-indexing of documentation sources.
+    async def ingestion_status() -> str:  # pyright: ignore[reportUnusedFunction]
+        """Get detailed indexing status for all documentation sources.
 
-        Args:
-            source: Optional source name to re-index only that source.
-                   If empty, re-indexes all sources.
+        Returns per-source stats including file counts, chunk counts,
+        last indexed time, and configured source names. Use this to
+        answer questions about whether sources are fully indexed.
+
+        Also reports the ingestion cycle: whether one is running now
+        (``ingestion_running``, with ``current_progress``), and the last
+        success (``last_ingestion``) and failure
+        (``last_ingestion_failure``). Poll this after ``reindex``.
         """
+        return await _run_tool("ingestion_status", _ingestion_status_body)
+
+    def _reindex_body(source: str, force: bool) -> str:
+        configured = [s.name for s in config.sources]
+        if source and source not in configured:
+            raise ValueError(
+                f"Unknown source {source!r}. Configured sources: "
+                + (", ".join(configured) or "none")
+                + "."
+            )
         # Route through the supervisor so the cycle runs in the worker
         # subprocess. Calling Ingester.run_once() directly here would load
         # the ONNX embedding model into the server's RSS, defeating the
-        # subprocess-isolation that protects the request loop.
-        supervisor = _get_supervisor()
-        sources = [source] if source else None
-        t0 = time.monotonic()
-        try:
-            stats = supervisor.run_subprocess_cycle(sources=sources)
-        except IngestionAlreadyRunning:
-            return json.dumps({"status": "already_running"}, indent=2)
-        except IngestionTimeout as exc:
-            return json.dumps({"status": "timeout", "error": str(exc)}, indent=2)
-        duration_ms = int((time.monotonic() - t0) * 1000)
-        logger.info(
-            "reindex completed duration_ms=%d stats=%s",
-            duration_ms,
-            stats,
-            extra={"event": "reindex", "duration_ms": duration_ms, "stats": stats},
+        # subprocess isolation that protects the request loop.
+        result = _start_background_cycle(
+            _get_supervisor(), [source] if source else None, force, "reindex"
         )
-
-        if stats is None:
-            failure = supervisor.last_failure or {}
-            return json.dumps({"status": "failed", **failure}, indent=2)
-
-        if source and source not in stats:
-            return f"Source '{source}' not found."
-
-        return json.dumps(stats, indent=2, default=str)
+        return json.dumps(result, indent=2)
 
     @server.tool()
-    def get_bookmarks(user_id: str = "default") -> str:  # pyright: ignore[reportUnusedFunction]
-        """Get the user's bookmarked/starred/favourite documents.
+    async def reindex(source: str = "", force: bool = False) -> str:  # pyright: ignore[reportUnusedFunction]
+        """Start a re-index of documentation sources in the background.
 
-        Returns document metadata for all bookmarked documents. Use this
-        when the user mentions their bookmarks, starred docs, or favourites.
+        Returns at once with ``{"status": "started", ...}``, or
+        ``{"status": "already_running"}`` when a cycle is in flight. A cycle
+        takes minutes; poll ingestion_status for progress and the outcome.
 
         Args:
-            user_id: User ID (default: 'default').
+            source: Optional source name to re-index only that source.
+                If empty, re-indexes all sources. An unknown name is an
+                error.
+            force: Re-embed every file, even unchanged ones.
         """
+        return await _run_tool("reindex", _reindex_body, source, force)
+
+    def _get_bookmarks_body(user_id: str) -> str:
         bookmarks_store = _get_bookmarks()
         kb = _get_kb()
         bookmarks = bookmarks_store.list_all(user_id)
@@ -1893,6 +2010,18 @@ def create_mcp(config: Config) -> FastMCP:
                 }
             )
         return json.dumps(enriched, indent=2, default=str)
+
+    @server.tool()
+    async def get_bookmarks(user_id: str = "default") -> str:  # pyright: ignore[reportUnusedFunction]
+        """Get the user's bookmarked/starred/favourite documents.
+
+        Returns document metadata for all bookmarked documents. Use this
+        when the user mentions their bookmarks, starred docs, or favourites.
+
+        Args:
+            user_id: User ID (default: 'default').
+        """
+        return await _run_tool("get_bookmarks", _get_bookmarks_body, user_id)
 
     return server
 

@@ -320,6 +320,16 @@ class TestToolContract:
         assert "order_by" in result
         assert "modified" in result
 
+    def test_query_docs_bad_date_is_tool_error(self, app):
+        with pytest.raises(ToolError, match="modified_after"):
+            _call_tool(app, "query_docs", modified_after="yesterday")
+
+    def test_chat_query_docs_bad_date_is_text(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(kb, "query_docs", {"created_after": "last week"})
+        assert "created_after" in result
+        assert "ISO" in result
+
     def test_chat_schema_has_new_query_filters(self):
         query = next(t for t in server_module.CHAT_TOOLS if t["name"] == "query_docs")
         props = query["input_schema"]["properties"]

@@ -2286,3 +2286,30 @@ def test_reconcile_pages_through_chroma(kb, monkeypatch):
 
     assert kb._reconcile_chroma_types() is True
     assert {_chroma_type(kb, i) for i in ids} == {"journal"}
+
+
+@pytest.mark.parametrize(
+    "arg", ["created_after", "created_before", "modified_after", "modified_before"]
+)
+@pytest.mark.parametrize("value", ["yesterday", "2026-13-01", "12/01/2026", "2026-12-01 junk"])
+def test_query_documents_rejects_bad_dates(kb, arg, value):
+    """A loose date would compare as a string and silently filter wrong (W8 gate N2)."""
+    with pytest.raises(ValueError, match=arg):
+        kb.query_documents(**{arg: value})
+
+
+@pytest.mark.parametrize(
+    "value", ["2026-12-01", "2026-12-01T08:00", "2026-12-01T08:00:00+00:00", "2026-12-01T08:00Z"]
+)
+def test_query_documents_accepts_iso_dates(kb, value):
+    kb.query_documents(modified_after=value)
+
+
+def test_query_documents_bare_date_bounds(kb):
+    """A bare date includes its day in *_after and excludes it in *_before (W8 gate N1)."""
+    _seed_dated(kb, "src:day.md", "2026-12-01T09:30:00+00:00")
+    assert [d["doc_id"] for d in kb.query_documents(modified_after="2026-12-01")] == ["src:day.md"]
+    assert kb.query_documents(modified_before="2026-12-01") == []
+    assert [d["doc_id"] for d in kb.query_documents(modified_before="2026-12-02")] == [
+        "src:day.md"
+    ]

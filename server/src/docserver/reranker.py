@@ -2,7 +2,9 @@
 
 Mirrors the patterns in :mod:`docserver.embedding`: lazy download from HF Hub
 with a pinned revision, ``functools.cached_property`` for the ONNX session and
-tokenizer, and a singleton accessed via :func:`get_reranker`. The Dockerfile
+tokenizer (built once under a lock), inference inside the shared
+:data:`~docserver.embedding.INFERENCE_SLOT`, and a singleton accessed via
+:func:`get_reranker`. The Dockerfile
 pre-bakes the model into ``/app/reranker-cache`` so production never has to
 hit the network on cold start.
 
@@ -16,12 +18,15 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import numpy.typing as npt
+
+from docserver.embedding import INFERENCE_SLOT
 
 if TYPE_CHECKING:
     from docserver.knowledge_base import SearchResult
@@ -115,6 +120,9 @@ class OnnxCrossEncoder:
     def __init__(self, model_dir: str | Path | None = None) -> None:
         self._model_dir = Path(model_dir) if model_dir else _default_reranker_dir()
         self._model_ready = False
+        # Guards the lazy load: functools.cached_property has no lock, so
+        # concurrent first calls would each build an ONNX session.
+        self._load_lock = threading.Lock()
 
         try:
             import onnxruntime
@@ -164,12 +172,24 @@ class OnnxCrossEncoder:
         """
         return "_session" in self.__dict__
 
+    def _load(self) -> None:
+        """Make sure the model files, tokenizer and ONNX session are ready.
+
+        Idempotent and cheap once loaded. The lock means concurrent first
+        calls build exactly one session.
+        """
+        with self._load_lock:
+            self._ensure_model()
+            _ = self._tokenizer
+            _ = self._session
+
     def unload(self) -> bool:
         unloaded = False
-        for attr in ("_session", "_tokenizer"):
-            if attr in self.__dict__:
-                del self.__dict__[attr]
-                unloaded = True
+        with INFERENCE_SLOT, self._load_lock:
+            for attr in ("_session", "_tokenizer"):
+                if attr in self.__dict__:
+                    del self.__dict__[attr]
+                    unloaded = True
         if unloaded:
             logger.info(
                 "Reranker model unloaded from memory",
@@ -248,9 +268,10 @@ class OnnxCrossEncoder:
     ) -> list[SearchResult]:
         if not candidates:
             return []
-        self._ensure_model()
         passages = [c["content"] for c in candidates]
-        scores = self._score_pairs(query, passages)
+        with INFERENCE_SLOT:
+            self._load()
+            scores = self._score_pairs(query, passages)
 
         # Build a parallel list of reranked candidates with the rerank score
         # added; preserve the original L1 ``score`` field for debugging.
@@ -265,14 +286,20 @@ class OnnxCrossEncoder:
 
 
 _reranker: OnnxCrossEncoder | None = None
+_reranker_lock = threading.Lock()
 
 
 def get_reranker() -> OnnxCrossEncoder:
-    """Return the process-global reranker singleton (lazily constructed)."""
+    """Return the process-global reranker singleton (lazily constructed).
+
+    Locked so concurrent first searches share one instance, and so one
+    ONNX session.
+    """
     global _reranker
-    if _reranker is None:
-        _reranker = OnnxCrossEncoder()
-    return _reranker
+    with _reranker_lock:
+        if _reranker is None:
+            _reranker = OnnxCrossEncoder()
+        return _reranker
 
 
 def reranker_is_loaded() -> bool:

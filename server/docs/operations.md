@@ -36,12 +36,23 @@ returns JSON with the overall status, a per-source breakdown and the state of th
   "ingestion_running": false,
   "current_progress": null,
   "chat_model_valid": true,
-  "chat_model_error": null
+  "chat_model_error": null,
+  "chat_available": true,
+  "search": {
+    "searches": 412,
+    "degraded_searches": 1,
+    "last_search_at": "2026-03-30T12:04:10+00:00",
+    "last_search_degraded": false,
+    "last_degraded_at": "2026-03-29T08:00:02+00:00",
+    "last_degraded_stages": ["rerank"],
+    "last_errors": {"rerank": "..."}
+  }
 }
 ```
 
-`status` is `healthy`, `degraded` (Chroma is unreachable, or any source is in `warning` or `error`) or `error` (every
-source is in `error` or `unknown`).
+`status` is `healthy`, `degraded` (Chroma is unreachable, any source is in `warning` or `error`, or the last search
+was degraded within the past 15 minutes) or `error` (every source is in `error` or `unknown`). A degraded search only
+moves `healthy` to `degraded`; it never hides an `error`.
 
 Each source entry includes:
 
@@ -70,8 +81,13 @@ The top-level response also includes:
   - `{"phase": "syncing"}` -- syncing all sources (git fetch/pull).
   - `{"phase": "discovery_done", "total_docs": N, "sources_changed": M, "sources_total": K}` -- the discovery pass has finished walking files and computing hashes; `N` is the number of documents that need re-embedding.
   - `{"phase": "processing", "current": X, "total": N, "source": "...", "doc": "..."}` -- emitted before each individual file is parsed, chunked, and upserted. `current` advances 1..N across all sources.
-- `chat_model_valid` -- `false` if the configured `DOCSERVER_CHAT_MODEL` was rejected by the Anthropic API at startup (e.g. invalid alias). When `false`, both `/api/chat` and `/api/chat/stream` short-circuit with HTTP 503 and the webapp can disable its chat UI proactively. The probe is skipped if `ANTHROPIC_API_KEY` is unset, leaving this field `true` (validity is assumed).
+- `chat_model_valid` -- `false` if the startup probe was refused: the configured `DOCSERVER_CHAT_MODEL` does not exist (404), or the API key is invalid or lacks permission (401/403). When `false`, both `/api/chat` and `/api/chat/stream` short-circuit with HTTP 503. Other API errors and network errors count as transient and leave it `true`. The probe is skipped if `ANTHROPIC_API_KEY` is unset, leaving this field `true`. A bad key never stops the server from starting.
 - `chat_model_error` -- the Anthropic error message that caused the probe to fail, or `null`.
+- `chat_available` -- `chat_model_valid` and a non-empty `ANTHROPIC_API_KEY`. The webapp uses it to turn its chat UI off.
+- `search` -- search health since the process started: `searches` and `degraded_searches` counters,
+  `last_search_at`, `last_search_degraded`, and the most recent degraded search's `last_degraded_at`,
+  `last_degraded_stages` (`embed`, `dense`, `bm25`, `rerank`) and `last_errors` (stage → message). The
+  `last_degraded_*` fields outlive a later healthy search.
 
 Returns **503** with `{"status": "error"}` if the knowledge base is unreachable.
 
@@ -127,6 +143,14 @@ Key log events (filter with `grep '"event":'`):
 |-------|-------------|-------------|
 | `config` | `source` | Config file loaded, each source configured |
 | `kb_init` | -- | SQLite and ChromaDB initialization |
+| `doc_types_chroma_dirty` | -- | The doc-type sync to Chroma failed during a backfill. The server set the `meta` flag `doc_types_chroma_dirty=1` and did not record the rules hash, so the next start reconciles |
+| `doc_types_chroma_sync_failed` | -- | A batch of Chroma type updates failed (traceback attached) |
+| `doc_types_chroma_reconciled` | `fixed` | The startup reconcile paged through Chroma and fixed `fixed` chunks whose `type` differed from SQLite |
+| `doc_types_chroma_reconcile_failed` | -- | The reconcile failed; the flag stays set and the next start tries again |
+| `chat_model_probe_ok` / `chat_model_probe_skipped` | `model` | The startup chat probe passed, or was skipped because `ANTHROPIC_API_KEY` is empty |
+| `chat_model_probe_failed` | `model` | The chat model does not exist (404); chat is off |
+| `chat_model_probe_auth_failed` | `model`, `status_code` | The key was refused (401/403); chat is off |
+| `chat_model_probe_api_error` / `chat_model_probe_network_error` | `model` | Another API error or no connection; treated as transient, chat stays on |
 | `startup` | -- | Server started with poll interval and data dir |
 | `model_cached` | -- | Embedding model loaded from persistent cache |
 | `model_download_start/done` | -- | Embedding model being downloaded |
@@ -161,6 +185,7 @@ Key log events (filter with `grep '"event":'`):
 | `ingestion_done` | `stats` | Full cycle completion |
 | `search` | `duration_ms`, `embed_ms`, `dense_ms`, `bm25_ms`, `fuse_ms`, `rerank_ms`, `total_ms`, `dense_n`, `bm25_n`, `l1_n`, `embed_cold`, `rerank_cold`, `degraded`, `ingestion_running`, `rss_mb`, `swap_mb`, `caller` | One search from the `search_docs` MCP tool (`caller="mcp"`) or the chat agent's tool (`caller="chat"`). Count MCP searches with `caller="mcp"`. `*_ms` time each stage, `*_n` count each leg's candidates, `*_cold` mark a model loaded by this search, and `degraded` lists stages that failed. `rss_mb` and `swap_mb` come from `/proc/self/status` and are null off Linux |
 | `api_search` | same as `search` | One `/api/search` request (the webapp's search box), with `caller="api"` |
+| `embed_failed` / `dense_search_failed` / `bm25_search_failed` / `reranker_failed` | -- | One search stage failed; the search continues without it and lists the stage in `degraded` |
 | `mcp_tool_call` | `tool`, `duration_ms`, `ok`, `error_type` | One MCP tool call. INFO on success, WARNING on failure. A call the client cancels logs `ok=false`, `error_type=CancelledError` |
 | `reindex` / `rescan` | `duration_ms`, `stats` | A cycle started by the `reindex` MCP tool or `POST /rescan` finished. Logged when the background cycle ends, not when the call returns |
 | `reindex_noop_already_running` / `rescan_noop_already_running` | `force`, `sources` | The trigger found a cycle already in flight and started nothing |
@@ -307,6 +332,18 @@ If you push changes to a source repo but the docserver logs keep showing `"All N
 4. Check logs for ingestion errors on the source you expect results from.
 5. Look for `no_files_matched` events which include directory contents and pattern diagnostics.
 6. **Top result doesn't contain the literal query string?** That's not necessarily a bug. The hybrid search pipeline runs BM25 and dense in parallel, fused with RRF, then reranked. If the source you filtered by has zero chunks containing the literal token, BM25 contributes nothing and the dense leg returns its nearest semantic neighbours — none of which need to contain the literal string. Check directly with: `docker exec documentation-server python3 -c 'import sqlite3; print(sqlite3.connect("/data/documents.db").execute("SELECT COUNT(*) FROM chunks_fts WHERE source=? AND chunks_fts MATCH ?", ("SOURCE_NAME", "TOKEN")).fetchone()[0])'`. If the count is 0, the source genuinely lacks that term.
+
+### Search reports degraded
+
+`/health` → `search.last_degraded_stages` names the failed stages and `search.last_errors` the errors; `search_docs`
+says the same in its first line, and `/api/search` in `X-Search-Degraded`. Grep the logs for the matching event:
+
+- `embed` → `embed_failed`: the query embedder could not load or run (check memory and `DOCSERVER_MODEL_DIR`).
+- `dense` → `dense_search_failed`: the Chroma lookup failed (check `chroma_alive` and the sidecar's logs).
+- `bm25` → `bm25_search_failed`: the FTS5 query failed (check the SQLite volume).
+- `rerank` → `reranker_failed`: the cross-encoder could not load or run; results fall back to the L1 order.
+
+The status returns to `healthy` 15 minutes after the last degraded search, or sooner once a search succeeds.
 
 ### Container OOM during search
 

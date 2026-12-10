@@ -30,6 +30,8 @@
 - At startup the server probes the configured chat model with `models.retrieve`. A rejected model marks chat
   unavailable (`chat_model_valid=false` in `/health`, 503 from the chat endpoints) and the server keeps serving search
   and documents. No key skips the probe. (0003)
+- A refused key (401/403) turns chat off the same way, and other API errors count as transient; the server starts
+  either way. (Extends 0003 as of 2026-12-10, W9; no ADR of its own.)
 - Anthropic errors map to HTTP: `RateLimitError` → 429, `NotFoundError`/`BadRequestError` → 500,
   `APIConnectionError`/`InternalServerError` → 502. (0003)
 

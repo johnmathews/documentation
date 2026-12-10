@@ -74,6 +74,10 @@ The chunk's full text...
 `doc_id` is the parent document, ready for `get_document`. `score` is the reranker's logit (higher is better). With no
 match the tool returns `No matching documents found.`
 
+When a pipeline stage failed, the first line says so, for example
+`Note: search degraded — rerank failed; these results come from the stages that worked.` The stages are `embed`,
+`dense`, `bm25` and `rerank`. `/health` → `search` records the same failure.
+
 ### `query_docs` -- Structured metadata query
 
 Query parent-document metadata by source, path, title, date range or type. Useful for questions like "list all docs in
@@ -92,9 +96,11 @@ source Y" or "what changed after date Z". Returns a JSON list.
 | `limit`              | `int` | `20`        | Maximum number of results, clamped to 1--100.                    |
 | `exclude_types`      | `str` | `""`        | Comma-separated doc types to leave out.                          |
 
-Date bounds compare as strings with the stored ISO timestamps. A bare date includes its whole day in `*_after` and
-excludes it in `*_before`, so `created_after="2026-12-01", created_before="2026-12-08"` is that week. A full timestamp
-bound is inclusive. A value that is not ISO 8601 (such as `"yesterday"`) and an unknown `order_by` are errors.
+Dates must be extended ISO 8601: `YYYY-MM-DD`, optionally followed by `THH:MM`, seconds, fractions and `Z` or
+`±HH:MM`. Anything else is an error, including `"yesterday"`, the basic form (`20261201`), week dates (`2026-W49`) and
+a space instead of `T`; so is an unknown `order_by`. Date bounds compare as strings with the stored ISO timestamps. A
+bare date includes its whole day in `*_after` and excludes it in `*_before`, so `created_after="2026-12-01",
+created_before="2026-12-08"` is that week. A full timestamp bound is inclusive.
 `created_at` comes from git history; `modified_at` is the file's mtime in the server's clone, so it moves when a pull
 rewrites the file, not only when someone edits it.
 
@@ -164,8 +170,11 @@ configuration.
     "flush_count": 3
   },
   "last_ingestion_failure": null,
+  "chroma_alive": true,
   "chat_model_valid": true,
-  "chat_model_error": null
+  "chat_model_error": null,
+  "chat_available": true,
+  "search": {"searches": 412, "degraded_searches": 1, "last_search_degraded": false /* ... */ }
 }
 ```
 
@@ -178,8 +187,13 @@ Notable fields:
   `DOCSERVER_INGEST_STALL_TIMEOUT`. Its `reason` names which.
 - `ingestion_running` / `current_progress` — whether a cycle is in flight, and how far it has got.
 - `chat_model_valid` / `chat_model_error` — set by a startup probe that calls `models.retrieve(DOCSERVER_CHAT_MODEL)`
-  on the Anthropic API. When false, `/api/chat` and `/api/chat/stream` short-circuit with HTTP 503 instead of letting
-  every request fail at the API call.
+  on the Anthropic API. An unknown model (404) or a refused key (401/403) sets it false, and `/api/chat` and
+  `/api/chat/stream` then answer HTTP 503 instead of failing at the API call. Other API errors count as transient.
+  The server starts either way.
+- `chat_available` — `chat_model_valid` and a key is set; the webapp hides chat when it is false.
+- `chroma_alive` — whether a live ping to the Chroma sidecar succeeded.
+- `search` — search counters and the last degraded search (its time, failed stages and errors). A degraded search in
+  the last 15 minutes turns a `healthy` status into `degraded`.
 
 **503 Service Unavailable** — knowledge base is unreachable or errored:
 
@@ -218,9 +232,10 @@ write it into a local `.env` file (Docker Compose auto-loads `.env` from the pro
 echo "ANTHROPIC_API_KEY=sk-ant-..." >> .env
 ```
 
-If you do not need chat, leave `ANTHROPIC_API_KEY` empty. Search, the web UI and the MCP tools work without it; the
-chat endpoints answer 503 "ANTHROPIC_API_KEY not configured on server". A key the API rejects does not stop the server
-either: it starts with chat marked unavailable in `/health`.
+If you do not need chat, leave `ANTHROPIC_API_KEY` empty or set any placeholder. Search, the web UI and the MCP tools
+work without a real key. The server always starts: with no key the chat endpoints answer 503 "ANTHROPIC_API_KEY not
+configured on server", and with a key the API refuses (401/403) the startup probe turns chat off and `/health` reports
+`chat_available: false`.
 
 ### 3. Run with Docker Compose
 

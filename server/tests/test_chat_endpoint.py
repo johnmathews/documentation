@@ -325,9 +325,11 @@ class TestChatEndpoint:
         assert response.status_code == 502
         assert "unreachable" in response.json()["error"].lower()
 
-    def test_options_returns_cors(self, client):
+    def test_options_not_allowed(self, client):
+        """Same-origin only (W9): no CORS preflight, so OPTIONS is not a route."""
         response = client.options("/api/chat")
-        assert response.status_code == 200
+        assert response.status_code == 405
+        assert "access-control-allow-origin" not in response.headers
 
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_with_conversation_id(self, client):
@@ -433,9 +435,11 @@ class TestChatStreamEndpoint:
         )
         assert response.status_code == 400
 
-    def test_options_returns_cors(self, client):
+    def test_options_not_allowed(self, client):
+        """Same-origin only (W9): no CORS preflight, so OPTIONS is not a route."""
         response = client.options("/api/chat/stream")
-        assert response.status_code == 200
+        assert response.status_code == 405
+        assert "access-control-allow-origin" not in response.headers
 
     @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
     def test_simple_stream(self, client):

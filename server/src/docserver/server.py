@@ -43,6 +43,7 @@ from docserver.ingestion_supervisor import (
 from docserver.knowledge_base import (
     QUERY_ORDERS,
     KnowledgeBase,
+    SearchHealth,
     SourceStatus,
     SourceSummary,
 )
@@ -73,8 +74,9 @@ def _probe_chat_model(chat_model: str) -> None:
     /health endpoint can surface the result and the chat handlers can
     short-circuit cleanly. No-op if ``ANTHROPIC_API_KEY`` is unset — without
     a key we cannot probe and must assume the configuration is valid until
-    a real request arrives. A network-level failure during the probe is
-    treated as transient and does not mark the model invalid.
+    a real request arrives. A rejected key (401/403) marks chat unavailable.
+    A network failure or any other API error is treated as transient and does
+    not. No Anthropic error escapes, so a bad key cannot stop the server.
     """
     global _chat_model_valid, _chat_model_error
     if not os.environ.get("ANTHROPIC_API_KEY"):
@@ -100,11 +102,29 @@ def _probe_chat_model(chat_model: str) -> None:
                 "error": exc.message,
             },
         )
+    except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
+        _chat_model_valid = False
+        _chat_model_error = f"Anthropic API rejected the API key: {exc.message}"
+        logger.error(
+            "Chat model probe failed: the Anthropic API rejected ANTHROPIC_API_KEY — "
+            "/api/chat will return 503 until the key is corrected and the server restarted.",
+            extra={
+                "event": "chat_model_probe_auth_failed",
+                "model": chat_model,
+                "status_code": exc.status_code,
+            },
+        )
     except anthropic.APIConnectionError as exc:
         logger.warning(
             "Chat model probe could not reach Anthropic API: %s — assuming valid.",
             exc,
             extra={"event": "chat_model_probe_network_error", "model": chat_model},
+        )
+    except anthropic.APIError as exc:
+        logger.warning(
+            "Chat model probe got an API error: %s — assuming valid.",
+            exc,
+            extra={"event": "chat_model_probe_api_error", "model": chat_model},
         )
     else:
         _chat_model_valid = True
@@ -584,16 +604,26 @@ def _get_bookmarks() -> BookmarkStore:
     return _bookmarks
 
 
-def _cors_json(data: object, status_code: int = 200) -> JSONResponse:
-    """Return a JSONResponse with CORS headers for the UI."""
-    return JSONResponse(data, status_code=status_code, headers=_CORS_HEADERS)
+# /health reads "degraded" for a degraded last search only this long after
+# it, so one blip on a quiet server does not leave it degraded indefinitely.
+_SEARCH_DEGRADED_WINDOW_S = 15 * 60
 
 
-_CORS_HEADERS = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
-}
+def _search_degraded_now(search: SearchHealth) -> bool:
+    """Whether the last search was degraded and ran within the window."""
+    degraded_at = search["last_degraded_at"]
+    if not search["last_search_degraded"] or degraded_at is None:
+        return False
+    age = datetime.now(UTC) - datetime.fromisoformat(degraded_at)
+    return age.total_seconds() <= _SEARCH_DEGRADED_WINDOW_S
+
+
+def _json(
+    data: object, status_code: int = 200, headers: dict[str, str] | None = None
+) -> JSONResponse:
+    """A JSON response. The webapp calls the API server-side, same-origin, so
+    there are no CORS headers."""
+    return JSONResponse(data, status_code=status_code, headers=headers)
 
 
 @dataclass
@@ -623,7 +653,7 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
     body: dict[str, Any] = await request.json()  # pyright: ignore[reportExplicitAny, reportAny]
     message: str = body.get("message", "")  # pyright: ignore[reportAny]
     if not message:
-        return _cors_json({"error": "Missing 'message'"}, 400)
+        return _json({"error": "Missing 'message'"}, 400)
 
     current_doc_id: str | None = body.get("doc_id")  # pyright: ignore[reportAny]
     page_context: dict[str, str] | None = body.get("page_context")  # pyright: ignore[reportAny]
@@ -676,7 +706,7 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
 
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
-        return _cors_json({"error": "ANTHROPIC_API_KEY not configured on server"}, 503)
+        return _json({"error": "ANTHROPIC_API_KEY not configured on server"}, 503)
 
     model = os.environ.get("DOCSERVER_CHAT_MODEL", CHAT_MODEL)
     client = _get_anthropic_client(api_key)
@@ -969,6 +999,9 @@ def create_mcp(config: Config) -> FastMCP:
                 overall = "degraded"
             else:
                 overall = "healthy"
+            search = kb.search_health()
+            if _search_degraded_now(search) and overall == "healthy":
+                overall = "degraded"
 
             return JSONResponse(
                 {
@@ -986,6 +1019,9 @@ def create_mcp(config: Config) -> FastMCP:
                     "current_progress": _get_supervisor().current_progress,
                     "chat_model_valid": _chat_model_valid,
                     "chat_model_error": _chat_model_error,
+                    "chat_available": _chat_model_valid
+                    and bool(os.environ.get("ANTHROPIC_API_KEY")),
+                    "search": search,
                 }
             )
         except Exception:
@@ -1025,10 +1061,10 @@ def create_mcp(config: Config) -> FastMCP:
         try:
             kb = _get_kb()
             tree = await asyncio.to_thread(kb.get_document_tree)
-            return _cors_json(tree)
+            return _json(tree)
         except Exception:
             logger.exception("API tree failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
     @server.custom_route("/api/sources/tree", methods=["GET"])
     async def api_sources_tree(_request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
@@ -1049,10 +1085,10 @@ def create_mcp(config: Config) -> FastMCP:
                     for src in config.sources
                 ]
             )
-            return _cors_json({"sources": payload})
+            return _json({"sources": payload})
         except Exception:
             logger.exception("API sources tree (bulk) failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
     @server.custom_route("/api/sources/{name}/tree", methods=["GET"])
     async def api_source_tree(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
@@ -1067,12 +1103,12 @@ def create_mcp(config: Config) -> FastMCP:
             name = unquote(raw_name)
             configured = {src.name for src in config.sources}
             if name not in configured:
-                return _cors_json({"error": "Source not found"}, 404)
+                return _json({"error": "Source not found"}, 404)
             files = await asyncio.to_thread(kb.get_source_files, name)
-            return _cors_json({"source": name, "files": files})
+            return _json({"source": name, "files": files})
         except Exception:
             logger.exception("API source tree failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
     @server.custom_route("/api/documents/{doc_id:path}", methods=["GET"])
     async def api_get_document(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
@@ -1083,11 +1119,11 @@ def create_mcp(config: Config) -> FastMCP:
             doc_id = unquote(raw_doc_id)
             doc = kb.get_document(doc_id)
             if doc is None:
-                return _cors_json({"error": "Not found"}, 404)
-            return _cors_json(doc)
+                return _json({"error": "Not found"}, 404)
+            return _json(doc)
         except Exception:
             logger.exception("API get_document failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
     @server.custom_route("/api/files/{doc_id:path}", methods=["GET"])
     async def api_get_file(request: Request) -> JSONResponse | FileResponse:  # pyright: ignore[reportUnusedFunction]
@@ -1098,7 +1134,7 @@ def create_mcp(config: Config) -> FastMCP:
             doc_id = unquote(raw_file_doc_id)
             doc = kb.get_document(doc_id)
             if doc is None:
-                return _cors_json({"error": "Not found"}, 404)
+                return _json({"error": "Not found"}, 404)
 
             source_name = str(doc["source"])
             file_path = str(doc["file_path"])
@@ -1110,7 +1146,7 @@ def create_mcp(config: Config) -> FastMCP:
                     repo_source = src
                     break
             if repo_source is None:
-                return _cors_json({"error": "Source not found"}, 404)
+                return _json({"error": "Source not found"}, 404)
 
             # Resolve the absolute path on disk.
             if repo_source.is_remote:
@@ -1124,10 +1160,10 @@ def create_mcp(config: Config) -> FastMCP:
             try:
                 _ = absolute_path.resolve().relative_to(repo_root.resolve())
             except ValueError:
-                return _cors_json({"error": "Invalid path"}, 400)
+                return _json({"error": "Invalid path"}, 400)
 
             if not absolute_path.is_file():
-                return _cors_json({"error": "File not found on disk"}, 404)
+                return _json({"error": "File not found on disk"}, 404)
 
             media_type = mimetypes.guess_type(str(absolute_path))[0] or "application/octet-stream"
             return FileResponse(
@@ -1138,7 +1174,7 @@ def create_mcp(config: Config) -> FastMCP:
             )
         except Exception:
             logger.exception("API get_file failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
     @server.custom_route("/api/search", methods=["GET"])
     async def api_search(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
@@ -1157,13 +1193,13 @@ def create_mcp(config: Config) -> FastMCP:
             params = request.query_params
             query = params.get("q", "")
             if not query:
-                return _cors_json({"error": "Missing 'q' parameter"}, 400)
+                return _json({"error": "Missing 'q' parameter"}, 400)
             source = params.get("source", "") or None
             raw_limit = params.get("limit", "20")
             try:
                 limit = max(1, min(int(raw_limit), 100))
             except ValueError:
-                return _cors_json({"error": f"'limit' must be an integer, got {raw_limit!r}"}, 400)
+                return _json({"error": f"'limit' must be an integer, got {raw_limit!r}"}, 400)
             exclude_types = _parse_exclude_types(
                 params.getlist("exclude_types"), params.getlist("exclude_type")
             )
@@ -1185,19 +1221,20 @@ def create_mcp(config: Config) -> FastMCP:
                     "api_search", outcome, duration_ms, "api", _ingestion_running()
                 ),
             )
-            return _cors_json(outcome.results)
+            headers = (
+                {"X-Search-Degraded": ",".join(outcome.degraded)} if outcome.degraded else None
+            )
+            return _json(outcome.results, headers=headers)
         except Exception:
             logger.exception("API search failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
-    @server.custom_route("/api/chat", methods=["POST", "OPTIONS"])
+    @server.custom_route("/api/chat", methods=["POST"])
     async def api_chat(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Agentic chat endpoint with tool use and prompt caching.
 
         Body: {message, doc_id?, page_context?, history?, conversation_id?}
         """
-        if request.method == "OPTIONS":
-            return _cors_json({})
 
         if not _chat_model_valid:
             logger.warning(
@@ -1205,7 +1242,7 @@ def create_mcp(config: Config) -> FastMCP:
                 _chat_model_error,
                 extra={"event": "chat_rejected_misconfigured", "error": _chat_model_error},
             )
-            return _cors_json(
+            return _json(
                 {"error": f"Chat is misconfigured: {_chat_model_error or 'invalid model'}"},
                 503,
             )
@@ -1337,37 +1374,35 @@ def create_mcp(config: Config) -> FastMCP:
                 },
             )
 
-            return _cors_json({"reply": reply, "conversation_id": req.conversation_id})
+            return _json({"reply": reply, "conversation_id": req.conversation_id})
 
         except anthropic.RateLimitError:
             logger.warning("Anthropic rate limit hit in chat.", extra={"event": "chat_rate_limit"})
-            return _cors_json(
+            return _json(
                 {"error": "Rate limit reached — please wait a moment and try again."}, 429
             )
         except (anthropic.NotFoundError, anthropic.BadRequestError) as exc:
             logger.exception("Anthropic config error in chat.")
-            return _cors_json({"error": f"AI service config error: {exc.message}"}, 500)
+            return _json({"error": f"AI service config error: {exc.message}"}, 500)
         except (anthropic.APIConnectionError, anthropic.InternalServerError) as exc:
             logger.exception("Anthropic upstream unreachable in chat.")
-            return _cors_json({"error": f"AI service unreachable: {exc.message}"}, 502)
+            return _json({"error": f"AI service unreachable: {exc.message}"}, 502)
         except anthropic.APIError as exc:
             logger.exception("Anthropic API error in chat.")
-            return _cors_json({"error": f"AI service error: {exc.message}"}, 500)
+            return _json({"error": f"AI service error: {exc.message}"}, 500)
         except Exception:
             logger.exception("API chat failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
     # ---- Streaming Chat (SSE) --------------------------------------------
 
-    @server.custom_route("/api/chat/stream", methods=["POST", "OPTIONS"])
+    @server.custom_route("/api/chat/stream", methods=["POST"])
     async def api_chat_stream(request: Request) -> JSONResponse | EventSourceResponse:  # pyright: ignore[reportUnusedFunction]
         """Streaming chat endpoint using Server-Sent Events.
 
         Sends tool-use progress events during the agentic loop, then the
         final reply. Same request body as /api/chat.
         """
-        if request.method == "OPTIONS":
-            return _cors_json({})
 
         if not _chat_model_valid:
             logger.warning(
@@ -1375,7 +1410,7 @@ def create_mcp(config: Config) -> FastMCP:
                 _chat_model_error,
                 extra={"event": "chat_rejected_misconfigured", "error": _chat_model_error},
             )
-            return _cors_json(
+            return _json(
                 {"error": f"Chat is misconfigured: {_chat_model_error or 'invalid model'}"},
                 503,
             )
@@ -1577,7 +1612,6 @@ def create_mcp(config: Config) -> FastMCP:
 
         return EventSourceResponse(
             content=event_generator(),
-            headers=_CORS_HEADERS,
             ping=15,
         )
 
@@ -1588,16 +1622,14 @@ def create_mcp(config: Config) -> FastMCP:
         """List saved conversations, most recent first."""
         try:
             conversations = _get_conversations()
-            return _cors_json(conversations.list_all())
+            return _json(conversations.list_all())
         except Exception:
             logger.exception("API list conversations failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
-    @server.custom_route("/api/conversations/{conv_id}", methods=["GET", "DELETE", "OPTIONS"])
+    @server.custom_route("/api/conversations/{conv_id}", methods=["GET", "DELETE"])
     async def api_conversation(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Get or delete a conversation."""
-        if request.method == "OPTIONS":
-            return _cors_json({})
 
         try:
             conversations = _get_conversations()
@@ -1606,16 +1638,16 @@ def create_mcp(config: Config) -> FastMCP:
 
             if request.method == "DELETE":
                 if conversations.delete(conv_id):
-                    return _cors_json({"deleted": True})
-                return _cors_json({"error": "Not found"}, 404)
+                    return _json({"deleted": True})
+                return _json({"error": "Not found"}, 404)
 
             conv = conversations.get(conv_id)
             if conv is None:
-                return _cors_json({"error": "Not found"}, 404)
-            return _cors_json(conv)
+                return _json({"error": "Not found"}, 404)
+            return _json(conv)
         except Exception:
             logger.exception("API conversation failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
     # ---- Bookmarks API --------------------------------------------------
 
@@ -1645,61 +1677,55 @@ def create_mcp(config: Config) -> FastMCP:
                         "type": doc.get("type") if doc else None,
                     }
                 )
-            return _cors_json(enriched)
+            return _json(enriched)
         except Exception:
             logger.exception("API list bookmarks failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
-    @server.custom_route("/api/bookmarks", methods=["POST", "OPTIONS"])
+    @server.custom_route("/api/bookmarks", methods=["POST"])
     async def api_add_bookmark(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Add a bookmark. Body: {doc_id, user_id?}"""
-        if request.method == "OPTIONS":
-            return _cors_json({})
         try:
             bookmarks_store = _get_bookmarks()
             body: dict[str, Any] = await request.json()  # pyright: ignore[reportExplicitAny, reportAny]
             doc_id: str = body.get("doc_id", "")  # pyright: ignore[reportAny]
             if not doc_id:
-                return _cors_json({"error": "Missing 'doc_id'"}, 400)
+                return _json({"error": "Missing 'doc_id'"}, 400)
             user_id: str = body.get("user_id", "default")  # pyright: ignore[reportAny]
             bookmark = bookmarks_store.add(doc_id, user_id)
-            return _cors_json(bookmark, 201)
+            return _json(bookmark, 201)
         except Exception:
             logger.exception("API add bookmark failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
-    @server.custom_route("/api/bookmarks/check", methods=["POST", "OPTIONS"])
+    @server.custom_route("/api/bookmarks/check", methods=["POST"])
     async def api_check_bookmarks(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Bulk-check bookmark status. Body: {doc_ids: [...], user_id?}"""
-        if request.method == "OPTIONS":
-            return _cors_json({})
         try:
             bookmarks_store = _get_bookmarks()
             body: dict[str, Any] = await request.json()  # pyright: ignore[reportExplicitAny, reportAny]
             doc_ids: list[str] = body.get("doc_ids", [])  # pyright: ignore[reportAny]
             user_id: str = body.get("user_id", "default")  # pyright: ignore[reportAny]
             result = bookmarks_store.bulk_check(doc_ids, user_id)
-            return _cors_json(result)
+            return _json(result)
         except Exception:
             logger.exception("API check bookmarks failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
-    @server.custom_route("/api/bookmarks/{doc_id:path}", methods=["DELETE", "OPTIONS"])
+    @server.custom_route("/api/bookmarks/{doc_id:path}", methods=["DELETE"])
     async def api_remove_bookmark(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Remove a bookmark by doc_id."""
-        if request.method == "OPTIONS":
-            return _cors_json({})
         try:
             bookmarks_store = _get_bookmarks()
             raw_doc_id: str = str(request.path_params["doc_id"])  # pyright: ignore[reportAny]
             doc_id = unquote(raw_doc_id)
             user_id = request.query_params.get("user_id", "default")
             if bookmarks_store.remove(doc_id, user_id):
-                return _cors_json({"deleted": True})
-            return _cors_json({"error": "Not found"}, 404)
+                return _json({"deleted": True})
+            return _json({"error": "Not found"}, 404)
         except Exception:
             logger.exception("API remove bookmark failed.")
-            return _cors_json({"error": "Internal error"}, 500)
+            return _json({"error": "Internal error"}, 500)
 
     # ---- Tools ----------------------------------------------------------
     #

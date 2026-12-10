@@ -34,7 +34,7 @@ def _install_fake_worker(tmp_path: Path, body: str) -> str:
     the real ingestion_worker. Returns the module name to pass via
     ``worker_module``."""
     pkg = tmp_path / "_fake_workers"
-    pkg.mkdir()
+    pkg.mkdir(exist_ok=True)
     (pkg / "__init__.py").write_text("")
     name = f"mod_{abs(hash(body)) % (10**8)}"
     (pkg / f"{name}.py").write_text(textwrap.dedent(body))
@@ -50,7 +50,9 @@ def small_config():
 def supervisor_factory(monkeypatch, tmp_path, small_config):
     """Returns a callable that constructs a supervisor with a fake worker."""
 
-    def make(body: str, *, timeout: float = 30.0) -> IngesterSupervisor:
+    def make(
+        body: str, *, timeout: float = 30.0, stall: float | None = None
+    ) -> IngesterSupervisor:
         worker_module_name = _install_fake_worker(tmp_path, body)
         # Make sure the worker module is importable from the spawned process
         # by prepending tmp_path to PYTHONPATH for both this process and any
@@ -62,6 +64,7 @@ def supervisor_factory(monkeypatch, tmp_path, small_config):
             small_config,
             worker_module=worker_module_name,
             timeout_seconds=timeout,
+            stall_seconds=stall,
         )
 
     return make
@@ -453,3 +456,304 @@ def test_start_disabled_mode_never_starts_scheduler():
     assert sup._scheduler.running is False
     assert sup._scheduler.get_jobs() == []
     sup.stop()  # must not raise even though the scheduler never started
+
+
+# ---------------------------------------------------------------------------
+# Stall watchdog and configurable limits (F13)
+# ---------------------------------------------------------------------------
+
+_SILENT_WORKER = """
+import time
+print("starting", flush=True)
+time.sleep(60)
+"""
+
+_CHATTY_WORKER = """
+import json, time
+for i in range(12):
+    print(f"tick {i}", flush=True)
+    time.sleep(0.1)
+print(json.dumps({
+    "event": "ingestion_cycle_complete",
+    "stats": {"x": {"upserted": 1}},
+    "metrics": {"flush_count": 1},
+}), flush=True)
+"""
+
+_CHATTY_FOREVER_WORKER = """
+import time
+while True:
+    print("still working", flush=True)
+    time.sleep(0.1)
+"""
+
+
+def test_stall_watchdog_kills_silent_worker(supervisor_factory):
+    sup = supervisor_factory(_SILENT_WORKER, timeout=30.0, stall=0.5)
+    t0 = time.monotonic()
+    with pytest.raises(IngestionTimeout) as excinfo:
+        _ = sup.run_subprocess_cycle()
+    assert time.monotonic() - t0 < 10
+    assert excinfo.value.kind == "stall"
+    assert "stalled" in str(excinfo.value)
+
+
+def test_stall_watchdog_spares_chatty_worker(supervisor_factory):
+    """A worker that keeps printing outlives a stall limit shorter than its
+    total runtime (about 1.2 s of output, 0.5 s stall limit)."""
+    sup = supervisor_factory(_CHATTY_WORKER, timeout=30.0, stall=0.5)
+    assert sup.run_subprocess_cycle() == {"x": {"upserted": 1}}
+    assert sup.last_failure is None
+
+
+def test_total_timeout_kills_chatty_worker(supervisor_factory):
+    sup = supervisor_factory(_CHATTY_FOREVER_WORKER, timeout=0.8, stall=30.0)
+    with pytest.raises(IngestionTimeout) as excinfo:
+        _ = sup.run_subprocess_cycle()
+    assert excinfo.value.kind == "total"
+    assert "exceeded" in str(excinfo.value)
+
+
+def test_timeout_sets_last_failure(supervisor_factory):
+    """/health reads last_failure, so a watchdog kill must record one."""
+    sup = supervisor_factory(_SILENT_WORKER, timeout=30.0, stall=0.5)
+    with pytest.raises(IngestionTimeout):
+        _ = sup.run_subprocess_cycle()
+    failure = sup.last_failure
+    assert failure is not None
+    assert "stalled" in failure["reason"]
+    assert failure["completed_at"]
+    assert failure["exit_code"]
+
+    sup_total = supervisor_factory(_CHATTY_FOREVER_WORKER, timeout=0.5, stall=30.0)
+    with pytest.raises(IngestionTimeout):
+        _ = sup_total.run_subprocess_cycle()
+    assert sup_total.last_failure is not None
+    assert "exceeded" in sup_total.last_failure["reason"]
+
+
+def test_limits_default_from_config():
+    config = Config(
+        sources=[],
+        data_dir="/tmp/unused",
+        ingest_timeout_seconds=1234,
+        ingest_stall_seconds=56,
+    )
+    sup = IngesterSupervisor(config, worker_module="x")
+    assert sup._timeout == 1234
+    assert sup._stall == 56
+
+    explicit = IngesterSupervisor(config, worker_module="x", timeout_seconds=7, stall_seconds=8)
+    assert explicit._timeout == 7
+    assert explicit._stall == 8
+
+
+def test_zero_disables_limits(supervisor_factory):
+    """0 disables a limit: a worker silent for longer than a tiny poll still
+    finishes when both limits are 0."""
+    body = """
+    import json, time
+    time.sleep(1.0)
+    print(json.dumps({
+        "event": "ingestion_cycle_complete",
+        "stats": {},
+        "metrics": {"flush_count": 0},
+    }), flush=True)
+    """
+    sup = supervisor_factory(body, timeout=0, stall=0)
+    assert sup.run_subprocess_cycle() == {}
+    assert sup.last_failure is None
+
+
+def test_supervisor_start_logs_both_limits(caplog):
+    import logging
+
+    config = Config(
+        sources=[],
+        data_dir="/tmp/unused",
+        poll_interval_seconds=0,
+        ingest_on_start=True,
+        ingest_timeout_seconds=900,
+        ingest_stall_seconds=120,
+    )
+    sup = IngesterSupervisor(config, worker_module="_no_such_worker_module")
+    with caplog.at_level(logging.INFO, logger="docserver.ingestion_supervisor"):
+        sup._log_start("once", interval=0, immediate=True)
+    events = [r for r in caplog.records if getattr(r, "event", None) == "supervisor_start"]
+    assert len(events) == 1
+    assert events[0].timeout_s == 900
+    assert events[0].stall_s == 120
+    assert "timeout=900s" in events[0].getMessage()
+    assert "stall=120s" in events[0].getMessage()
+
+
+def test_forced_stall_reported_in_health(tmp_path, monkeypatch):
+    """End to end: a stalled worker shows up in /health as
+    last_ingestion_failure.reason containing "stalled"."""
+    from starlette.testclient import TestClient
+
+    from docserver import server as server_module
+
+    worker = _install_fake_worker(tmp_path, _SILENT_WORKER)
+    existing = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv(
+        "PYTHONPATH", f"{tmp_path}{os.pathsep}{existing}" if existing else str(tmp_path)
+    )
+    config = Config(
+        sources=[],
+        data_dir=str(tmp_path / "data"),
+        poll_interval_seconds=9999,
+        ingest_stall_seconds=0.5,
+    )
+    mcp = server_module.init_app(config)
+    supervisor = server_module._get_supervisor()
+    monkeypatch.setattr(supervisor, "_worker_module", worker)
+
+    with pytest.raises(IngestionTimeout):
+        _ = supervisor.run_subprocess_cycle()
+
+    body = TestClient(mcp.streamable_http_app()).get("/health").json()
+    assert "stalled" in body["last_ingestion_failure"]["reason"]
+
+
+# -- gate round 1 (W11): late kills, silent sync, worker children --------
+
+
+def test_completed_cycle_killed_in_teardown_is_success(supervisor_factory):
+    """The worker printed its final payload, then hung in teardown past the
+    total timeout. The data is committed, so the cycle counts as a success."""
+    body = """
+    import json, time
+    print(json.dumps({
+        "event": "ingestion_cycle_complete",
+        "stats": {"x": {"upserted": 2}},
+        "metrics": {"flush_count": 1},
+    }), flush=True)
+    time.sleep(60)
+    """
+    calls: list[int] = []
+    sup = supervisor_factory(body, timeout=1.0, stall=30.0)
+    sup._on_cycle_success = lambda: calls.append(1)
+    assert sup.run_subprocess_cycle() == {"x": {"upserted": 2}}
+    assert sup.last_failure is None
+    assert calls == [1]
+
+
+def test_stall_clock_paused_while_syncing(supervisor_factory):
+    """git clone and fetch print nothing; the stall limit must not fire while
+    the worker's last reported phase is "syncing"."""
+    body = """
+    import json, time
+    print(json.dumps({"event": "scan_progress", "phase": "syncing"}), flush=True)
+    time.sleep(1.5)
+    print(json.dumps({"event": "scan_progress", "phase": "discovery_done",
+                      "total_docs": 0, "sources_changed": 0, "sources_total": 1}), flush=True)
+    print(json.dumps({
+        "event": "ingestion_cycle_complete",
+        "stats": {},
+        "metrics": {"flush_count": 0},
+    }), flush=True)
+    """
+    sup = supervisor_factory(body, timeout=30.0, stall=0.5)
+    assert sup.run_subprocess_cycle() == {}
+    assert sup.last_failure is None
+
+
+def test_stall_clock_resumes_after_syncing(supervisor_factory):
+    body = """
+    import json, time
+    print(json.dumps({"event": "scan_progress", "phase": "syncing"}), flush=True)
+    print(json.dumps({"event": "scan_progress", "phase": "discovery_done",
+                      "total_docs": 1, "sources_changed": 1, "sources_total": 1}), flush=True)
+    time.sleep(60)
+    """
+    sup = supervisor_factory(body, timeout=30.0, stall=0.5)
+    with pytest.raises(IngestionTimeout) as excinfo:
+        _ = sup.run_subprocess_cycle()
+    assert excinfo.value.kind == "stall"
+
+
+def test_total_timeout_applies_while_syncing(supervisor_factory):
+    body = """
+    import json, time
+    print(json.dumps({"event": "scan_progress", "phase": "syncing"}), flush=True)
+    time.sleep(60)
+    """
+    sup = supervisor_factory(body, timeout=0.8, stall=0.3)
+    with pytest.raises(IngestionTimeout) as excinfo:
+        _ = sup.run_subprocess_cycle()
+    assert excinfo.value.kind == "total"
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A zombie still answers kill(pid, 0); ask ps for its state.
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+def test_watchdog_kill_takes_worker_children(supervisor_factory, tmp_path):
+    """A killed worker's git children must die with it, or they keep writing
+    into a clone directory that the next cycle may delete."""
+    pid_file = tmp_path / "child.pid"
+    body = f"""
+    import subprocess, sys, time
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    open({str(pid_file)!r}, "w").write(str(child.pid))
+    print("spawned", flush=True)
+    time.sleep(60)
+    """
+    sup = supervisor_factory(body, timeout=30.0, stall=1.0)
+    t0 = time.monotonic()
+    with pytest.raises(IngestionTimeout):
+        _ = sup.run_subprocess_cycle()
+    # A surviving child also holds the stdout pipe open, which blocks the
+    # supervisor's read loop until the child exits.
+    elapsed = time.monotonic() - t0
+    child_pid = int(pid_file.read_text())
+    deadline = time.time() + 5.0
+    while time.time() < deadline and _pid_alive(child_pid):
+        time.sleep(0.1)
+    alive = _pid_alive(child_pid)
+    if alive:
+        os.kill(child_pid, 9)
+    assert not alive, "the worker's child outlived the watchdog kill"
+    assert elapsed < 15, f"cycle took {elapsed:.0f}s: the read loop waited for the orphan"
+
+
+def test_stop_kills_worker_children(supervisor_factory, tmp_path):
+    """stop() (server shutdown) must also end the worker's git children."""
+    import threading
+
+    pid_file = tmp_path / "stop-child.pid"
+    body = f"""
+    import subprocess, sys, time
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    open({str(pid_file)!r}, "w").write(str(child.pid))
+    print("spawned", flush=True)
+    time.sleep(60)
+    """
+    sup = supervisor_factory(body, timeout=120.0, stall=0)
+    runner = threading.Thread(target=sup.run_subprocess_cycle, daemon=True)
+    runner.start()
+    deadline = time.time() + 10.0
+    while time.time() < deadline and not (pid_file.exists() and pid_file.read_text()):
+        time.sleep(0.05)
+    child_pid = int(pid_file.read_text())
+
+    sup.stop(terminate_timeout=2.0)
+
+    deadline = time.time() + 5.0
+    while time.time() < deadline and _pid_alive(child_pid):
+        time.sleep(0.1)
+    alive = _pid_alive(child_pid)
+    if alive:
+        os.kill(child_pid, 9)
+    runner.join(timeout=5.0)
+    assert not alive, "stop() left the worker's child running"
+    assert not runner.is_alive()

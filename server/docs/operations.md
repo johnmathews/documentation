@@ -383,13 +383,14 @@ Files over 5MB are skipped during ingestion. A warning is logged with the file p
 
 Persistent data is split across **two** Docker volumes since the chroma sidecar split (WU6):
 
-| Volume           | Mounted at                | Contents                                                          |
-|------------------|---------------------------|-------------------------------------------------------------------|
-| `docserver-data` | `/data` in docserver       | `/data/documents.db` (SQLite metadata, in WAL mode), `/data/clones/` (git working trees), `/data/models/` (cached ONNX embedding model, ~110 MB) |
-| `chroma-data`    | `/chroma-data` in chroma sidecar | ChromaDB vector store (chunk text + embeddings)             |
+| Volume           | Mounted at                       | Contents                                                                                                                                                                                 |
+| ---------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `docserver-data` | `/data` in docserver             | `documents.db` (SQLite metadata, WAL mode, rebuildable), `conversations.db` and `bookmarks.db` (irreplaceable), `clones/` (git working trees), `models/` (cached ONNX model, ~110 MB) |
+| `chroma-data`    | `/chroma-data` in chroma sidecar | ChromaDB vector store (chunk text + embeddings)                                                                                                                                          |
 
 A complete backup needs both volumes — backing up only `docserver-data` will leave you without the embeddings on
-restore, forcing a full re-index of every document.
+restore, forcing a full re-index of every document. `conversations.db` and `bookmarks.db` cannot be rebuilt at all, so
+back them up before any deploy that migrates or rewrites rows.
 
 ### Backup
 
@@ -398,7 +399,25 @@ docker cp unified-documentation-server:/data /backup/docserver-data
 docker cp unified-documentation-chroma:/chroma-data /backup/chroma-data
 ```
 
-For a more atomic snapshot, stop the stack first (`docker compose stop`) so neither side writes while the copy runs.
+`docker cp` of a running server can catch a database mid-write. Stop the stack first (`docker compose stop`), or copy
+the databases with SQLite's online backup API, which gives a consistent copy while the server runs. In production, on
+the infra VM:
+
+```bash
+D=~/backups/docserver-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$D"
+docker exec documentation-server python -c '
+import os, sqlite3
+from contextlib import closing
+os.makedirs("/tmp/bk", exist_ok=True)
+for n in ("conversations.db", "bookmarks.db", "documents.db"):
+    with closing(sqlite3.connect(f"/data/{n}")) as src, closing(sqlite3.connect(f"/tmp/bk/{n}")) as dst:
+        src.backup(dst)
+        print(n, dst.execute("PRAGMA integrity_check").fetchone()[0])
+'
+docker cp documentation-server:/tmp/bk/. "$D"/ && docker exec documentation-server rm -rf /tmp/bk
+```
+
+Each database should print `ok`. The copies land in `~/backups/` on the VM; delete them once the deploy has settled.
 
 ### Restore
 
@@ -607,8 +626,9 @@ Production runs on the infra VM from a compose file that Ansible renders in the 
   `documentation-chroma`. Neither image sets a `pull_policy`.
 - **Chroma's network:** Chroma 1.x has no auth, so `documentation-chroma` sits only on the internal
   `documentation-chroma` network, which only `documentation-server` shares. The server is also on `infra_default`,
-  where the webapp, cloudflared and the SRE tools reach it (#24). The local `docker-compose.yml` does the same with a
-  network named `chroma`.
+  where the webapp, cloudflared and the SRE tools reach it (#24). Compose prefixes the project name, so on the VM the
+  network is `infra_documentation-chroma`, and `docker network inspect` shows it `Internal: true`. The local
+  `docker-compose.yml` does the same with a network named `chroma`.
 - **Nothing pulls on its own.** The Ansible compose handlers run with `pull: never`, so a new image on GHCR changes
   nothing until someone pulls it.
 - **Memory:** production `documentation-server` has `mem_limit: 2048m` and `mem_reservation: 512m` (raised from 1024m

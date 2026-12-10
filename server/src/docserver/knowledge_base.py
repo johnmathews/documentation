@@ -277,7 +277,7 @@ QUERY_ORDERS: dict[str, str] = {
 }
 
 
-# Chroma records read per page when reconciling chunk types with SQLite.
+# Chroma records per get/update when syncing or reconciling chunk types.
 _CHROMA_RECONCILE_PAGE = 500
 
 
@@ -1724,19 +1724,23 @@ class KnowledgeBase:
         """
         ids = list(updates.keys())
         try:
-            existing = self._collection.get(ids=ids, include=["metadatas"])
-            existing_ids = list(existing.get("ids") or [])
-            existing_metas = list(existing.get("metadatas") or [])
-            new_metas: list[dict[str, _Scalar]] = []
-            for doc_id, meta in zip(existing_ids, existing_metas, strict=False):
-                meta_dict = dict(meta) if meta else {}
-                meta_dict["type"] = updates[doc_id]
-                new_metas.append(cast("dict[str, _Scalar]", meta_dict))
-            if new_metas:
-                self._collection.update(
-                    ids=existing_ids,
-                    metadatas=cast("list[Metadata]", new_metas),
-                )
+            # In batches: one get/update over thousands of ids exceeds
+            # Chroma's maximum batch size.
+            for start in range(0, len(ids), _CHROMA_RECONCILE_PAGE):
+                batch = ids[start : start + _CHROMA_RECONCILE_PAGE]
+                existing = self._collection.get(ids=batch, include=["metadatas"])
+                existing_ids = list(existing.get("ids") or [])
+                existing_metas = list(existing.get("metadatas") or [])
+                new_metas: list[dict[str, _Scalar]] = []
+                for doc_id, meta in zip(existing_ids, existing_metas, strict=False):
+                    meta_dict = dict(meta) if meta else {}
+                    meta_dict["type"] = updates[doc_id]
+                    new_metas.append(cast("dict[str, _Scalar]", meta_dict))
+                if new_metas:
+                    self._collection.update(
+                        ids=existing_ids,
+                        metadatas=cast("list[Metadata]", new_metas),
+                    )
         except Exception:
             logger.exception(
                 "ChromaDB type sync failed during doc_types backfill; "

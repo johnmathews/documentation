@@ -43,6 +43,7 @@ from docserver.ingestion_supervisor import (
 from docserver.knowledge_base import (
     QUERY_ORDERS,
     KnowledgeBase,
+    SearchHealth,
     SourceStatus,
     SourceSummary,
 )
@@ -603,6 +604,20 @@ def _get_bookmarks() -> BookmarkStore:
     return _bookmarks
 
 
+# /health reads "degraded" for a degraded last search only this long after
+# it, so one blip on a quiet server does not leave it degraded indefinitely.
+_SEARCH_DEGRADED_WINDOW_S = 15 * 60
+
+
+def _search_degraded_now(search: SearchHealth) -> bool:
+    """Whether the last search was degraded and ran within the window."""
+    degraded_at = search["last_degraded_at"]
+    if not search["last_search_degraded"] or degraded_at is None:
+        return False
+    age = datetime.now(UTC) - datetime.fromisoformat(degraded_at)
+    return age.total_seconds() <= _SEARCH_DEGRADED_WINDOW_S
+
+
 def _json(
     data: object, status_code: int = 200, headers: dict[str, str] | None = None
 ) -> JSONResponse:
@@ -985,7 +1000,7 @@ def create_mcp(config: Config) -> FastMCP:
             else:
                 overall = "healthy"
             search = kb.search_health()
-            if search["last_search_degraded"] and overall == "healthy":
+            if _search_degraded_now(search) and overall == "healthy":
                 overall = "degraded"
 
             return JSONResponse(

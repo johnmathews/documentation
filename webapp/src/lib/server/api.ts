@@ -1,10 +1,77 @@
-import { API_URL } from "$app/env/private";
+import { API_URL, DOCS_PROXY_SECRET } from "$app/env/private";
 import { logger } from "$lib/server/logger";
 
 const SLOW_UPSTREAM_MS = 1000;
 
 export function getApiBase(): string {
  return API_URL || "http://localhost:8080";
+}
+
+/**
+ * The part of a SvelteKit `RequestEvent` a proxy call needs: the browser's request (for its headers) and the
+ * client's address. A `RequestEvent` satisfies it, so routes pass their event straight through.
+ */
+export interface IncomingRequest {
+ request: Request;
+ getClientAddress: () => string;
+}
+
+/** Cloudflare Access puts the signed-in user's JWT here; the docserver verifies it and decides the scope. */
+export const ACCESS_JWT_HEADER = "Cf-Access-Jwt-Assertion";
+/** Proves to the docserver that the request came through this webapp, so it trusts `X-Docs-Client-IP`. */
+export const PROXY_SECRET_HEADER = "X-Docs-Proxy-Secret";
+/** The visitor's IP: the docserver's rate-limit key for public requests. */
+export const CLIENT_IP_HEADER = "X-Docs-Client-IP";
+
+function clientAddress(event: IncomingRequest): string | null {
+ // Cloudflare sets CF-Connecting-IP to the visitor's address; without it, the socket peer.
+ const forwarded = event.request.headers.get("CF-Connecting-IP")?.trim();
+ if (forwarded) return forwarded;
+ try {
+  return event.getClientAddress() || null;
+ } catch {
+  return null;
+ }
+}
+
+/**
+ * The headers every upstream call carries: the Access JWT from the browser's request (unchanged, only when
+ * present), the proxy secret (only when `DOCS_PROXY_SECRET` is set) and the client IP. Nothing else from the
+ * incoming request is forwarded: no cookies, no `Authorization`, no other header.
+ *
+ * Cloudflare may deliver a signed-in browser's identity only as the `CF_Authorization` cookie, without the JWT
+ * header (finding F24, settled in production in log mode). If it does, this is the one place to add a fallback
+ * that reads that cookie and sends its value as `Cf-Access-Jwt-Assertion`; never forward the cookie header itself.
+ */
+export function upstreamHeaders(event: IncomingRequest): Record<string, string> {
+ const headers: Record<string, string> = {};
+ const jwt = event.request.headers.get(ACCESS_JWT_HEADER);
+ if (jwt) headers[ACCESS_JWT_HEADER] = jwt;
+ if (DOCS_PROXY_SECRET) headers[PROXY_SECRET_HEADER] = DOCS_PROXY_SECRET;
+ const ip = clientAddress(event);
+ if (ip) headers[CLIENT_IP_HEADER] = ip;
+ return headers;
+}
+
+/**
+ * Build an upstream path from a route param, or `null` when the param could escape its route. SvelteKit decodes
+ * params, so `/api/bookmarks/..%2Fconversations%2Fx` arrives as `../conversations/x`, which a URL resolves to
+ * `/api/conversations/x`. A `.` or `..` segment or a backslash is refused; every segment is percent-encoded, with
+ * `/` kept between segments and the doc-ID colon kept readable (`src:docs/a.md`).
+ */
+export function encodePathParam(value: string): string | null {
+ if (value.includes("\\")) return null;
+ const segments = value.split("/");
+ if (segments.some((s) => s === "." || s === "..")) return null;
+ return segments.map((s) => encodeURIComponent(s).replaceAll("%3A", ":")).join("/");
+}
+
+/** The 400 a route answers, without calling upstream, when `encodePathParam` refuses its param. */
+export function invalidPathResponse(): Response {
+ return new Response(JSON.stringify({ error: "Invalid document ID" }), {
+  status: 400,
+  headers: { "Content-Type": "application/json" },
+ });
 }
 
 function logUpstream(method: string, path: string, status: number, duration_ms: number): void {
@@ -39,10 +106,14 @@ function logUpstreamFailure(method: string, path: string, duration_ms: number, e
  * except those named in `passHeaders`, which are copied when present, so
  * nothing reaches the browser by accident.
  */
-export async function proxyGet(path: string, passHeaders: string[] = []): Promise<Response> {
+export async function proxyGet(
+ event: IncomingRequest,
+ path: string,
+ passHeaders: string[] = [],
+): Promise<Response> {
  const start = performance.now();
  try {
-  const res = await fetch(`${getApiBase()}${path}`);
+  const res = await fetch(`${getApiBase()}${path}`, { headers: upstreamHeaders(event) });
   const duration_ms = Math.round(performance.now() - start);
   logUpstream("GET", path, res.status, duration_ms);
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -60,10 +131,10 @@ export async function proxyGet(path: string, passHeaders: string[] = []): Promis
  }
 }
 
-export async function proxyGetRaw(path: string): Promise<Response> {
+export async function proxyGetRaw(event: IncomingRequest, path: string): Promise<Response> {
  const start = performance.now();
  try {
-  const res = await fetch(`${getApiBase()}${path}`);
+  const res = await fetch(`${getApiBase()}${path}`, { headers: upstreamHeaders(event) });
   // Buffer the body so we can set Content-Length (required for inline PDF rendering).
   const body = await res.arrayBuffer();
   const duration_ms = Math.round(performance.now() - start);
@@ -86,11 +157,12 @@ export async function proxyGetRaw(path: string): Promise<Response> {
  }
 }
 
-export async function proxyDelete(path: string): Promise<Response> {
+export async function proxyDelete(event: IncomingRequest, path: string): Promise<Response> {
  const start = performance.now();
  try {
   const res = await fetch(`${getApiBase()}${path}`, {
    method: "DELETE",
+   headers: upstreamHeaders(event),
   });
   const duration_ms = Math.round(performance.now() - start);
   logUpstream("DELETE", path, res.status, duration_ms);
@@ -107,7 +179,7 @@ export async function proxyDelete(path: string): Promise<Response> {
  }
 }
 
-export async function proxyPost(path: string, body: unknown): Promise<Response> {
+export async function proxyPost(event: IncomingRequest, path: string, body: unknown): Promise<Response> {
  const start = performance.now();
  try {
   const controller = new AbortController();
@@ -115,7 +187,7 @@ export async function proxyPost(path: string, body: unknown): Promise<Response> 
 
   const res = await fetch(`${getApiBase()}${path}`, {
    method: "POST",
-   headers: { "Content-Type": "application/json" },
+   headers: { ...upstreamHeaders(event), "Content-Type": "application/json" },
    body: JSON.stringify(body),
    signal: controller.signal,
   });

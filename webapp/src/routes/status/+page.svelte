@@ -6,6 +6,12 @@
  import { page } from "$app/state";
  import { parseSortParams, buildSortQuery, POLL_INTERVAL_MS, type SortState, type SortKey } from "./page-logic";
  import { browser } from "$app/env";
+ import NotInPublicDemo from "$lib/components/NotInPublicDemo.svelte";
+ import type { PageProps } from "./$types";
+
+ let { data }: PageProps = $props();
+ // Per-source health and ingestion status are private: the public demo neither fetches nor polls them.
+ let isPublic = $derived(data?.scope !== "private");
 
  let health: HealthStatus | null = $state(null);
  let loading = $state(true);
@@ -56,13 +62,13 @@
  $effect(() => {
   currentDocId.value = null;
   void scanTick.value;
-  loadHealth();
+  if (!isPublic) loadHealth();
  });
 
  // Live refresh while the tab is visible. Pauses on visibilitychange and
  // resumes when the tab is foregrounded again. Cleans up on unmount.
  $effect(() => {
-  if (!browser) return;
+  if (!browser || isPublic) return;
 
   let timerId: ReturnType<typeof setInterval> | undefined;
 
@@ -151,7 +157,9 @@
  <title>Server Status - Documentation Library</title>
 </svelte:head>
 
-{#if loading}
+{#if isPublic}
+ <NotInPublicDemo title="Server status" message="Server status is not available in the public demo." />
+{:else if loading}
  <div class="status-msg"><p>Loading...</p></div>
 {:else if error}
  <div class="status-msg">

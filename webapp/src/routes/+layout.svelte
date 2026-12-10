@@ -14,7 +14,14 @@
  import { onMount } from "svelte";
  import { MAX_PANEL_WIDTH, MIN_PANEL_WIDTH, splitter, storedWidth } from "$lib/resize";
 
- let { children } = $props();
+ import PublicDemoBanner from "$lib/components/PublicDemoBanner.svelte";
+ import type { LayoutProps } from "./$types";
+
+ let { children, data }: LayoutProps = $props();
+
+ // Read-only public demo: hide every control that writes or needs the private scope (scan, bookmarks, server
+ // status). Anything but an explicit "private" counts as public, so a missing scope fails closed.
+ let isPublic = $derived(data?.scope !== "private");
 
  let sidebarOpen = $state(false);
  let searchOpen = $state(false);
@@ -79,14 +86,26 @@
   }
  }
 
- onMount(() => {
-  if (isMobile.current) sidebarOpen = false;
+ // --header-height: everything above the scrolling main area (header, service nav and, in the public demo, the
+ // banner). Panels, toasts and the /chat page are positioned from it.
+ function measureHeader() {
   const header = document.querySelector(".govuk-header");
   const nav = document.querySelector(".govuk-service-nav");
   if (header && nav) {
-   const h = header.getBoundingClientRect().height + nav.getBoundingClientRect().height;
+   const banner = document.getElementById("public-demo-banner");
+   const h =
+    header.getBoundingClientRect().height +
+    nav.getBoundingClientRect().height +
+    (banner?.getBoundingClientRect().height ?? 0);
    document.documentElement.style.setProperty("--header-height", `${h}px`);
   }
+ }
+
+ onMount(() => {
+  if (isMobile.current) sidebarOpen = false;
+  measureHeader();
+  // The demo banner's height changes as its text wraps, so measure again on resize.
+  if (isPublic) window.addEventListener("resize", measureHeader);
   const saved = localStorage.getItem("sidebar-width");
   if (saved) {
    sidebarWidth = storedWidth(saved, DEFAULT_WIDTH);
@@ -99,6 +118,7 @@
   } else if (isLargeScreen.current) {
    searchWidth = SEARCH_LARGE_DEFAULT_WIDTH;
   }
+  return () => window.removeEventListener("resize", measureHeader);
  });
 
  $effect(() => {
@@ -301,7 +321,9 @@
        </svg>
       {/if}
      </button>
+     {#if !isPublic}
      <button
+      id="scan-now-button"
       class="govuk-header__action-btn"
       onclick={handleScanClick}
       disabled={scanning}
@@ -323,11 +345,12 @@
        <path d="M16 16h5v5" />
       </svg>
      </button>
-     <a href="/status" class="govuk-header__action-btn" title="Server status">
+     <a id="server-status-link" href="/status" class="govuk-header__action-btn" title="Server status">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
        <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
       </svg>
      </a>
+     {/if}
      <button class="govuk-header__action-btn" onclick={() => window.print()} title="Print page">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
        <polyline points="6 9 6 2 18 2 18 9" />
@@ -354,14 +377,20 @@
       {#if currentPath === "/journal"}<strong>Journal</strong>{:else}Journal{/if}
      </a>
     </li>
-    <li class="govuk-service-nav__item" class:govuk-service-nav__item--active={currentPath === "/bookmarks"}>
-     <a href="/bookmarks" class="govuk-service-nav__link">
-      {#if currentPath === "/bookmarks"}<strong>Bookmarks</strong>{:else}Bookmarks{/if}
-     </a>
-    </li>
+    {#if !isPublic}
+     <li class="govuk-service-nav__item" class:govuk-service-nav__item--active={currentPath === "/bookmarks"}>
+      <a id="bookmarks-nav-link" href="/bookmarks" class="govuk-service-nav__link">
+       {#if currentPath === "/bookmarks"}<strong>Bookmarks</strong>{:else}Bookmarks{/if}
+      </a>
+     </li>
+    {/if}
    </ul>
   </div>
  </nav>
+
+ {#if isPublic}
+  <PublicDemoBanner />
+ {/if}
 
  {#if sidebarOpen || searchOpen}
   <button

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const { logger } = vi.hoisted(() => ({
 	logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock("$app/env/private", () => ({ API_URL: "http://backend.test:8080" }));
+vi.mock("$app/env/private", () => ({ API_URL: "http://backend.test:8080", DOCS_PROXY_SECRET: "proxy-secret" }));
 vi.mock("$lib/server/logger", () => ({ logger }));
 
 const BASE = "http://backend.test:8080";
@@ -108,14 +108,23 @@ const CASES: Case[] = [
 	},
 ];
 
+/** What a signed-in browser sends through Cloudflare: the Access JWT, its cookie and the visitor's IP. */
+const BROWSER_HEADERS = {
+	"Cf-Access-Jwt-Assertion": "eyJ.user.sig",
+	Cookie: "CF_Authorization=eyJ.user.sig; theme=dark",
+	"CF-Connecting-IP": "203.0.113.5",
+	"User-Agent": "test",
+};
+
 function eventFor(c: Case) {
 	const url = new URL(c.url ?? "/api/x", "http://localhost");
-	const init: RequestInit = { method: c.method };
+	const headers: Record<string, string> = { ...BROWSER_HEADERS };
+	const init: RequestInit = { method: c.method, headers };
 	if (c.body !== undefined) {
 		init.body = JSON.stringify(c.body);
-		init.headers = { "Content-Type": "application/json" };
+		headers["Content-Type"] = "application/json";
 	}
-	return { url, params: c.params ?? {}, request: new Request(url, init) };
+	return { url, params: c.params ?? {}, request: new Request(url, init), getClientAddress: () => "172.18.0.4" };
 }
 
 async function handlerFor(route: string, method: Case["method"]): Promise<Handler> {
@@ -154,6 +163,19 @@ describe.each(CASES)("$method $route", (c) => {
 		expect(init?.method ?? "GET").toBe(c.upstreamMethod ?? c.method);
 		if (c.body !== undefined) expect(JSON.parse(String(init?.body))).toEqual(c.body);
 		expect(res.status).toBe(200);
+	});
+
+	it("forwards the Access JWT, the proxy secret and the visitor IP, and no cookie", async () => {
+		const fetchMock = stubFetch(() => new Response("{}"));
+		const handler = await handlerFor(c.route, c.method);
+		await handler(eventFor(c));
+		const sent = Object.fromEntries(new Headers(fetchMock.mock.calls[0][1]?.headers).entries());
+		expect(sent["cf-access-jwt-assertion"]).toBe("eyJ.user.sig");
+		expect(sent["x-docs-proxy-secret"]).toBe("proxy-secret");
+		expect(sent["x-docs-client-ip"]).toBe("203.0.113.5");
+		expect(sent).not.toHaveProperty("cookie");
+		expect(sent).not.toHaveProperty("user-agent");
+		expect(sent).not.toHaveProperty("cf-connecting-ip");
 	});
 
 	it("answers 502 when the backend is unreachable", async () => {
@@ -232,6 +254,50 @@ describe("search", () => {
 		const handler = await handlerFor(c.route, "GET");
 		const res = await handler(eventFor(c));
 		expect(res.headers.has("X-Search-Degraded")).toBe(false);
+	});
+});
+
+describe("path traversal in route params", () => {
+	// SvelteKit decodes params, so DELETE /api/bookmarks/..%2Fconversations%2Fx arrives
+	// as id "../conversations/x". Pasted into the upstream URL unencoded, it resolves to
+	// /api/conversations/x: a bookmark delete would delete a conversation.
+	it("DELETE /api/bookmarks/..%2Fconversations%2Fx answers 400 and makes no upstream call", async () => {
+		const fetchMock = stubFetch(() => new Response("{}"));
+		const handler = await handlerFor("./bookmarks/[...id]/+server.ts", "DELETE");
+		const res = await handler(
+			eventFor({ route: "", method: "DELETE", params: { id: "../conversations/x" }, upstream: "" }),
+		);
+		const reached = fetchMock.mock.calls.map(([u]) => new URL(String(u)).pathname);
+		expect(reached, `the upstream call reached ${reached.join(", ")}`).toEqual([]);
+		expect(res.status).toBe(400);
+	});
+
+	const PARAM_ROUTES: [string, Case["method"], string][] = [
+		["./bookmarks/[...id]/+server.ts", "DELETE", "id"],
+		["./documents/[...id]/+server.ts", "GET", "id"],
+		["./files/[...id]/+server.ts", "GET", "id"],
+		["./conversations/[id]/+server.ts", "GET", "id"],
+		["./conversations/[id]/+server.ts", "DELETE", "id"],
+		["./sources/[name]/tree/+server.ts", "GET", "name"],
+	];
+	const BAD = ["..", ".", "../conversations/x", "src:docs/../../rescan", "src:docs\\..\\x"];
+
+	describe.each(PARAM_ROUTES)("%s %s", (route, method, param) => {
+		it.each(BAD)("refuses %s with 400 and no upstream call", async (value) => {
+			const fetchMock = stubFetch(() => new Response("{}"));
+			const handler = await handlerFor(route, method);
+			const res = await handler(eventFor({ route, method, params: { [param]: value }, upstream: "" }));
+			expect(fetchMock).not.toHaveBeenCalled();
+			expect(res.status).toBe(400);
+			expect(await res.json()).toEqual({ error: "Invalid document ID" });
+		});
+	});
+
+	it("encodes each segment of a doc ID and keeps the colon and slashes", async () => {
+		const fetchMock = stubFetch(() => new Response("{}"));
+		const handler = await handlerFor("./documents/[...id]/+server.ts", "GET");
+		await handler(eventFor({ route: "", method: "GET", params: { id: "my-src:docs/a b?#.md" }, upstream: "" }));
+		expect(fetchMock.mock.calls[0][0]).toBe(`${BASE}/api/documents/my-src:docs/a%20b%3F%23.md`);
 	});
 });
 

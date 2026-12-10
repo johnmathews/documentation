@@ -22,6 +22,11 @@ vi.mock("$lib/api", async (importOriginal) => {
 
 import Page from "./+page.svelte";
 
+// The page reads the visitor's scope from the layout data. PageProps also carries params; the page reads only
+// data.scope.
+const PRIVATE = { props: { data: { scope: "private" } } as never };
+const PUBLIC = { props: { data: { scope: "public" } } as never };
+
 function summary(id: string, title: string): ConversationSummary {
 	return {
 		id,
@@ -43,7 +48,7 @@ describe("/chat page", () => {
 	it("renders the history list region and the conversation area", async () => {
 		listConversations.mockResolvedValue([]);
 
-		const { container } = render(Page);
+		const { container } = render(Page, PRIVATE);
 
 		await waitFor(() => {
 			expect(
@@ -65,7 +70,7 @@ describe("/chat page", () => {
 			summary("c2", "Second chat"),
 		]);
 
-		const { findByText, container } = render(Page);
+		const { findByText, container } = render(Page, PRIVATE);
 
 		expect(await findByText("First chat")).toBeInTheDocument();
 		expect(await findByText("Second chat")).toBeInTheDocument();
@@ -80,5 +85,30 @@ describe("/chat page", () => {
 		expect(newBtn).not.toBeNull();
 		expect(newBtn?.getAttribute("title")).toBe("New conversation");
 		expect(newBtn?.textContent).toContain("New");
+	});
+});
+
+describe("/chat page in the public demo", () => {
+	it("renders no history list and no delete control, and never lists conversations", async () => {
+		listConversations.mockResolvedValue([summary("c1", "Private chat")]);
+
+		const { container, queryByText } = render(Page, PUBLIC);
+
+		// Give any effect a chance to run before asserting nothing was fetched.
+		await new Promise((r) => setTimeout(r, 0));
+		expect(listConversations).not.toHaveBeenCalled();
+		expect(container.querySelector("#conversation-history")).toBeNull();
+		expect(container.querySelector('[aria-label="Conversation history"]')).toBeNull();
+		expect(container.querySelector(".history-delete")).toBeNull();
+		expect(queryByText("Private chat")).toBeNull();
+	});
+
+	it("keeps the conversation, a page heading and the New control", () => {
+		const { container, getByRole } = render(Page, PUBLIC);
+		expect(container.querySelector('[aria-label="Conversation"]')).not.toBeNull();
+		expect(getByRole("heading", { level: 1, name: "Chat" })).toBeInTheDocument();
+		expect(container.querySelector('button.new-btn[title="New conversation"]')).not.toBeNull();
+		// No "back to the list" control when there is no list.
+		expect(container.querySelector(".back-btn")).toBeNull();
 	});
 });

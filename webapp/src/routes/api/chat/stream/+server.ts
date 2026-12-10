@@ -1,12 +1,14 @@
-import { getApiBase } from "$lib/server/api";
+import { getApiBase, upstreamHeaders } from "$lib/server/api";
 import type { RequestHandler } from "./$types";
 
-export const POST: RequestHandler = async ({ request }) => {
+// Streams the body as it arrives, so it calls fetch itself rather than a proxy helper (which buffer or log on
+// completion); it forwards the same identity headers through upstreamHeaders.
+export const POST: RequestHandler = async (event) => {
 	try {
-		const body = await request.json();
+		const body = await event.request.json();
 		const res = await fetch(`${getApiBase()}/api/chat/stream`, {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: { ...upstreamHeaders(event), "Content-Type": "application/json" },
 			body: JSON.stringify(body),
 		});
 

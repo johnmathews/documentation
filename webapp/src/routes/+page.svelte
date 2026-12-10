@@ -3,6 +3,11 @@
  import { currentDocId, scanTick } from "$lib/stores.svelte";
  import { displaySource } from "$lib/titles";
  import { formatDateTime } from "$lib/datetime";
+ import type { PageProps } from "./$types";
+
+ let { data }: PageProps = $props();
+ // Per-source health is private: the public demo shows no health summary and no Status column.
+ let isPublic = $derived(data?.scope !== "private");
 
  let tree: SourceTree[] = $state([]);
  let health: HealthStatus | null = $state(null);
@@ -87,7 +92,7 @@
   try {
    const [treeResult, healthResult] = await Promise.all([
     fetchAllSourcesTree(),
-    fetchHealth().catch(() => null),
+    isPublic ? Promise.resolve(null) : fetchHealth().catch(() => null),
    ]);
    tree = treeResult.sources;
    health = healthResult;
@@ -205,11 +210,13 @@
        Project <span class="sort-arrow">{sortIcon("project")}</span>
       </button>
      </th>
-     <th class="col-status" aria-sort={ariaSort("status")}>
-      <button type="button" class="sort-btn" onclick={() => toggleSort("status")}>
-       Status <span class="sort-arrow">{sortIcon("status")}</span>
-      </button>
-     </th>
+     {#if !isPublic}
+      <th class="col-status" aria-sort={ariaSort("status")}>
+       <button type="button" class="sort-btn" onclick={() => toggleSort("status")}>
+        Status <span class="sort-arrow">{sortIcon("status")}</span>
+       </button>
+      </th>
+     {/if}
      <th class="col-date" aria-sort={ariaSort("date")}>
       <button type="button" class="sort-btn" onclick={() => toggleSort("date")}>
        Last updated <span class="sort-arrow">{sortIcon("date")}</span>
@@ -232,6 +239,7 @@
         >{displaySource(source.source)}</a
        >
       </td>
+      {#if !isPublic}
       <td class="col-status">
        {#if h}
         <span
@@ -251,6 +259,7 @@
          >Unknown</span>
        {/if}
       </td>
+      {/if}
       <td class="col-date">
        <span class="date">{formatDate(updated)}</span>
        <span class="time-ago">{timeAgo(updated)}</span>

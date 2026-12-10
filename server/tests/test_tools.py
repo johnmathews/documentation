@@ -139,6 +139,30 @@ class TestGetDocument:
         assert "Second page text." in page["content"]
         assert page["total_chars"] == len(page["content"])
 
+    def test_get_document_reassembly_ignores_like_wildcards(self, kb: KnowledgeBase) -> None:
+        """'_' and '%' in a path are literal: a_b.md must not collect axb.md's chunks."""
+        _seed_parent(kb, "docs:a_b.md", "", total_chunks=1)
+        _seed_chunk(kb, "docs:a_b.md", 0, "Own text.")
+        _seed_parent(kb, "docs:axb.md", "", total_chunks=1)
+        _seed_chunk(kb, "docs:axb.md", 0, "Other file's text.")
+        _seed_parent(kb, "docs:100%.md", "", total_chunks=1)
+        _seed_chunk(kb, "docs:100%.md", 0, "Percent text.")
+        _seed_parent(kb, "docs:100%x.md", "", total_chunks=1)
+        _seed_chunk(kb, "docs:100%x.md", 0, "Not mine.")
+        page = json.loads(run_get_document(kb, MCP_CAPS, "docs:a_b.md"))
+        assert page["content"] == "Own text."
+        page = json.loads(run_get_document(kb, MCP_CAPS, "docs:100%.md"))
+        assert page["content"] == "Percent text."
+
+    def test_get_document_reassembly_is_case_sensitive(self, kb: KnowledgeBase) -> None:
+        """SQLite LIKE ignores ASCII case; doc IDs do not."""
+        _seed_parent(kb, "docs:README.md", "", total_chunks=1)
+        _seed_chunk(kb, "docs:README.md", 0, "Upper.")
+        _seed_parent(kb, "docs:readme.md", "", total_chunks=1)
+        _seed_chunk(kb, "docs:readme.md", 0, "Lower.")
+        page = json.loads(run_get_document(kb, MCP_CAPS, "docs:README.md"))
+        assert page["content"] == "Upper."
+
     def test_get_document_not_found(self, kb: KnowledgeBase) -> None:
         with pytest.raises(DocumentNotFound, match=r"Document 'nope:x\.md' not found"):
             run_get_document(kb, MCP_CAPS, "nope:x.md")

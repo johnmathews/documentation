@@ -9,7 +9,7 @@ containerized service on a home server, providing documentation context to agent
 Git Repos (local/remote)
         |
         v
-  [Ingestion Worker]    Subprocess spawned per cycle (~5 min), parses markdown,
+  [Ingestion Worker]    Subprocess spawned per cycle (every 30 min), parses markdown,
         |               chunks text, embeds; exits and releases RSS to the OS
         |
         v
@@ -17,7 +17,7 @@ Git Repos (local/remote)
         |               ChromaDB sidecar (HTTP) for vector embeddings
         |
         v
-  [MCP Server]          FastMCP with streamable HTTP transport. Long-running,
+  [MCP Server]          FastMCP, stateless streamable HTTP. Long-running,
         |               isolated from ingestion's memory + GIL pressure.
         |
         v
@@ -40,51 +40,114 @@ process owning the database. The HTTP server fills that role.
 
 ## MCP Tools
 
+The server exposes seven tools at `/mcp` over streamable HTTP. The transport is **stateless**: the server issues no
+`mcp-session-id`, and each POST stands alone, so a client needs no session handling and a restart drops nothing.
+Chat and MCP share one implementation of each tool (`src/docserver/tools.py`); they differ only in how much each may
+return (`MCP_CAPS` here, the smaller `CHAT_CAPS` for the chat agent).
+
+Each tool carries a title and MCP annotations. The six read tools are `readOnlyHint=true`, `openWorldHint=false`.
+`reindex` is `readOnlyHint=false`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=true`: it changes
+the index from the sources' git remotes and is safe to repeat.
+
 ### `search_docs` -- Hybrid search with reranking
 
 Find documentation relevant to a natural language question. Two-stage hybrid
 pipeline: BM25 (SQLite FTS5) + dense vector (ChromaDB) candidates fused with
 Reciprocal Rank Fusion, then reranked by a cross-encoder for final ordering.
-Returns chunk-level results.
+Returns the best chunk per parent document.
 
-| Parameter     | Type  | Default | Description                                      |
-| ------------- | ----- | ------- | ------------------------------------------------ |
-| `query`       | `str` | --      | Natural language search query (required).         |
-| `num_results` | `int` | `10`    | Maximum number of results to return (1--100).     |
-| `source`      | `str` | `""`    | Optional source name to restrict results to one repo. |
+| Parameter       | Type  | Default | Description                                                                    |
+| --------------- | ----- | ------- | ------------------------------------------------------------------------------ |
+| `query`         | `str` | --      | Natural language search query (required).                                      |
+| `num_results`   | `int` | `10`    | Maximum number of results, clamped to 1--50.                                   |
+| `source`        | `str` | `""`    | Optional source name to restrict results to one repo.                          |
+| `exclude_types` | `str` | `""`    | Comma-separated doc types to leave out, e.g. `journal,not-docs`. Known types: `documentation`, `journal`, `prompt`, `not-docs`. |
+
+Each result is one block, separated by a blank line:
+
+```
+[1] Title — source:path/to/file.md § Section > Subsection
+doc_id: source:path/to/file.md | chunk: source:path/to/file.md#chunk3 | score: 7.12
+The chunk's full text...
+```
+
+`doc_id` is the parent document, ready for `get_document`. `score` is the reranker's logit (higher is better). With no
+match the tool returns `No matching documents found.`
+
+When a pipeline stage failed, the first line says so, for example
+`Note: search degraded — rerank failed; these results come from the stages that worked.` The stages are `embed`,
+`dense`, `bm25` and `rerank`. `/health` → `search` records the same failure.
 
 ### `query_docs` -- Structured metadata query
 
-Query document metadata by source, path, title, or date range. Useful for questions like "list all docs in source Y" or "what was added after date Z".
+Query parent-document metadata by source, path, title, date range or type. Useful for questions like "list all docs in
+source Y" or "what changed after date Z". Returns a JSON list.
 
-| Parameter            | Type  | Default | Description                                 |
-| -------------------- | ----- | ------- | ------------------------------------------- |
-| `source`             | `str` | `""`    | Filter by source name.                      |
-| `file_path_contains` | `str` | `""`    | Filter by substring in file path.           |
-| `title_contains`     | `str` | `""`    | Filter by substring in title.               |
-| `created_after`      | `str` | `""`    | ISO date string, e.g. `"2024-01-01"`.       |
-| `created_before`     | `str` | `""`    | ISO date string.                            |
-| `limit`              | `int` | `20`    | Maximum number of results to return (1--100). |
+| Parameter            | Type  | Default     | Description                                                      |
+| -------------------- | ----- | ----------- | ---------------------------------------------------------------- |
+| `source`             | `str` | `""`        | Filter by source name.                                           |
+| `file_path_contains` | `str` | `""`        | Text the file path contains: literal (`_` and `%` are not wildcards), ASCII case-insensitive. |
+| `title_contains`     | `str` | `""`        | Text the title contains, matched the same way.                   |
+| `created_after`      | `str` | `""`        | ISO 8601 date or timestamp, e.g. `"2024-01-01"`.                 |
+| `created_before`     | `str` | `""`        | ISO 8601 date or timestamp.                                      |
+| `modified_after`     | `str` | `""`        | ISO 8601 date or timestamp.                                      |
+| `modified_before`    | `str` | `""`        | ISO 8601 date or timestamp.                                      |
+| `order_by`           | `str` | `"indexed"` | `indexed`, `modified` or `created` (newest first), or `path` (A-Z). |
+| `limit`              | `int` | `20`        | Maximum number of results, clamped to 1--100.                    |
+| `exclude_types`      | `str` | `""`        | Comma-separated doc types to leave out.                          |
 
-### `get_document` -- Retrieve by ID
+Dates must be extended ISO 8601: `YYYY-MM-DD`, optionally followed by `THH:MM`, seconds, fractions and `Z` or
+`±HH:MM`. Anything else is an error, including `"yesterday"`, the basic form (`20261201`), week dates (`2026-W49`) and
+a space instead of `T`; so is an unknown `order_by`. Date bounds compare as strings with the stored ISO timestamps. A
+bare date includes its whole day in `*_after` and excludes it in `*_before`, so `created_after="2026-12-01",
+created_before="2026-12-08"` is that week. A full timestamp bound is inclusive.
+`created_at` comes from git history; `modified_at` is the file's mtime in the server's clone, so it moves when a pull
+rewrites the file, not only when someone edits it.
 
-Retrieve a specific document or chunk by its ID. Document IDs follow the format `source_name:relative/path` for parent documents, or `source_name:relative/path#chunkN` for chunks.
+### `get_document` -- Retrieve by ID, one page at a time
 
-| Parameter | Type  | Default | Description                         |
-| --------- | ----- | ------- | ----------------------------------- |
-| `doc_id`  | `str` | --      | The document ID to retrieve (required). |
+Retrieve a document or chunk by its ID: `source_name:relative/path` for a parent document, or
+`source_name:relative/path#chunkN` for a chunk. Search results give both.
 
-### `list_sources` -- List sources and status
+| Parameter   | Type  | Default | Description                                         |
+| ----------- | ----- | ------- | --------------------------------------------------- |
+| `doc_id`    | `str` | --      | The document ID to retrieve (required).             |
+| `offset`    | `int` | `0`     | Character offset to start the page at.              |
+| `max_chars` | `int` | `20000` | Characters per page, clamped to 1--100000.          |
 
-List all configured documentation sources and their indexing status. Returns source names, file counts, chunk counts, and last indexed time. Takes no parameters.
+Returns JSON: the document's metadata plus `total_chars`, `offset`, `returned_chars`, `next_offset` and `content`.
+When `next_offset` is not null, a `note` says the page is truncated; call again with `offset=next_offset` for the next
+page. A parent whose stored row has no text is rebuilt from its chunks; a PDF has no chunks, so its `content` is empty. An unknown ID is an error result.
 
-### `reindex` -- Trigger re-indexing
+### `list_sources` -- List sources and counts
 
-Trigger an immediate re-indexing of documentation sources.
+List the indexed sources with file counts, chunk counts and last indexed time, as JSON. Takes no parameters.
 
-| Parameter | Type  | Default | Description                                            |
-| --------- | ----- | ------- | ------------------------------------------------------ |
-| `source`  | `str` | `""`    | Optional source name. If empty, re-indexes all sources. |
+### `ingestion_status` -- Indexing state
+
+Report which configured sources are indexed (`configured_sources`, `indexed_sources`, `missing_sources`,
+`fully_indexed`, totals) and the state of the ingestion cycle: `ingestion_running`, `current_progress`,
+`last_ingestion` and `last_ingestion_failure`. Takes no parameters. Poll it after `reindex`.
+
+### `reindex` -- Start a re-index
+
+Start an ingestion cycle in the background and return at once.
+
+| Parameter | Type   | Default | Description                                                        |
+| --------- | ------ | ------- | ------------------------------------------------------------------ |
+| `source`  | `str`  | `""`    | Source to re-index. Empty means all sources. An unknown name is an error. |
+| `force`   | `bool` | `false` | Re-embed every file, even unchanged ones.                          |
+
+Returns `{"status": "started", "force": ..., "sources": ...}`, or `{"status": "already_running"}` when a cycle is
+already in flight. A cycle takes minutes: poll `ingestion_status` for its progress and outcome.
+
+### `get_bookmarks` -- Bookmarked documents
+
+Return the user's bookmarked documents with title, source and path, as JSON.
+
+| Parameter | Type  | Default     | Description |
+| --------- | ----- | ----------- | ----------- |
+| `user_id` | `str` | `"default"` | User ID.    |
 
 ## Health Endpoint
 
@@ -107,8 +170,11 @@ configuration.
     "flush_count": 3
   },
   "last_ingestion_failure": null,
+  "chroma_alive": true,
   "chat_model_valid": true,
-  "chat_model_error": null
+  "chat_model_error": null,
+  "chat_available": true,
+  "search": {"searches": 412, "degraded_searches": 1, "last_search_degraded": false /* ... */ }
 }
 ```
 
@@ -116,11 +182,18 @@ Notable fields:
 
 - `last_ingestion` — duration and peak-RSS metrics from the most recent worker cycle. Populated only after the first
   cycle has run; null on a freshly started container.
-- `last_ingestion_failure` — set when the most recent worker subprocess exited non-zero, timed out, or did not emit a
-  metrics line. Useful for spotting silent ingestion stalls without scraping logs.
+- `last_ingestion_failure` — set when the most recent worker subprocess exited non-zero, did not emit a metrics line,
+  or was killed by the watchdog for running past `DOCSERVER_INGEST_TIMEOUT` or printing nothing for
+  `DOCSERVER_INGEST_STALL_TIMEOUT`. Its `reason` names which.
+- `ingestion_running` / `current_progress` — whether a cycle is in flight, and how far it has got.
 - `chat_model_valid` / `chat_model_error` — set by a startup probe that calls `models.retrieve(DOCSERVER_CHAT_MODEL)`
-  on the Anthropic API. When false, `/api/chat` and `/api/chat/stream` short-circuit with HTTP 503 instead of letting
-  every request fail at the API call.
+  on the Anthropic API. An unknown model (404) or a refused key (401/403) sets it false, and `/api/chat` and
+  `/api/chat/stream` then answer HTTP 503 instead of failing at the API call. Other API errors count as transient.
+  The server starts either way.
+- `chat_available` — `chat_model_valid` and a key is set; the webapp hides chat when it is false.
+- `chroma_alive` — whether a live ping to the Chroma sidecar succeeded.
+- `search` — search counters and the last degraded search (its time, failed stages and errors). A degraded search in
+  the last 15 minutes turns a `healthy` status into `degraded`.
 
 **503 Service Unavailable** — knowledge base is unreachable or errored:
 
@@ -129,7 +202,7 @@ Notable fields:
 ```
 
 This endpoint is used by the Docker health check configured in `docker-compose.yml` and by the webapp's
-`depends_on: condition: service_healthy` gate.
+`depends_on: condition: service_healthy` gate. `docs/operations.md` → *Health Endpoint* lists every field.
 
 ## Quick Start
 
@@ -150,7 +223,7 @@ If `config/document-types.yml` is an empty directory (left by Docker under the o
 `rmdir config/document-types.yml` first. Until then the server logs `doc_types_config_is_directory` and uses the
 defaults. A `document-types.yaml` works too: when the `.yml` file is missing the server uses its `.yaml` sibling.
 
-### 2. Set required secrets
+### 2. Set secrets
 
 The chat agent calls the Anthropic API. Either export `ANTHROPIC_API_KEY` in your shell before running compose, or
 write it into a local `.env` file (Docker Compose auto-loads `.env` from the project root):
@@ -159,8 +232,10 @@ write it into a local `.env` file (Docker Compose auto-loads `.env` from the pro
 echo "ANTHROPIC_API_KEY=sk-ant-..." >> .env
 ```
 
-If you do not need the chat endpoints, set `ANTHROPIC_API_KEY=unset` (or any non-empty value) and skip them — the
-search and metadata MCP tools work without an Anthropic key.
+If you do not need chat, leave `ANTHROPIC_API_KEY` empty or set any placeholder. Search, the web UI and the MCP tools
+work without a real key. The server always starts: with no key the chat endpoints answer 503 "ANTHROPIC_API_KEY not
+configured on server", and with a key the API refuses (401/403) the startup probe turns chat off and `/health` reports
+`chat_available: false`.
 
 ### 3. Run with Docker Compose
 
@@ -201,7 +276,8 @@ Add to your MCP client configuration (e.g., `.mcp.json`):
 
 ### Updating to a new release
 
-The `latest` tag on each image is overwritten on every push to `main`. To pull a fresh build:
+CI overwrites each image's `latest` tag on every push to `main` that changes that part's code, and adds a `sha-*`
+tag for rollback. To pull a fresh build:
 
 ```bash
 docker compose pull              # pulls all 3 images
@@ -210,17 +286,18 @@ docker compose up -d             # recreates containers using the new images
 
 The persistent volumes (`docserver-data`, `chroma-data`) are preserved across this — no re-ingestion is needed unless
 the sidecar's storage format has changed in a major Chroma upgrade. Roll back with `docker compose pull --policy never`
-plus an explicit older tag if a release is broken.
+plus an explicit older tag if a release is broken. Production on the infra VM is deployed by hand: see
+`docs/operations.md` → *Production deploy*.
 
 ### Persistent volumes
 
 | Volume           | Mounted at         | What it holds                                             |
 | ---------------- | ------------------ | --------------------------------------------------------- |
-| `docserver-data` | `/data` in docserver | SQLite (`documents.db`), git clones (`/data/clones/`), cached ONNX embedding model (`/data/models/`) |
+| `docserver-data` | `/data` in docserver | SQLite (`documents.db`), git clones (`/data/clones/`), cached ONNX models (`/data/models/`) |
 | `chroma-data`    | `/chroma-data` in chroma | ChromaDB vector store (chunks + embeddings)         |
 
-`config/sources.yaml` is bind-mounted read-only into the docserver container — edit it on the host and run
-`docker compose restart docserver` to pick up changes (see `docs/operations.md` § Configuration Changes).
+The `config/` folder is bind-mounted read-only at `/config` in the docserver container — edit `sources.yaml` on the
+host and run `docker compose restart docserver` to pick up changes (see `docs/operations.md` § Configuration Changes).
 
 ## Configuration
 
@@ -248,7 +325,7 @@ data_dir: "/data" # Persistent storage path
 | --------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------- |
 | `DOCSERVER_CONFIG`                | `/config/sources.yaml` | Path to config file                                                                                |
 | `DOCSERVER_DATA_DIR`              | `/data`                | Persistent storage directory                                                                       |
-| `DOCSERVER_POLL_INTERVAL`         | `1800`                 | Polling interval in seconds (default 30 min). Remote sources whose HEAD did not advance skip the file walk on each cycle. |
+| `DOCSERVER_POLL_INTERVAL`         | `1800`                 | Seconds between ingestion cycles (default 30 min). A remote source skips its file walk when its HEAD is the last fully indexed commit. `0` disables polling. |
 | `DOCSERVER_HOST`                  | `0.0.0.0`              | Server bind address                                                                                |
 | `DOCSERVER_PORT`                  | `8080`                 | Server port                                                                                        |
 | `DOCSERVER_LOG_FORMAT`            | `json`                 | Log format (`json` or `text`)                                                                      |
@@ -257,15 +334,23 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_CHROMA_HOST`           | unset (compose: `chroma`) | Hostname of the Chroma sidecar. **Required in production**; tests fall back to `PersistentClient` when unset. |
 | `DOCSERVER_CHROMA_PORT`           | `8000`                 | Port the Chroma sidecar listens on.                                                                |
 | `DOCSERVER_INGEST_NICE`           | `10` (set by supervisor) | Nice offset applied to each ingestion worker subprocess. Lower priority than the docserver process. |
-| `DOCSERVER_EMBEDDING_BATCH_SIZE`  | `8`                    | Chunks per ONNX inference call. Per-call activation memory scales with this — larger batches peak higher. 8 is sized for a 768 MB container cgroup; raise to 16/32 on hosts with more headroom. |
+| `DOCSERVER_EMBEDDING_BATCH_SIZE`  | `8`                    | Chunks per ONNX inference call. Per-call activation memory scales with this — larger batches peak higher. Raise to 16/32 on hosts with more headroom. |
+| `DOCSERVER_INGEST_ON_START`       | `true`                 | Run a cycle at startup. `0` skips it.                                                                |
+| `DOCSERVER_INGEST_TIMEOUT`        | `3600`                 | Total seconds one ingestion worker may run before it is killed. `0` disables.                        |
+| `DOCSERVER_INGEST_STALL_TIMEOUT`  | `300`                  | Seconds a worker may print nothing (outside its git sync) before it is killed. `0` disables.         |
+| `DOCSERVER_DOCUMENT_TYPES_CONFIG` | `/config/document-types.yml` | Doc-type classifier rules. Optional; without the file built-in rules apply (journal/, prompts/, lock files) and the rest is `documentation`. |
+| `DOCSERVER_MAX_CONVERSATIONS`     | `1000`                 | Chat conversations kept; older ones are pruned.                                                    |
+| `DOCSERVER_MODEL_DIR`             | `/data/models/all-mpnet-base-v2` | Embedding model directory.                                                               |
+| `DOCSERVER_RERANKER_MODEL_DIR`    | `/data/models/ms-marco-MiniLM-L6-v2` | Reranker model directory.                                                            |
 
-See `docs/operations.md` for the full table including all options.
+See `docs/operations.md` for the full table, and *Ingestion limits* there for how the two timeouts behave.
 
 ## Development
 
 ```bash
 uv sync --group dev
-uv run pytest tests/ -v
+uv run pytest tests/ -v                                   # coverage is opt-in: add --cov
+uv run ruff check src tests && uv run ruff format --check src tests
 ```
 
 ## How It Works
@@ -274,10 +359,11 @@ uv run pytest tests/ -v
    On each tick (and on every `POST /rescan`), it spawns `python -m docserver.ingestion_worker` as a subprocess. The
    worker loads the embedding model, runs one cycle, and exits — its peak RSS is fully released to the OS, so the
    long-running docserver process stays at its small steady-state working set even when a cycle peaks high. If the
-   worker OOMs or crashes, the docserver keeps serving requests; only the cycle is lost.
+   worker OOMs or crashes, the docserver keeps serving requests. A watchdog kills a worker that runs too long or goes
+   silent, and the next cycle resumes where the last one stopped.
 
-2. **Sync.** The worker polls configured git repos. For remote repos, it clones on first run then pulls updates. For
-   local repos (mounted as volumes), it pulls if they have a remote, or just reads the files directly.
+2. **Sync.** For remote repos, the worker clones on first run, then fetches and hard-resets to the remote branch.
+   Local sources (mounted as volumes) are read as plain directories: no git command ever runs on them.
 
 3. **Parsing.** Markdown files are parsed to extract titles (first `#` heading), creation dates (from git history), and
    modification times. Documents are split into ~400-character chunks at section and paragraph boundaries, with each
@@ -295,6 +381,6 @@ uv run pytest tests/ -v
    then dedup-to-parent picks the best chunk per parent. Both models are pre-baked into the Docker image so cold
    start avoids any network download.
 
-6. **Serving.** The FastMCP server exposes tools over streamable HTTP. Agents can search hybrid-style, query by
-   metadata, or retrieve specific documents. A `/health` endpoint returns indexing status (including the most recent
+6. **Serving.** The FastMCP server exposes seven tools over stateless streamable HTTP. Agents can search
+   hybrid-style, query by metadata, or retrieve specific documents a page at a time. A `/health` endpoint returns indexing status (including the most recent
    worker cycle's RSS / duration) for container orchestration and operator visibility.

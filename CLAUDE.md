@@ -5,7 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 This is the **documentation monorepo** (`johnmathews/documentation`). It holds both halves of the unified documentation
 system, each in its own folder with its own `CLAUDE.md`, toolchain, docs and journal:
 
-- `server/` — Python backend (FastMCP + REST). Read `server/CLAUDE.md`.
+- `server/` — Python backend (FastMCP + REST). Read `server/CLAUDE.md`. Its decisions in force:
+  `server/docs/adr/in-force.md`; its production deploy: `server/docs/operations.md` → *Production deploy*.
 - `webapp/` — SvelteKit frontend. Read `webapp/CLAUDE.md`.
 
 Until 2026-12-09 these were two repos, `johnmathews/unified-documentation-server` and
@@ -27,7 +28,7 @@ markdown in git repos
 server/ (Python, FastMCP — image: unified-documentation-server)
   ├─ ingestion.py     parses + chunks (~400 chars, 100 overlap, section/paragraph boundaries)
   ├─ knowledge_base   parent docs → SQLite (documents.db);  chunks → ChromaDB (mpnet, 768-dim)
-  ├─ server.py        FastMCP tools + REST + chat agent (Claude tool-use loop)
+  ├─ server.py        FastMCP (stateless HTTP) + REST + chat agent; tool logic in tools.py
   └─ conversations.db, bookmarks.db   (separate from documents.db)
                        :8080  (streamable HTTP)
        ▲
@@ -60,11 +61,12 @@ All three live in `DOCSERVER_DATA_DIR` (`/data` in Docker). Migrations and backu
 
 - Browser → SvelteKit server route → docserver, **always same-origin** (no CORS).
 - `API_URL` env var resolves the backend:
-  - Local dev: `http://localhost:8080` (set in `webapp/.env`)
+  - Local dev: `http://localhost:8080` (the default when `API_URL` is unset; a `webapp/.env` can override it)
   - Docker: `http://docserver:8080` (compose service name)
 - JSON: `proxyGet` / `proxyPost`. Binary (`/api/files/`): `proxyGetRaw` — preserves `Content-Type` / `Content-Length`.
 - **No shared schema or codegen.** TS types in `webapp/src/lib/api.ts` are hand-written to match backend response
-  shapes. When changing one side, grep the other side for the field name.
+  shapes. `server/tests/test_web_contract.py` checks them against real server responses: it catches a field one side
+  drops, adds or renames, not a changed type. When changing one side, grep the other side for the field name.
 
 ## Common commands
 
@@ -97,7 +99,7 @@ npm run check        # svelte-check
 ```
 
 **Local end-to-end:** start the backend (fast-path invocation — see *Local frontend always needs a local backend*
-below), then the webapp (`npm run dev`). The webapp's `.env` already points `API_URL` at `http://localhost:8080`.
+below), then the webapp (`npm run dev`). The webapp's `API_URL` falls back to `http://localhost:8080` when unset.
 
 ## Working across both halves
 
@@ -105,8 +107,8 @@ One repo, two parts. A change that spans both lands as one branch.
 
 1. **Define the contract backend-first.** Add or change the endpoint in `server/src/docserver/server.py` with tests,
    then update the webapp's `src/lib/api.ts` types and the matching SvelteKit proxy route under `src/routes/api/...`.
-2. **Verify end-to-end** with both stacks running locally — the absence of shared types means a mismatch only surfaces
-   at runtime.
+2. **Verify end-to-end** with both stacks running locally. The contract test catches field drift; a changed type or
+   meaning still only shows at runtime.
 3. **One journal entry per part that changed**, in `server/journal/` or `webapp/journal/`, dated
    `yymmdd-descriptive-name.md` and framed from that part's perspective. The root `journal/` holds only cross-cutting
    entries (repo structure, CI, the merge itself).
@@ -114,9 +116,11 @@ One repo, two parts. A change that spans both lands as one branch.
 
 CI is split by part: `.github/workflows/server.yml` and `webapp.yml` each run only when their folder changes, and a
 change to prose alone (`**/*.md`, `docs/`, `journal/`) runs neither. `server.yml` also runs when
-`webapp/src/lib/api.ts` changes, for the planned web contract test. Each runs its tests, then publishes its image.
-`audit.yml` runs pip-audit and npm audit every Monday and gates nothing. The ruff-format baseline commit is listed in
-`.git-blame-ignore-revs`; run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once to make blame skip it.
+`webapp/src/lib/api.ts` changes, because the web contract test reads it. Each runs its tests, then publishes its image.
+`audit.yml` runs pip-audit and npm audit every Monday. It blocks no merge. The server job goes red when any advisory
+has a fixed release; the webapp job only for a high or critical production advisory with a fix in the current major.
+The ruff-format baseline commit is listed in `.git-blame-ignore-revs`; run
+`git config blame.ignoreRevsFile .git-blame-ignore-revs` once to make blame skip it.
 
 ## Local frontend always needs a local backend
 
@@ -144,8 +148,9 @@ reflect real UI behaviour. This applies to every form of frontend-only check, in
 - `conversations.db` and `bookmarks.db` are separate from `documents.db`, and unlike it they cannot be rebuilt (see
   *The three databases*).
 - The doc-ID colon must not be url-encoded away by router or fetch code.
-- `config/sources.yaml` is bind-mounted read-only in Docker; editing requires `docker compose restart docserver` to take
-  effect. `config/sources.local.yaml` is the gitignored local-dev variant.
+- `server/config/` is bind-mounted read-only at `/config` in Docker (`sources.yaml`, optional `document-types.yml`);
+  editing either requires `docker compose restart docserver` to take effect. `config/sources.local.yaml` is the
+  gitignored local-dev variant.
 - Never run `git add` from a parent folder that still holds nested `.git` folders: git records gitlinks instead of
   files.
 

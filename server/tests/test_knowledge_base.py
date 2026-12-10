@@ -2291,7 +2291,20 @@ def test_reconcile_pages_through_chroma(kb, monkeypatch):
 @pytest.mark.parametrize(
     "arg", ["created_after", "created_before", "modified_after", "modified_before"]
 )
-@pytest.mark.parametrize("value", ["yesterday", "2026-13-01", "12/01/2026", "2026-12-01 junk"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "yesterday",
+        "2026-13-01",
+        "12/01/2026",
+        "2026-12-01 junk",
+        # ISO 8601, but not the extended form the stored timestamps use, so a
+        # string comparison would be wrong.
+        "20261201",
+        "2026-W48-1",
+        "2026-12-01 08:00",
+    ],
+)
 def test_query_documents_rejects_bad_dates(kb, arg, value):
     """A loose date would compare as a string and silently filter wrong (W8 gate N2)."""
     with pytest.raises(ValueError, match=arg):

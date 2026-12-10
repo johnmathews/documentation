@@ -405,9 +405,9 @@ def test_ingest_timeouts_defaults(monkeypatch):
     monkeypatch.delenv("DOCSERVER_INGEST_TIMEOUT", raising=False)
     monkeypatch.delenv("DOCSERVER_INGEST_STALL_TIMEOUT", raising=False)
     config = load_config("/nonexistent/path.yaml")
-    assert config.ingest_timeout_seconds == 600
+    assert config.ingest_timeout_seconds == 3600
     assert config.ingest_stall_seconds == 300
-    assert Config(sources=[]).ingest_timeout_seconds == 600
+    assert Config(sources=[]).ingest_timeout_seconds == 3600
     assert Config(sources=[]).ingest_stall_seconds == 300
 
 
@@ -422,10 +422,10 @@ def test_ingest_timeouts_env_and_yaml(monkeypatch):
         assert from_yaml.ingest_timeout_seconds == 1200
         assert from_yaml.ingest_stall_seconds == 90
 
-        monkeypatch.setenv("DOCSERVER_INGEST_TIMEOUT", "3600")
+        monkeypatch.setenv("DOCSERVER_INGEST_TIMEOUT", "7200")
         monkeypatch.setenv("DOCSERVER_INGEST_STALL_TIMEOUT", "0")
         from_env = load_config(path)
-        assert from_env.ingest_timeout_seconds == 3600
+        assert from_env.ingest_timeout_seconds == 7200
         assert from_env.ingest_stall_seconds == 0
     finally:
         os.unlink(path)
@@ -481,5 +481,5 @@ def test_ingest_timeouts_empty_env_means_unset(monkeypatch):
     monkeypatch.setenv("DOCSERVER_INGEST_TIMEOUT", "")
     monkeypatch.setenv("DOCSERVER_INGEST_STALL_TIMEOUT", "  ")
     config = load_config("/nonexistent/path.yaml")
-    assert config.ingest_timeout_seconds == 600
+    assert config.ingest_timeout_seconds == 3600
     assert config.ingest_stall_seconds == 300

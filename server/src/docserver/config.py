@@ -111,10 +111,10 @@ class Config:
     # Limits on one ingestion worker run, enforced by IngesterSupervisor.
     # ``ingest_timeout_seconds`` caps total run time; ``ingest_stall_seconds``
     # kills a worker that prints no output line for that long. 0 disables a
-    # limit. The total stays at 600 s while the reindex MCP tool still waits
-    # for the cycle; a first load on CPU embedding can need far more, so
-    # production raises it through DOCSERVER_INGEST_TIMEOUT.
-    ingest_timeout_seconds: float = 600
+    # limit. The total is 3600 s because a first load on CPU embedding can
+    # take far longer than 600 s; reindex and /rescan return at once, so a long
+    # cycle holds no caller. The stall limit catches a wedged worker early.
+    ingest_timeout_seconds: float = 3600
     ingest_stall_seconds: float = 300
 
 

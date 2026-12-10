@@ -10,7 +10,7 @@ for the full 600 s. A second gap turned up while planning: a timeout raised `Ing
 
 ## 2. What
 
-- **Two limits, both configurable.** `Config` gains `ingest_timeout_seconds` (default 600) and
+- **Two limits, both configurable.** `Config` gains `ingest_timeout_seconds` (default 3600, see section 3) and
   `ingest_stall_seconds` (default 300). They are set with `DOCSERVER_INGEST_TIMEOUT` and
   `DOCSERVER_INGEST_STALL_TIMEOUT`, or the YAML keys `ingest_timeout` and `ingest_stall_timeout`. The env var wins.
   `0` disables a limit; a negative, non-finite (`nan`, `inf`) or non-numeric value fails `load_config` with a
@@ -38,12 +38,14 @@ for the full 600 s. A second gap turned up while planning: a timeout raised `Ing
   from `Config`". `server.py` passes neither, so production reads the config. Nothing `server.py` reads changed
   (contract C4).
 
-## 3. Why the default total stays at 600 s
+## 3. Why the default total was first kept at 600 s
 
 The plan's 3600 s default assumed W6 had made the `reindex` MCP tool non-blocking. W6 had not merged when this
 landed: `reindex` still waits for the cycle, so a longer default would let one MCP call hang for up to an hour.
 Production raises the limit through `DOCSERVER_INGEST_TIMEOUT` in W20, and the stall limit is what now catches a
 wedged worker early. Once W6 merges, the default can move to 3600 s.
+
+Update, same day: W6 merged before this branch was pushed, and the default is now 3600 s (section 6).
 
 ## 4. Gate round 1
 
@@ -75,9 +77,14 @@ Lanes a and c landed first (main `b135411`). Merging it needed no hand edits. At
 suite is 666 passed, and `ruff check` and `ruff format --check` are clean. The coordinator's integration check in a
 scratch clone agreed.
 
+Lane a's W6 then landed (main `bcb9750`) before this branch was pushed, which made `reindex` and `/rescan` return at
+once. Section 3's reason for 600 s no longer held, so the default moved to the plan's 3600 s (gate round 3). The test
+went red first: `test_ingest_timeouts_defaults` and `test_ingest_timeouts_empty_env_means_unset` failed with
+`600.0 == 3600`. The merge with `bcb9750` needed no hand edits.
+
 ## 7. What is deliberately not done
 
-- The default total stays at 600 s until W6 merges (section 3). The production values are set by W20, not here.
+- The production values are set by W20, not here.
 - `DOCSERVER_INGEST_TIMEOUT`, `DOCSERVER_INGEST_STALL_TIMEOUT` and the `ingest_stalled` event are not yet in
   `docs/operations.md`. W19, the docs refresh, adds them.
 - Once the worker is reaped and its process group is empty, `killpg(proc.pid)` could reach an unrelated group that

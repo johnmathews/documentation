@@ -1799,15 +1799,17 @@ def create_mcp(config: Config) -> FastMCP:
             source: Filter by source name. Use list_sources to see available names.
             file_path_contains: Filter by substring in file path.
             title_contains: Filter by substring in title.
-            created_after: ISO date string, e.g. "2024-01-01".
-            created_before: ISO date string.
+            created_after: ISO 8601 date, e.g. "2024-01-01". A bare date
+                includes its day in *_after and excludes it in *_before.
+            created_before: ISO 8601 date.
             limit: Max results (default 20).
             exclude_types: Comma-separated document types to exclude (e.g.
                 "not-docs"). Known types: documentation, journal, prompt,
                 not-docs.
             modified_after: ISO date. modified_at is the file's mtime in the
                 server's clone: when it last changed there.
-            modified_before: ISO date.
+            modified_before: ISO date. Anything that is not ISO 8601 (such
+                as "yesterday") is an error.
             order_by: "indexed" (default), "modified" or "created" (newest
                 first), or "path" (A-Z). Any other value is an error.
         """

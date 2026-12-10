@@ -606,6 +606,11 @@ Production runs on the infra VM from a compose file that Ansible renders in the 
   `documentation-chroma`. Neither image sets a `pull_policy`.
 - **Nothing pulls on its own.** The Ansible compose handlers run with `pull: never`, so a new image on GHCR changes
   nothing until someone pulls it.
+- **Memory:** production `documentation-server` has `mem_limit: 2048m` and `mem_reservation: 512m` (raised from 1024m
+  on 2026-12-10, home-server PR #593, issue #23). The local `docker-compose.yml` keeps 1024m.
+- **Sources:** production indexes this repo as two sources, split by folder: `unified-documentation-server` reads
+  `server/**/*.md`, root `*.md`, `docs/` and `journal/`; `unified-documentation-web-app` reads `webapp/**/*.md`. The
+  document-types file is mounted at `/config/document-types.yml`.
 
 To deploy a new build of one service, on the infra VM:
 

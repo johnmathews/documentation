@@ -58,4 +58,5 @@ requests from before the merge refer to the old repos:
 - [`johnmathews/unified-documentation-webapp`](https://github.com/johnmathews/unified-documentation-webapp) at
   `74f079639e7da3a80799e69c1115d3b911d51618`
 
-`journal/261209-monorepo-merge.md` records how the merge was done.
+Both old repos were archived on 2026-12-10. `journal/261209-monorepo-merge.md` records how the merge was done, and
+`journal/261210-monorepo-rollout.md` how production moved to this repo.

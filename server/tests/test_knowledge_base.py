@@ -2129,10 +2129,182 @@ def test_query_documents_contains_filters_are_literal(kb):
     assert [d["doc_id"] for d in kb.query_documents(title_contains="100%")] == ["src:100%.md"]
 
 
+# ---- W9: visible search degradation ----------------------------------------
+
+
+def test_dense_failure_marks_degraded(kb):
+    """A Chroma failure names the stage, keeps its error, and shows in search_health."""
+    _seed_telemetry_corpus(kb)
+    assert kb.search_health()["searches"] == 0
+
+    with patch.object(kb._collection, "query", side_effect=RuntimeError("chroma down")):
+        outcome = kb.search_detailed("prometheus", n_results=5)
+    assert outcome.degraded == ["dense"]
+    assert outcome.errors["dense"] == "RuntimeError: chroma down"
+
+    health = kb.search_health()
+    assert health["searches"] == 1
+    assert health["degraded_searches"] == 1
+    assert health["last_search_degraded"] is True
+    assert health["last_degraded_stages"] == ["dense"]
+    assert health["last_errors"] == {"dense": "RuntimeError: chroma down"}
+    assert health["last_search_at"] is not None
+    degraded_at = health["last_degraded_at"]
+    assert degraded_at is not None
+
+    kb.search_documents_detailed("prometheus", n_results=5)
+    health = kb.search_health()
+    assert health["searches"] == 2
+    assert health["degraded_searches"] == 1
+    assert health["last_search_degraded"] is False
+    assert health["last_degraded_at"] == degraded_at, "the last degradation is kept"
+
+
+def test_rerank_failure_marks_degraded(kb):
+    _seed_telemetry_corpus(kb)
+    with patch("docserver.reranker.OnnxCrossEncoder._rerank", side_effect=RuntimeError("onnx")):
+        chunks = kb.search_detailed("prometheus", n_results=5)
+        docs = kb.search_documents_detailed("prometheus", n_results=5)
+    for outcome in (chunks, docs):
+        assert outcome.degraded == ["rerank"]
+        assert outcome.errors == {"rerank": "RuntimeError: onnx"}
+        assert outcome.results
+    assert kb.search_health()["degraded_searches"] == 2
+
+
+def test_search_health_is_a_copy(kb):
+    health = kb.search_health()
+    health["last_degraded_stages"].append("x")
+    health["searches"] = 99
+    assert kb.search_health()["last_degraded_stages"] == []
+    assert kb.search_health()["searches"] == 0
+
+
+_JOURNAL_TYPES_YAML = """
+types: [documentation, journal]
+fallback_type: documentation
+global_rules:
+  - pattern: "**/journal/**"
+    type: journal
+"""
+
+
+def _seed_journal_chunk(kb) -> str:
+    chunk_id = "src:journal/day.md#chunk0"
+    kb.upsert_document(
+        chunk_id,
+        "Today the backup job ran twice.",
+        {
+            "source": "src",
+            "file_path": "journal/day.md",
+            "title": "Day",
+            "chunk_index": 0,
+            "total_chunks": 1,
+            "is_chunk": True,
+            "type": "documentation",
+        },
+    )
+    return chunk_id
+
+
+def _chroma_type(kb, doc_id: str) -> str:
+    got = kb._collection.get(ids=[doc_id], include=["metadatas"])
+    return str(got["metadatas"][0]["type"])
+
+
+def test_backfill_does_not_record_hash_on_chroma_failure(kb, tmp_path):
+    from docserver.config import load_doc_types_config
+
+    chunk_id = _seed_journal_chunk(kb)
+    config_path = tmp_path / "document-types.yml"
+    config_path.write_text(_JOURNAL_TYPES_YAML)
+    cfg = load_doc_types_config(str(config_path))
+
+    with patch.object(kb._collection, "update", side_effect=RuntimeError("chroma down")):
+        kb.backfill_types_if_needed(cfg, str(config_path))
+
+    assert kb.get_document(chunk_id)["type"] == "journal", "SQLite is updated"
+    assert _chroma_type(kb, chunk_id) == "documentation", "Chroma is not"
+    assert kb._read_doc_types_hash() != kb._doc_types_cache_key(str(config_path))
+    assert kb._read_meta("doc_types_chroma_dirty") == "1"
+
+
+def test_sync_chroma_types_reports_failure(kb):
+    chunk_id = _seed_journal_chunk(kb)
+    with patch.object(kb._collection, "get", side_effect=RuntimeError("down")):
+        assert kb._sync_chroma_types({chunk_id: "journal"}) is False
+    with patch.object(kb._collection, "update", side_effect=RuntimeError("down")):
+        assert kb._sync_chroma_types({chunk_id: "journal"}) is False
+    assert kb._sync_chroma_types({chunk_id: "journal"}) is True
+    assert _chroma_type(kb, chunk_id) == "journal"
+
+
+def test_backfill_retry_reconciles_chroma(kb, tmp_path):
+    """The next start repairs Chroma, although SQLite already holds the new types."""
+    from docserver.config import load_doc_types_config
+
+    chunk_id = _seed_journal_chunk(kb)
+    config_path = tmp_path / "document-types.yml"
+    config_path.write_text(_JOURNAL_TYPES_YAML)
+    cfg = load_doc_types_config(str(config_path))
+    with patch.object(kb._collection, "update", side_effect=RuntimeError("chroma down")):
+        kb.backfill_types_if_needed(cfg, str(config_path))
+
+    kb.backfill_types_if_needed(cfg, str(config_path))
+
+    assert _chroma_type(kb, chunk_id) == "journal"
+    assert kb._read_doc_types_hash() == kb._doc_types_cache_key(str(config_path))
+    assert kb._read_meta("doc_types_chroma_dirty") is None
+    with patch.object(kb._collection, "get", side_effect=AssertionError("no Chroma work")):
+        assert kb.backfill_types_if_needed(cfg, str(config_path)) == 0
+
+
+def test_reconcile_pages_through_chroma(kb, monkeypatch):
+    """The reconcile reads Chroma in pages and fixes every drifted chunk."""
+    import docserver.knowledge_base as kb_module
+
+    monkeypatch.setattr(kb_module, "_CHROMA_RECONCILE_PAGE", 2)
+    ids = []
+    for n in range(5):
+        doc_id = f"src:journal/d{n}.md#chunk0"
+        kb.upsert_document(
+            doc_id,
+            f"Entry {n}.",
+            {
+                "source": "src",
+                "file_path": f"journal/d{n}.md",
+                "title": "D",
+                "chunk_index": 0,
+                "total_chunks": 1,
+                "is_chunk": True,
+                "type": "documentation",
+            },
+        )
+        ids.append(doc_id)
+    with kb._connect() as conn:
+        conn.execute("UPDATE documents SET type = 'journal' WHERE is_chunk = TRUE")
+
+    assert kb._reconcile_chroma_types() is True
+    assert {_chroma_type(kb, i) for i in ids} == {"journal"}
+
+
 @pytest.mark.parametrize(
     "arg", ["created_after", "created_before", "modified_after", "modified_before"]
 )
-@pytest.mark.parametrize("value", ["yesterday", "2026-13-01", "12/01/2026", "2026-12-01 junk"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "yesterday",
+        "2026-13-01",
+        "12/01/2026",
+        "2026-12-01 junk",
+        # ISO 8601, but not the extended form the stored timestamps use, so a
+        # string comparison would be wrong.
+        "20261201",
+        "2026-W48-1",
+        "2026-12-01 08:00",
+    ],
+)
 def test_query_documents_rejects_bad_dates(kb, arg, value):
     """A loose date would compare as a string and silently filter wrong (W8 gate N2)."""
     with pytest.raises(ValueError, match=arg):
@@ -2154,3 +2326,46 @@ def test_query_documents_bare_date_bounds(kb):
     assert [d["doc_id"] for d in kb.query_documents(modified_before="2026-12-02")] == [
         "src:day.md"
     ]
+
+
+def test_sync_chroma_types_batches(kb, monkeypatch):
+    """Large type changes go to Chroma in batches, not one oversized call (W9 gate N2)."""
+    import docserver.knowledge_base as kb_module
+
+    monkeypatch.setattr(kb_module, "_CHROMA_RECONCILE_PAGE", 2)
+    updates = {}
+    for n in range(5):
+        doc_id = f"src:journal/b{n}.md#chunk0"
+        kb.upsert_document(
+            doc_id,
+            f"Entry {n}.",
+            {
+                "source": "src",
+                "file_path": f"journal/b{n}.md",
+                "title": "B",
+                "chunk_index": 0,
+                "total_chunks": 1,
+                "is_chunk": True,
+                "type": "documentation",
+            },
+        )
+        updates[doc_id] = "journal"
+
+    real_get, real_update = kb._collection.get, kb._collection.update
+    sizes: list[int] = []
+
+    def get(*args, **kwargs):
+        sizes.append(len(kwargs["ids"]))
+        return real_get(*args, **kwargs)
+
+    def update(*args, **kwargs):
+        sizes.append(len(kwargs["ids"]))
+        return real_update(*args, **kwargs)
+
+    with (
+        patch.object(kb._collection, "get", side_effect=get),
+        patch.object(kb._collection, "update", side_effect=update),
+    ):
+        assert kb._sync_chroma_types(updates) is True
+    assert max(sizes) <= 2
+    assert {_chroma_type(kb, i) for i in updates} == {"journal"}

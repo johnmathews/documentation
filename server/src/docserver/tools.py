@@ -190,6 +190,8 @@ def run_search_docs(
 ) -> str:
     """Hybrid search; one numbered result per block, blank-line separated.
 
+    When a stage failed, a "Note: search degraded" line comes first.
+
     Logs the ``search`` event with stage timings and ``caps.caller``.
     """
     t0 = time.monotonic()
@@ -207,12 +209,20 @@ def run_search_docs(
         duration_ms,
         extra=search_log_extra("search", outcome, duration_ms, caps.caller, ingestion_running),
     )
-    if not outcome.results:
-        return "No matching documents found."
-    return "\n\n".join(
-        _format_hit(n, dict(hit), caps.snippet_chars)
-        for n, hit in enumerate(outcome.results, start=1)
-    )
+    if outcome.results:
+        body = "\n\n".join(
+            _format_hit(n, dict(hit), caps.snippet_chars)
+            for n, hit in enumerate(outcome.results, start=1)
+        )
+    else:
+        body = "No matching documents found."
+    if outcome.degraded:
+        note = (
+            f"Note: search degraded — {', '.join(outcome.degraded)} failed; "
+            "these results come from the stages that worked."
+        )
+        return f"{note}\n\n{body}"
+    return body
 
 
 def run_query_docs(

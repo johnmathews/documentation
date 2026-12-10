@@ -1830,3 +1830,134 @@ class TestApiSearchEndpoint:
         response = client.get("/api/search", params={"q": "port", "limit": "abc"})
         assert response.status_code == 400
         assert "limit" in response.json()["error"]
+
+
+# ---- W9: visible degradation, no CORS, a bad API key ------------------------
+
+
+def _chroma_down():
+    return patch.object(
+        server_module._get_kb()._collection, "query", side_effect=RuntimeError("chroma down")
+    )
+
+
+class TestSearchDegradation:
+    def test_search_docs_degraded_note(self, app):
+        with _chroma_down():
+            result = _call_tool(app, "search_docs", query="what port does the web server use")
+        first = result.splitlines()[0]
+        assert first.startswith("Note: search degraded")
+        assert "dense" in first
+        assert "[1] " in result, "BM25 still answers"
+
+    def test_search_docs_degraded_note_without_results(self, app):
+        with _chroma_down():
+            result = _call_tool(app, "search_docs", query="zzzqqq")
+        assert result.startswith("Note: search degraded")
+        assert "No matching documents found." in result
+
+    def test_search_docs_healthy_has_no_note(self, app):
+        result = _call_tool(app, "search_docs", query="what port does the web server use")
+        assert result.startswith("[1] ")
+
+    def test_api_search_degraded_header(self, app):
+        client = TestClient(app.streamable_http_app())
+        with _chroma_down():
+            response = client.get("/api/search", params={"q": "port"})
+        assert response.status_code == 200
+        assert response.headers["x-search-degraded"] == "dense"
+        healthy = client.get("/api/search", params={"q": "port"})
+        assert "x-search-degraded" not in healthy.headers
+
+    def test_health_reports_search(self, app):
+        server_module._get_kb().update_source_check("docs")  # the source itself is fine
+        client = TestClient(app.streamable_http_app())
+        body = client.get("/health").json()
+        assert body["status"] == "healthy"
+        assert body["search"]["searches"] == 0
+        assert body["search"]["last_search_degraded"] is False
+
+        with _chroma_down():
+            client.get("/api/search", params={"q": "port"})
+        body = client.get("/health").json()
+        assert body["status"] == "degraded"
+        assert body["search"]["last_degraded_stages"] == ["dense"]
+        assert body["search"]["last_errors"] == {"dense": "RuntimeError: chroma down"}
+
+        client.get("/api/search", params={"q": "port"})
+        assert client.get("/health").json()["status"] == "healthy"
+
+
+class TestNoCors:
+    def test_no_cors_headers(self, app):
+        client = TestClient(app.streamable_http_app())
+        responses = [
+            client.get("/health"),
+            client.get("/api/search", params={"q": "port"}),
+            client.get("/api/search"),
+            client.get("/api/sources/tree"),
+            client.get("/api/documents/docs:setup.md"),
+            client.get("/api/conversations"),
+            client.post("/api/chat", json={}),
+            client.post("/api/chat/stream", json={}),
+        ]
+        for response in responses:
+            assert "access-control-allow-origin" not in response.headers, response.url
+
+    @pytest.mark.parametrize("path", ["/api/chat", "/api/chat/stream", "/api/conversations/abc"])
+    def test_options_not_allowed(self, app, path):
+        response = TestClient(app.streamable_http_app()).options(path)
+        assert response.status_code == 405
+        assert "access-control-allow-origin" not in response.headers
+
+
+def _auth_error() -> Exception:
+    import anthropic
+
+    request = httpx.Request("GET", "https://api.anthropic.com/v1/models/x")
+    response = httpx.Response(401, request=request)
+    return anthropic.AuthenticationError("invalid x-api-key", response=response, body=None)
+
+
+def test_invalid_api_key_does_not_crash_startup(tmp_path, monkeypatch):
+    """A rejected key leaves the server up with chat marked unavailable.
+
+    run_server() calls _probe_chat_model() at startup; before W9 the
+    AuthenticationError escaped it and the process exited.
+    """
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "bad-key")
+    monkeypatch.setattr(server_module, "_chat_model_valid", True)
+    monkeypatch.setattr(server_module, "_chat_model_error", None)
+    fake_client = MagicMock()
+    fake_client.models.retrieve.side_effect = _auth_error()
+    monkeypatch.setattr(server_module.anthropic, "Anthropic", lambda *a, **k: fake_client)
+
+    config = Config(sources=[], data_dir=str(tmp_path / "data"), poll_interval_seconds=9999)
+    mcp = server_module.init_app(config)
+    server_module._probe_chat_model("claude-x")  # as run_server() does
+    try:
+        client = TestClient(mcp.streamable_http_app())
+        body = client.get("/health").json()
+        assert body["chat_available"] is False
+        assert body["chat_model_valid"] is False
+        assert "key" in body["chat_model_error"].lower()
+        assert client.post("/api/chat", json={"message": "hi"}).status_code == 503
+    finally:
+        server_module._get_kb().close()
+
+
+def test_probe_other_api_error_is_transient(monkeypatch):
+    """A 5xx during the probe is treated like a network error: chat stays available."""
+    import anthropic
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key")
+    monkeypatch.setattr(server_module, "_chat_model_valid", True)
+    request = httpx.Request("GET", "https://api.anthropic.com/v1/models/x")
+    error = anthropic.InternalServerError(
+        "overloaded", response=httpx.Response(529, request=request), body=None
+    )
+    fake_client = MagicMock()
+    fake_client.models.retrieve.side_effect = error
+    monkeypatch.setattr(server_module.anthropic, "Anthropic", lambda *a, **k: fake_client)
+    server_module._probe_chat_model("claude-x")
+    assert server_module._chat_model_valid is True

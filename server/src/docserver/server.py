@@ -319,6 +319,12 @@ def build_system_prompt(context_parts: list[str]) -> str:
     return prompt
 
 
+def _str_arg(tool_input: dict[str, Any], key: str, default: str = "") -> str:  # pyright: ignore[reportExplicitAny]
+    """A model-supplied argument as a string; a missing key or a JSON null gives *default*."""
+    value = tool_input.get(key)
+    return default if value is None else str(value)
+
+
 def _safe_int(value: Any, *, default: int, lo: int, hi: int) -> int:  # pyright: ignore[reportExplicitAny]
     """Coerce a model-supplied value to int within [lo, hi], falling back to default."""
     try:
@@ -413,14 +419,14 @@ def _execute_chat_tool(
             return tools.run_search_docs(
                 kb,
                 CHAT_CAPS,
-                str(tool_input.get("query", "")),
+                _str_arg(tool_input, "query"),
                 num_results=_safe_int(
                     tool_input.get("num_results"),
                     default=CHAT_CAPS.search_default,
                     lo=1,
                     hi=CHAT_CAPS.search_max,
                 ),
-                source=str(tool_input.get("source", "")) or None,
+                source=_str_arg(tool_input, "source") or None,
                 exclude_types=_merge_exclude_types(
                     tool_input.get("exclude_types"), request_exclude_types
                 ),
@@ -430,14 +436,14 @@ def _execute_chat_tool(
             return tools.run_query_docs(
                 kb,
                 CHAT_CAPS,
-                source=str(tool_input.get("source", "")) or None,
-                file_path_contains=str(tool_input.get("file_path_contains", "")) or None,
-                title_contains=str(tool_input.get("title_contains", "")) or None,
-                created_after=str(tool_input.get("created_after", "")) or None,
-                created_before=str(tool_input.get("created_before", "")) or None,
-                modified_after=str(tool_input.get("modified_after", "")) or None,
-                modified_before=str(tool_input.get("modified_before", "")) or None,
-                order_by=str(tool_input.get("order_by", "")) or None,
+                source=_str_arg(tool_input, "source") or None,
+                file_path_contains=_str_arg(tool_input, "file_path_contains") or None,
+                title_contains=_str_arg(tool_input, "title_contains") or None,
+                created_after=_str_arg(tool_input, "created_after") or None,
+                created_before=_str_arg(tool_input, "created_before") or None,
+                modified_after=_str_arg(tool_input, "modified_after") or None,
+                modified_before=_str_arg(tool_input, "modified_before") or None,
+                order_by=_str_arg(tool_input, "order_by") or None,
                 limit=_safe_int(tool_input.get("limit"), default=20, lo=1, hi=CHAT_CAPS.query_max),
                 exclude_types=_merge_exclude_types(
                     tool_input.get("exclude_types"), request_exclude_types
@@ -447,7 +453,7 @@ def _execute_chat_tool(
             return tools.run_get_document(
                 kb,
                 CHAT_CAPS,
-                str(tool_input.get("doc_id", "")),
+                _str_arg(tool_input, "doc_id"),
                 offset=_safe_int(tool_input.get("offset"), default=0, lo=0, hi=sys.maxsize),
             )
         if tool_name == "list_sources":
@@ -457,7 +463,7 @@ def _execute_chat_tool(
                 kb,
                 CHAT_CAPS,
                 _get_bookmarks(),
-                str(tool_input.get("user_id", "default")) or "default",
+                _str_arg(tool_input, "user_id", "default") or "default",
             )
     except tools.ToolError as exc:
         return str(exc)

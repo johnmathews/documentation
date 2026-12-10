@@ -54,6 +54,14 @@
    space separator, which compare wrongly against the stored `YYYY-MM-DDTHH:MM…` strings. `_require_iso_date` now
    also requires the extended form. Red `c11e6d6` / fix `4ea8d54`.
 
+8. **Gate notes, folded in before landing.**
+   - **N1:** `/health` turns `degraded` for a degraded last search only within `_SEARCH_DEGRADED_WINDOW_S` (15
+     minutes). Without the window, one blip on a quiet server would leave it degraded until the next clean search,
+     and the SRE agent alerts on that. `search.last_degraded_at` is always reported.
+   - **N2:** `_sync_chroma_types` now gets and updates in batches of 500, as the reconcile does. A single call over
+     thousands of changed chunks would exceed Chroma's maximum batch.
+   - Red `977f7e3`, fix `95f51f7`; 781 tests pass.
+
 ## 3. Evidence
 
 These ran against the local corpus, with a real Chroma server on :8094 and the docserver on :8093.

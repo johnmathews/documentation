@@ -263,6 +263,70 @@ class TestProcessMemory:
         assert _process_memory_mb(status) == (None, None)
 
 
+_READ_TOOLS = {
+    "search_docs",
+    "query_docs",
+    "get_document",
+    "list_sources",
+    "ingestion_status",
+    "get_bookmarks",
+}
+
+
+class TestToolContract:
+    def test_tool_annotations(self, app):
+        """Every tool has a title and hints; the six read tools are read-only
+        and closed-world, and reindex writes but does not destroy."""
+        tools = {t.name: t for t in asyncio.run(app.list_tools())}
+        assert set(tools) == _READ_TOOLS | {"reindex"}
+        for name, tool in tools.items():
+            assert tool.title, name
+            assert tool.annotations is not None, name
+            assert tool.annotations.title == tool.title
+        for name in _READ_TOOLS:
+            hints = tools[name].annotations
+            assert hints.readOnlyHint is True, name
+            assert hints.openWorldHint is False, name
+        reindex = tools["reindex"].annotations
+        assert reindex.readOnlyHint is False
+        assert reindex.destructiveHint is False
+        assert reindex.idempotentHint is True
+        assert reindex.openWorldHint is True
+
+    def test_query_docs_modified_after_newest_first(self, app):
+        kb = server_module._get_kb()
+        for name, modified in (("a", "2026-11-20"), ("b", "2026-12-03"), ("c", "2026-12-08")):
+            kb.upsert_document(
+                f"docs:{name}.md",
+                "",
+                {
+                    "source": "docs",
+                    "file_path": f"{name}.md",
+                    "title": name,
+                    "is_chunk": False,
+                    "modified_at": f"{modified}T00:00:00+00:00",
+                },
+            )
+        result = _call_tool(app, "query_docs", order_by="modified", modified_after="2026-12-01")
+        assert [d["doc_id"] for d in json.loads(result)] == ["docs:c.md", "docs:b.md"]
+
+    def test_query_docs_bad_order_by_is_tool_error(self, app):
+        with pytest.raises(ToolError, match="order_by"):
+            _call_tool(app, "query_docs", order_by="size")
+
+    def test_chat_query_docs_bad_order_by_is_text(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(kb, "query_docs", {"order_by": "size"})
+        assert "order_by" in result
+        assert "modified" in result
+
+    def test_chat_schema_has_new_query_filters(self):
+        query = next(t for t in server_module.CHAT_TOOLS if t["name"] == "query_docs")
+        props = query["input_schema"]["properties"]
+        assert {"modified_after", "modified_before", "order_by"} <= set(props)
+        assert props["order_by"]["enum"] == ["indexed", "modified", "created", "path"]
+
+
 class TestQueryDocs:
     def test_query_by_source(self, app):
         result = _call_tool(app, "query_docs", source="docs")

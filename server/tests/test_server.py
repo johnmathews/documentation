@@ -406,6 +406,91 @@ class TestGetDocument:
         assert "not found" in result["content"][0]["text"]
 
 
+class TestGetDocumentEdges:
+    """Paging at the edges (W7 gate N4)."""
+
+    def _total(self, app) -> int:
+        return json.loads(_call_tool(app, "get_document", doc_id="docs:setup.md"))["total_chars"]
+
+    def test_negative_offset_starts_at_zero(self, app):
+        parsed = json.loads(_call_tool(app, "get_document", doc_id="docs:setup.md", offset=-5))
+        assert parsed["offset"] == 0
+        assert parsed["returned_chars"] == parsed["total_chars"]
+
+    def test_offset_at_end_returns_empty_last_page(self, app):
+        total = self._total(app)
+        parsed = json.loads(_call_tool(app, "get_document", doc_id="docs:setup.md", offset=total))
+        assert parsed["offset"] == total
+        assert parsed["content"] == ""
+        assert parsed["next_offset"] is None
+        assert "note" not in parsed
+
+    def test_offset_past_end_is_clamped(self, app):
+        total = self._total(app)
+        parsed = json.loads(
+            _call_tool(app, "get_document", doc_id="docs:setup.md", offset=total + 100)
+        )
+        assert parsed["offset"] == total
+        assert parsed["content"] == ""
+
+    def test_empty_document(self, app):
+        kb = server_module._get_kb()
+        kb.upsert_document(
+            "docs:empty.md",
+            "",
+            {"source": "docs", "file_path": "empty.md", "title": "Empty", "is_chunk": False},
+        )
+        parsed = json.loads(_call_tool(app, "get_document", doc_id="docs:empty.md"))
+        assert parsed["total_chars"] == 0
+        assert parsed["content"] == ""
+        assert parsed["next_offset"] is None
+
+    def test_chat_string_offset(self, app):
+        """The model may send the offset as a string; a number string is used."""
+        kb = server_module._get_kb()
+        parsed = json.loads(
+            server_module._execute_chat_tool(
+                kb, "get_document", {"doc_id": "docs:setup.md", "offset": "4"}
+            )
+        )
+        assert parsed["offset"] == 4
+
+    def test_chat_junk_offset_falls_back_to_zero(self, app):
+        kb = server_module._get_kb()
+        parsed = json.loads(
+            server_module._execute_chat_tool(
+                kb, "get_document", {"doc_id": "docs:setup.md", "offset": "later"}
+            )
+        )
+        assert parsed["offset"] == 0
+
+
+class TestChatNullArguments:
+    """A JSON null from the model means 'not given' (W7 gate N2)."""
+
+    def test_null_source_searches_everything(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(
+            kb, "search_docs", {"query": "what port does the web server use", "source": None}
+        )
+        assert result.startswith("[1] ")
+
+    def test_null_filters_in_query_docs(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(
+            kb,
+            "query_docs",
+            {"source": None, "title_contains": None, "order_by": None},
+        )
+        assert "docs:setup.md" in result
+
+    def test_null_doc_id_is_not_found(self, app):
+        kb = server_module._get_kb()
+        result = server_module._execute_chat_tool(kb, "get_document", {"doc_id": None})
+        assert "None" not in result
+        assert "not found" in result
+
+
 class TestSharedImplementation:
     def test_chat_and_mcp_share_impl(self, app):
         """The chat agent and the MCP tool call the same functions, with their own caps."""

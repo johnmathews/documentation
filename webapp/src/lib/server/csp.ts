@@ -12,8 +12,9 @@
  */
 const DIRECTIVES: Record<string, string[]> = {
  "default-src": ["'self'"],
- // SvelteKit hydration uses inline bootstrap scripts.
- "script-src": ["'self'", "'unsafe-inline'"],
+ // SvelteKit hydration uses inline bootstrap scripts. Cloudflare injects its Web Analytics beacon into
+ // every itsa-pizza.com page; it reports to the site's own /cdn-cgi/rum, so connect-src stays 'self'.
+ "script-src": ["'self'", "'unsafe-inline'", "https://static.cloudflareinsights.com"],
  // Svelte scoped styles render as inline <style> blocks.
  "style-src": ["'self'", "'unsafe-inline'"],
  // Markdown can embed data: image URIs (e.g. inlined diagrams).

@@ -12,6 +12,12 @@ describe("buildCspHeader", () => {
   expect(header).toMatch(/script-src [^;]*'unsafe-inline'/);
  });
 
+ it("permits the Cloudflare Web Analytics beacon and nothing else from outside (2026-12-11)", () => {
+  expect(header).toMatch(/script-src [^;]*https:\/\/static\.cloudflareinsights\.com/);
+  // The injected beacon reports to the site's own /cdn-cgi/rum: no cross-origin connect.
+  expect(header).toMatch(/connect-src 'self'(;|$)/);
+ });
+
  it("permits inline styles for Svelte scoped components", () => {
   expect(header).toMatch(/style-src [^;]*'unsafe-inline'/);
  });

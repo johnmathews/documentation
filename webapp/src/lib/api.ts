@@ -130,7 +130,22 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export async function fetchHealth(): Promise<HealthStatus> {
- return apiFetch<HealthStatus>("/api/health");
+ const health = await apiFetch<HealthStatus>("/api/health");
+ // In the public scope the docs server sends a reduced body with no per-source detail.
+ return { ...health, sources: health.sources ?? [] };
+}
+
+// ---- Session ----
+
+/**
+ * What the docs server lets this visitor do. `private`: everything. `public`: read-only, public sources only;
+ * the UI hides write controls and shows the public demo banner.
+ */
+export type AccessScope = "private" | "public";
+
+/** `GET /api/session`. Loaded server-side in `+layout.server.ts`; pages read it as `data.scope`. */
+export interface SessionInfo {
+ scope: AccessScope;
 }
 
 /**
@@ -363,7 +378,8 @@ export interface PageContext {
 
 export interface ChatResponse {
  reply: string;
- conversation_id: string;
+ /** `null` in the public demo, which stores no chats. */
+ conversation_id: string | null;
 }
 
 // ---- Streaming chat (SSE) ----

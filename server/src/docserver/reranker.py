@@ -8,6 +8,12 @@ tokenizer (built once under a lock), inference inside the shared
 pre-bakes the model into ``/app/reranker-cache`` so production never has to
 hit the network on cold start.
 
+Speed (issue 23, ADR 0004): pairs are cut to ``max_tokens`` (default 256,
+``DOCSERVER_RERANK_MAX_TOKENS``) and scored in batches of similar length, so a
+short pair is never padded to the longest pair of the whole candidate list. The
+scores come back in candidate order. ``DOCSERVER_ORT_THREADS`` sets the
+session's intra-op threads. :func:`configure_reranker` applies both settings.
+
 Failure mode: if the model fails to load or score (network down on cold
 cache, corrupt file, unexpected ONNX output shape), :func:`rerank` logs at
 ERROR and returns the input candidates unchanged. Search must never 500
@@ -26,6 +32,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import numpy.typing as npt
 
+from docserver.config import DEFAULT_RERANK_MAX_TOKENS
 from docserver.embedding import INFERENCE_SLOT
 
 if TYPE_CHECKING:
@@ -39,7 +46,6 @@ _MODEL_REPO = "cross-encoder/ms-marco-MiniLM-L6-v2"
 # revision still ships the int8 ONNX variant and the tokenizer is compatible.
 _MODEL_REVISION = "c5ee24cb16019beea0893ab7796b1df96625c6b8"
 
-_MAX_SEQ_LENGTH = 512
 # Activation memory is roughly batch * seq_len * hidden * layers * bytes. At
 # batch=50 and seq_len=512 the transient tensors tip the docserver container
 # (1024 MB cgroup) into OOM during the first search after the embedding model
@@ -47,6 +53,8 @@ _MAX_SEQ_LENGTH = 512
 # and keeps peak activation comfortably under 100 MB. Trades ~5-10 ms of
 # throughput at 50 candidates for crash-free serving on the infra VM.
 _RERANK_BATCH_SIZE = 8
+# The tokenizer's [PAD] id; the attention mask and token type ids pad with 0.
+_PAD_ID = 0
 
 _HF_FILES = {
     "model.onnx": "onnx/model_quint8_avx2.onnx",
@@ -115,11 +123,24 @@ def _download_model_files(target_dir: Path) -> None:
 
 
 class OnnxCrossEncoder:
-    """ONNX-backed cross-encoder reranker for ms-marco-MiniLM-L6-v2."""
+    """ONNX-backed cross-encoder reranker for ms-marco-MiniLM-L6-v2.
 
-    def __init__(self, model_dir: str | Path | None = None) -> None:
+    *max_tokens* cuts each ``[CLS] query [SEP] passage [SEP]`` pair (the
+    passage side only); *ort_threads* sets the session's intra-op threads
+    (None keeps ONNX Runtime's default).
+    """
+
+    def __init__(
+        self,
+        model_dir: str | Path | None = None,
+        *,
+        max_tokens: int = DEFAULT_RERANK_MAX_TOKENS,
+        ort_threads: int | None = None,
+    ) -> None:
         self._model_dir = Path(model_dir) if model_dir else _default_reranker_dir()
         self._model_ready = False
+        self.max_tokens = max_tokens
+        self.ort_threads = ort_threads
         # Guards the lazy load: functools.cached_property has no lock, so
         # concurrent first calls would each build an ONNX session.
         self._load_lock = threading.Lock()
@@ -200,12 +221,11 @@ class OnnxCrossEncoder:
     @cached_property
     def _tokenizer(self) -> Any:
         # Cross-encoders see ``[CLS] query [SEP] passage [SEP]``. Truncate
-        # only the second sequence so the query is never lost. Padding is
-        # batch-dynamic (no fixed length) — we pad to the longest pair in
-        # each call rather than always to 512.
+        # only the second sequence so the query is never lost. No padding
+        # here: _score_pairs pads each length-sorted batch to its own longest
+        # pair.
         tokenizer = self._Tokenizer.from_file(str(self._model_dir / "tokenizer.json"))
-        tokenizer.enable_truncation(max_length=_MAX_SEQ_LENGTH, strategy="only_second")
-        tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
+        tokenizer.enable_truncation(max_length=self.max_tokens, strategy="only_second")
         return tokenizer
 
     @cached_property
@@ -213,6 +233,8 @@ class OnnxCrossEncoder:
         so = self._ort.SessionOptions()
         so.log_severity_level = 3
         so.graph_optimization_level = self._ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if self.ort_threads is not None:
+            so.intra_op_num_threads = self.ort_threads
 
         providers = self._ort.get_available_providers()
         # CoreML is slower than CPU for this workload (mirrors embedding.py).
@@ -227,23 +249,39 @@ class OnnxCrossEncoder:
     def _score_pairs(self, query: str, passages: list[str]) -> npt.NDArray[np.float32]:
         """Run the cross-encoder over (query, passage) pairs in batches.
 
-        Returns a 1-D array of logits (one float per passage); higher = more
-        relevant. Empty input returns an empty array without invoking the
-        session.
+        Returns a 1-D array of logits, one per passage and in *passages*'
+        order; higher = more relevant. Empty input returns an empty array
+        without invoking the session.
+
+        All pairs are tokenized at once, then batched shortest first, and each
+        batch is padded only to its own longest pair. Batching in candidate
+        order instead padded most pairs far past their length: sorting cut
+        rerank time by about 40% (ADR 0004). The int8 model's scores depend a
+        little on a pair's batch neighbours, so the order changes logits in
+        the third decimal place, not the model.
         """
         if not passages:
             return np.zeros(0, dtype=np.float32)
 
-        all_scores: list[npt.NDArray[np.float32]] = []
         expected_inputs = {i.name for i in self._session.get_inputs()}
+        encoded = self._tokenizer.encode_batch([(query, p) for p in passages])
+        # Stable sort: equal lengths keep candidate order.
+        order = sorted(range(len(encoded)), key=lambda i: len(encoded[i].ids))
 
-        for start in range(0, len(passages), _RERANK_BATCH_SIZE):
-            batch = passages[start : start + _RERANK_BATCH_SIZE]
-            encoded = self._tokenizer.encode_batch([(query, p) for p in batch])
+        scores = np.empty(len(passages), dtype=np.float32)
+        for start in range(0, len(order), _RERANK_BATCH_SIZE):
+            idx = order[start : start + _RERANK_BATCH_SIZE]
+            batch = [encoded[i] for i in idx]
+            width = max(len(e.ids) for e in batch)
 
-            input_ids = np.array([e.ids for e in encoded], dtype=np.int64)
-            attention_mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
-            type_ids = np.array([e.type_ids for e in encoded], dtype=np.int64)
+            input_ids = np.full((len(batch), width), _PAD_ID, dtype=np.int64)
+            attention_mask = np.zeros((len(batch), width), dtype=np.int64)
+            type_ids = np.zeros((len(batch), width), dtype=np.int64)
+            for row, e in enumerate(batch):
+                n = len(e.ids)
+                input_ids[row, :n] = e.ids
+                attention_mask[row, :n] = e.attention_mask
+                type_ids[row, :n] = e.type_ids
 
             onnx_input: dict[str, npt.NDArray[np.int64]] = {
                 "input_ids": input_ids,
@@ -255,10 +293,10 @@ class OnnxCrossEncoder:
             logits = self._session.run(None, onnx_input)[0]
             # ms-marco-MiniLM-L6-v2 outputs shape (batch, 1); squeeze the
             # singleton dim. Defensive against (batch,) too.
-            scores = np.asarray(logits, dtype=np.float32).reshape(-1)
-            all_scores.append(scores)
+            # Put each score back at its candidate's position.
+            scores[idx] = np.asarray(logits, dtype=np.float32).reshape(-1)
 
-        return np.concatenate(all_scores)
+        return scores
 
     def _rerank(
         self,
@@ -287,6 +325,21 @@ class OnnxCrossEncoder:
 
 _reranker: OnnxCrossEncoder | None = None
 _reranker_lock = threading.Lock()
+# (max_tokens, ort_threads) for the singleton; set by configure_reranker.
+_settings: tuple[int, int | None] = (DEFAULT_RERANK_MAX_TOKENS, None)
+
+
+def configure_reranker(*, max_tokens: int, ort_threads: int | None) -> None:
+    """Set the singleton's pair length and ONNX threads (``init_app`` calls this).
+
+    A reranker already built with other settings is dropped, so the next
+    search builds one with these; the same settings keep the loaded one.
+    """
+    global _reranker, _settings
+    with _reranker_lock:
+        _settings = (max_tokens, ort_threads)
+        if _reranker is not None and (_reranker.max_tokens, _reranker.ort_threads) != _settings:
+            _reranker = None
 
 
 def get_reranker() -> OnnxCrossEncoder:
@@ -298,7 +351,8 @@ def get_reranker() -> OnnxCrossEncoder:
     global _reranker
     with _reranker_lock:
         if _reranker is None:
-            _reranker = OnnxCrossEncoder()
+            max_tokens, ort_threads = _settings
+            _reranker = OnnxCrossEncoder(max_tokens=max_tokens, ort_threads=ort_threads)
         return _reranker
 
 

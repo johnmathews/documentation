@@ -241,7 +241,7 @@ def test_real_worker_via_supervisor_classifies_doc_types(tmp_path: Path, monkeyp
 
     kb = KnowledgeBase(str(data_dir))
     try:
-        doc = kb.get_document("repo-end-to-end:journal/260515-entry.md")
+        doc = kb.get_document("repo-end-to-end:journal/260515-entry.md", allowed_sources=None)
         assert doc is not None
         assert doc["type"] == "journal", (
             f"subprocess did not classify doc; got type={doc['type']!r}"
@@ -600,6 +600,7 @@ def test_forced_stall_reported_in_health(tmp_path, monkeypatch):
         "PYTHONPATH", f"{tmp_path}{os.pathsep}{existing}" if existing else str(tmp_path)
     )
     config = Config(
+        access_mode="off",
         sources=[],
         data_dir=str(tmp_path / "data"),
         poll_interval_seconds=9999,
@@ -612,7 +613,7 @@ def test_forced_stall_reported_in_health(tmp_path, monkeypatch):
     with pytest.raises(IngestionTimeout):
         _ = supervisor.run_subprocess_cycle()
 
-    body = TestClient(mcp.streamable_http_app()).get("/health").json()
+    body = TestClient(server_module.build_app(mcp)).get("/health").json()
     assert "stalled" in body["last_ingestion_failure"]["reason"]
 
 

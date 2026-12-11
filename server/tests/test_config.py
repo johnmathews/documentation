@@ -483,3 +483,95 @@ def test_ingest_timeouts_empty_env_means_unset(monkeypatch):
     config = load_config("/nonexistent/path.yaml")
     assert config.ingest_timeout_seconds == 3600
     assert config.ingest_stall_seconds == 300
+
+
+# ---------------------------------------------------------------------------
+# Search speed settings (issue 23)
+# ---------------------------------------------------------------------------
+
+_SEARCH_VARS = (
+    "DOCSERVER_RERANK_CANDIDATES",
+    "DOCSERVER_RERANK_MAX_TOKENS",
+    "DOCSERVER_QUERY_PAD_TOKENS",
+    "DOCSERVER_ORT_THREADS",
+)
+
+
+@pytest.fixture
+def no_search_env(monkeypatch):
+    for var in _SEARCH_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_search_settings_defaults(no_search_env):
+    config = load_config("/nonexistent/path.yaml")
+    assert (config.rerank_candidates, config.rerank_max_tokens, config.query_pad_tokens) == (
+        40,
+        256,
+        128,
+    )
+    assert config.ort_threads is None
+    bare = Config(sources=[])
+    assert (bare.rerank_candidates, bare.rerank_max_tokens, bare.query_pad_tokens) == (
+        40,
+        256,
+        128,
+    )
+    assert bare.ort_threads is None
+
+
+def test_search_settings_env_and_yaml(no_search_env, monkeypatch, tmp_path):
+    path = tmp_path / "sources.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "rerank_candidates": 30,
+                "rerank_max_tokens": 384,
+                "query_pad_tokens": 256,
+                "ort_threads": 2,
+            }
+        )
+    )
+    from_yaml = load_config(str(path))
+    assert (
+        from_yaml.rerank_candidates,
+        from_yaml.rerank_max_tokens,
+        from_yaml.query_pad_tokens,
+        from_yaml.ort_threads,
+    ) == (30, 384, 256, 2)
+
+    monkeypatch.setenv("DOCSERVER_RERANK_CANDIDATES", "50")
+    monkeypatch.setenv("DOCSERVER_RERANK_MAX_TOKENS", "512")
+    monkeypatch.setenv("DOCSERVER_QUERY_PAD_TOKENS", "384")
+    monkeypatch.setenv("DOCSERVER_ORT_THREADS", "4")
+    from_env = load_config(str(path))
+    assert (
+        from_env.rerank_candidates,
+        from_env.rerank_max_tokens,
+        from_env.query_pad_tokens,
+        from_env.ort_threads,
+    ) == (50, 512, 384, 4)
+
+
+def test_empty_ort_threads_means_unset(no_search_env, monkeypatch):
+    monkeypatch.setenv("DOCSERVER_ORT_THREADS", "")
+    assert load_config("/nonexistent/path.yaml").ort_threads is None
+
+
+@pytest.mark.parametrize(
+    ("var", "value", "message"),
+    [
+        ("DOCSERVER_RERANK_CANDIDATES", "0", "1 or more"),
+        ("DOCSERVER_RERANK_CANDIDATES", "forty", "whole number"),
+        ("DOCSERVER_RERANK_MAX_TOKENS", "-1", "1 or more"),
+        ("DOCSERVER_RERANK_MAX_TOKENS", "513", "at most 512"),
+        ("DOCSERVER_QUERY_PAD_TOKENS", "385", "at most 384"),
+        ("DOCSERVER_QUERY_PAD_TOKENS", "0", "1 or more"),
+        ("DOCSERVER_ORT_THREADS", "0", "1 or more"),
+        ("DOCSERVER_ORT_THREADS", "two", "whole number"),
+    ],
+)
+def test_search_settings_reject_bad_values(no_search_env, monkeypatch, var, value, message):
+    monkeypatch.setenv(var, value)
+    with pytest.raises(ValueError, match=f"{var}.*{message}"):
+        load_config("/nonexistent/path.yaml")

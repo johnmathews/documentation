@@ -50,7 +50,10 @@ Practical defaults that follow from this:
   - `datetime.ts` - `formatDateTime` — the single date+time formatter (created/modified shown with time-of-day, en-GB); all display sites delegate to it
   - `tree.ts` - Pure helpers that build a nested `FolderNode` tree from a flat list of `TreeDocument`, plus `findFolderNode` (descend to a sub-path node — backs the folder-browse route)
   - `stores.svelte.ts` - Shared reactive state: current doc ID, sidebar expansion state, `DOC_TYPES` (the SearchPanel type-select options, built from `DOC_TYPE_VALUES` in `api.ts`), and `excludeNotDocs` (SearchPanel "exclude non-documentation files" toggle, persists to `exclude-not-docs` localStorage key).
-  - `server/api.ts` - Server-side proxy utilities
+  - `server/api.ts` - Server-side proxy utilities, `upstreamHeaders` (identity forwarding) and `encodePathParam` (the
+    path-segment guard)
+  - `server/session.ts` - `loadScope`: the visitor's scope from the server's `GET /api/session`, failing closed to
+    `public`
   - `components/` - Svelte components (Sidebar, TreeNode, SearchPanel, ChatPanel, Breadcrumbs, …). `ChatPanel` is now the conversation-area component used *by the `/chat` page* — it is no longer a docked right-side panel.
 - `src/routes/` - SvelteKit pages and API proxy routes
 - `docs/` - Project documentation
@@ -71,6 +74,14 @@ Practical defaults that follow from this:
 - **SvelteKit** with adapter-node for Docker deployment
 - **Server-side proxy** — SvelteKit server routes proxy `/api/*` to the MCP server backend, configured via `API_URL` env var at runtime. JSON endpoints use `proxyGet`/`proxyPost`; `proxyGet(path, passHeaders)` drops upstream headers except those listed (`/api/search` passes `X-Search-Degraded`, which the search panel turns into a notice); binary endpoints (e.g. `/api/files/`) use `proxyGetRaw` which preserves Content-Type and Content-Length
 - **No CORS needed** — Browser talks to same origin, server proxies to backend
+- **Identity forwarding and public demo** — every upstream call carries the browser's `Cf-Access-Jwt-Assertion`
+  (unchanged), `X-Docs-Proxy-Secret` (`DOCS_PROXY_SECRET`) and `X-Docs-Client-IP`, and nothing else from the request.
+  The docs server decides the scope, and the webapp never verifies a JWT. `+layout.server.ts` loads the scope, and in
+  `public` the UI shows the demo banner and hides scan, status, bookmarks and chat history. Route params with a `.`
+  or `..` segment or a backslash get 400 before any upstream call. Details: `docs/architecture.md` → *Identity
+  forwarding* and *Public demo mode*
+- **Env vars** — `API_URL` and `DOCS_PROXY_SECRET`, both declared in `src/env.ts`. SvelteKit 3 hands the code only
+  declared variables, so a new one needs a line there
 - **Dark theme** with CSS custom properties
 - **Responsive** — Desktop (sidebar + main + optional search drawer), tablet (overlay drawers), phone (85%-width sidebar with backdrop, swipe gestures, 44px touch targets, safe-area-insets). Keyboard: `⌘B` Files, `⌘K` Search, `⌘J` go to `/chat`, `⌘.` TOC. `⌘F` is left untouched so the browser's native find-in-page still works; a previous `⌘\` binding for Files was reverted because the OS/browser intercepted it before the page handler could run.
 - **Chat is a page, not a panel** — `/chat` (`src/routes/chat/+page.svelte`) is a standalone two-column page: conversation history on the left, the active conversation + input on the right (the `ChatPanel` component). The old docked/resizable right-side panel was removed entirely; the header "Chat" item is a nav link.
@@ -84,6 +95,6 @@ Practical defaults that follow from this:
 
 This app requires the documentation MCP server running. In Docker, it connects via `http://docserver:8080`. For local dev, the `.env` file sets `API_URL=http://localhost:8080` (the backend's default port). See `docs/development.md` for full local setup instructions.
 
-**Any time you start a local frontend instance — `npm run dev`, Playwright runs, UI change verification, screenshots, etc. — you must also start a local backend** (`uv run python -m docserver` from `../server/`, or `docker compose up -d` for the full stack). There is no mock data layer; every route proxies to the docserver, so a frontend without a backend renders empty / error states and is not a faithful test of the UI.
+**Any time you start a local frontend instance — `npm run dev`, Playwright runs, UI change verification, screenshots, etc. — you must also start a local backend** (`DOCSERVER_ACCESS_MODE=off uv run python -m docserver` from `../server/`, or `docker compose up -d` for the full stack). There is no mock data layer; every route proxies to the docserver, so a frontend without a backend renders empty / error states and is not a faithful test of the UI.
 
-For UI work, start the backend with `DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0` so it serves the persisted corpus instead of re-ingesting on every boot (hot/slow laptop). Full recipe in `docs/development.md`.
+For UI work, start the backend with `DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 DOCSERVER_ACCESS_MODE=off` so it serves the persisted corpus instead of re-ingesting on every boot (hot/slow laptop). Without `DOCSERVER_ACCESS_MODE=off` the server refuses to start. Full recipe, and how to see the public demo locally, in `docs/development.md`.

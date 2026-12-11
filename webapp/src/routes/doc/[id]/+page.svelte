@@ -18,6 +18,11 @@
  import { countDocStats } from "$lib/docStats";
  import { formatDateTime } from "$lib/datetime";
  import { applyHighlights, loadHighlights } from "$lib/highlights";
+ import type { PageProps } from "./$types";
+
+ let { data }: PageProps = $props();
+ // The public demo has no bookmarks: no toggle, and no bookmark lookup (the docs server refuses it).
+ let isPublic = $derived(data?.scope !== "private");
 
  let doc: FullDocument | null = $state(null);
  let loading = $state(true);
@@ -86,8 +91,10 @@
     githubUrl = null;
    }
    // Check bookmark status
-   const status = await checkBookmarks([docId]);
-   isBookmarked = status[docId] ?? false;
+   if (!isPublic) {
+    const status = await checkBookmarks([docId]);
+    isBookmarked = status[docId] ?? false;
+   }
   } catch (e) {
    error = e instanceof Error ? e.message : "Failed to load document";
   } finally {
@@ -178,7 +185,9 @@
     </h1>
    </header>
    <div class="doc-meta">
-    <BookmarkButton docId={doc.doc_id} bind:bookmarked={isBookmarked} />
+    {#if !isPublic}
+     <BookmarkButton docId={doc.doc_id} bind:bookmarked={isBookmarked} />
+    {/if}
     <a href="/source/{encodeURIComponent(doc.source)}" class="source-badge">{displaySource(doc.source)}</a>
     {#if doc.modified_at}
      <span class="meta-sep" aria-hidden="true">·</span>
@@ -232,7 +241,7 @@
  </div>
 
  {#if !isPdf(doc) && doc.content}
-  <FloatingDocControls docId={doc.doc_id} bind:bookmarked={isBookmarked} />
+  <FloatingDocControls docId={doc.doc_id} bind:bookmarked={isBookmarked} canBookmark={!isPublic} />
   <HighlightPopover docId={doc.doc_id} />
  {/if}
 {/if}

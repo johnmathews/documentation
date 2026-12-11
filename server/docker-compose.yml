@@ -47,7 +47,7 @@ services:
         condition: service_healthy
     # Memory budget on a 1.95 GB host (infra VM) sharing RAM with the
     # observability stack (Loki, Grafana, Alloy, exporters):
-    #   - Python + FastMCP + Anthropic SDK + Chroma HTTP client      ~250 MB
+    #   - Python + mcp + Anthropic SDK + Chroma HTTP client          ~250 MB
     #   - Embedding model (all-mpnet-base-v2 ONNX, mmap)              ~110 MB on first search
     #   - Reranker model (ms-marco-MiniLM-L6-v2 ONNX int8)             ~85 MB on first search
     #   - Steady state once both models are resident                  ~445 MB
@@ -109,6 +109,11 @@ services:
       # in-process PersistentClient).
       - DOCSERVER_CHROMA_HOST=chroma
       - DOCSERVER_CHROMA_PORT=8000
+      # Who gets private scope. This compose file is for a local stack, so
+      # access checks are off unless you set the mode (and, for log or
+      # enforce, DOCSERVER_ACCESS_TEAM_DOMAIN and DOCSERVER_ACCESS_AUDS).
+      # The server's own default is enforce.
+      - DOCSERVER_ACCESS_MODE=${DOCSERVER_ACCESS_MODE:-off}
     logging:
       driver: json-file
       options:

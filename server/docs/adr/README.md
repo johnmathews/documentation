@@ -26,3 +26,4 @@ For what is decided now, read the digest first: [Decisions in force](in-force.md
 | 0002 | [Run ingestion as a per-cycle subprocess](0002-ingestion-subprocess.md) | Accepted |
 | 0003 | [Soft startup probe for chat-model validity](0003-chat-model-startup-probe.md) | Accepted |
 | 0004 | [Hybrid search pipeline (BM25 + dense + cross-encoder rerank)](0004-hybrid-search-pipeline.md) | Accepted |
+| 0005 | [Access model and public scope](0005-access-model-and-public-scope.md) | Accepted |

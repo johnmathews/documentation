@@ -1,4 +1,4 @@
-import type { Handle, HandleServerError } from "@sveltejs/kit";
+import type { Handle, HandleServerError } from "@sveltejs/kit/hooks";
 import { getApiBase } from "$lib/server/api";
 import { logger, newRequestId } from "$lib/server/logger";
 import { buildCspHeader } from "$lib/server/csp";

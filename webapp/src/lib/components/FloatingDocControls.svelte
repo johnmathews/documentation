@@ -7,9 +7,11 @@
   docId: string;
   bookmarked: boolean;
   onToggleBookmark?: (bookmarked: boolean) => void;
+  /** False in the read-only public demo: the bookmark toggle is not rendered. */
+  canBookmark?: boolean;
  }
 
- let { docId, bookmarked = $bindable(), onToggleBookmark }: Props = $props();
+ let { docId, bookmarked = $bindable(), onToggleBookmark, canBookmark = true }: Props = $props();
 
  let hasToc = $derived(currentDocToc.value.length > 0);
  let isTocOpen = $derived(tocOpen.value);
@@ -85,6 +87,7 @@
   </button>
   <span class="divider" aria-hidden="true"></span>
  {/if}
+ {#if canBookmark}
  <button
   class="control-btn"
   class:active={bookmarked}
@@ -104,6 +107,7 @@
   {/if}
  </button>
  <span class="divider" aria-hidden="true"></span>
+ {/if}
  <span class="progress" aria-label="Reading progress" title="Scroll progress">{progress}%</span>
 </div>
 

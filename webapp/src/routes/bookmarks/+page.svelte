@@ -5,6 +5,12 @@
  import { displayTitle, displaySource } from "$lib/titles";
  import { formatDateTime } from "$lib/datetime";
  import { SvelteMap } from "svelte/reactivity";
+ import NotInPublicDemo from "$lib/components/NotInPublicDemo.svelte";
+ import type { PageProps } from "./$types";
+
+ let { data }: PageProps = $props();
+ // The public demo cannot read bookmarks (the docs server refuses it), so the page says so instead.
+ let isPublic = $derived(data?.scope !== "private");
 
  let bookmarks: BookmarkEntry[] = $state([]);
  let loading = $state(true);
@@ -17,7 +23,7 @@
 
  $effect(() => {
   currentDocId.value = null;
-  loadBookmarks();
+  if (!isPublic) loadBookmarks();
  });
 
  async function loadBookmarks() {
@@ -105,7 +111,9 @@
  <title>Bookmarks - Documentation Library</title>
 </svelte:head>
 
-{#if loading}
+{#if isPublic}
+ <NotInPublicDemo title="Bookmarks" message="Bookmarks are not available in the public demo." />
+{:else if loading}
  <div class="status"><p>Loading...</p></div>
 {:else if error}
  <div class="status">

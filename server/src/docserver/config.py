@@ -8,7 +8,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Literal, cast
 
 import yaml
 
@@ -79,6 +79,8 @@ class RepoSource:
     glob_patterns: list[str] = field(default_factory=lambda: ["**/*.md"])
     exclude_patterns: list[str] = field(default_factory=list)
     is_remote: bool = False
+    # Served to anonymous (public-scope) requests too. Missing means private.
+    public: bool = False
 
     @property
     def github_url(self) -> str | None:
@@ -88,6 +90,19 @@ class RepoSource:
         this to decide whether to show a "View on GitHub" link.
         """
         return _github_base_url(self.path)
+
+
+type AccessMode = Literal["off", "log", "enforce"]
+
+# Search speed defaults (issue 23; the measurements are in ADR 0004). Setting
+# 50 / 512 / 384 restores the pipeline as it was before 2026-12-11.
+DEFAULT_RERANK_CANDIDATES = 40
+DEFAULT_RERANK_MAX_TOKENS = 256
+DEFAULT_QUERY_PAD_TOKENS = 128
+# The models' own limits: ms-marco-MiniLM-L6-v2 has 512 positions, and the
+# embedder truncates every input to 384 tokens (embedding._MAX_SEQ_LENGTH).
+RERANK_MAX_TOKENS_LIMIT = 512
+QUERY_PAD_TOKENS_LIMIT = 384
 
 
 @dataclass
@@ -116,6 +131,200 @@ class Config:
     # cycle holds no caller. The stall limit catches a wedged worker early.
     ingest_timeout_seconds: float = 3600
     ingest_stall_seconds: float = 300
+    # Who gets private scope (``docserver.access``). The default is
+    # ``enforce``, so a Config built without thought is locked down; ``log``
+    # and ``enforce`` need the team domain and at least one AUD
+    # (``check_access_settings``). ``service_tokens`` maps a caller's name to
+    # the SHA-256 hex of its bearer token. ``proxy_secret`` is shared with the
+    # webapp: only a request carrying it has ``X-Docs-Client-IP`` trusted.
+    access_mode: AccessMode = "enforce"
+    access_team_domain: str = ""
+    access_auds: list[str] = field(default_factory=list)
+    service_tokens: dict[str, str] = field(default_factory=dict)
+    proxy_secret: str = field(default="", repr=False)
+    # The public demo's chat (``docserver.public_limits``): each visitor may send
+    # ``public_chat_per_hour`` chats in any rolling hour and all visitors together
+    # ``public_chat_per_day`` per UTC day, on ``public_chat_model``. Private chat is
+    # unlimited and uses ``DOCSERVER_CHAT_MODEL``.
+    public_chat_per_hour: int = 10
+    public_chat_per_day: int = 200
+    public_chat_model: str = "claude-haiku-5-5"
+    # Search speed (issue 23, ADR 0004): how many RRF candidates the cross-encoder
+    # reranks, how many tokens of each (query, chunk) pair it reads, how far a query
+    # is padded before it is embedded, and ONNX Runtime's intra-op threads for the
+    # server's two models (None keeps ONNX Runtime's default). init_app hands them to
+    # the knowledge base and the reranker.
+    rerank_candidates: int = DEFAULT_RERANK_CANDIDATES
+    rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
+    query_pad_tokens: int = DEFAULT_QUERY_PAD_TOKENS
+    ort_threads: int | None = None
+
+
+# ---------------------------------------------------------------------------
+# Access settings
+# ---------------------------------------------------------------------------
+
+ACCESS_MODES: tuple[AccessMode, ...] = ("off", "log", "enforce")
+
+# A bare host name (lowercase labels; no scheme, port, path or userinfo) under
+# cloudflareaccess.com, which is where every Access team domain lives.
+_TEAM_DOMAIN_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+cloudflareaccess\.com")
+# A service token's name is a log label: keep it short and plain.
+_SERVICE_TOKEN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
+_HASH_HINT = 'Hash a token with: printf %s "$TOKEN" | sha256sum'
+
+
+def team_domain_problem(team: str, setting: str = "DOCSERVER_ACCESS_TEAM_DOMAIN") -> str | None:
+    """Why *team* cannot be the Access team domain, or None when it can."""
+    if len(team) > 253 or not _TEAM_DOMAIN_RE.fullmatch(team):
+        return (
+            f"{setting} must be a bare host name ending in .cloudflareaccess.com, like "
+            f"myteam.cloudflareaccess.com (no https:// and no path), got {team!r}. The team "
+            "domain is shown in Cloudflare Zero Trust under Settings."
+        )
+    return None
+
+
+def check_access_settings(mode: str, team_domain: str, auds: list[str]) -> None:
+    """Raise ``ValueError`` when the access settings cannot work.
+
+    ``log`` and ``enforce`` verify Cloudflare Access JWTs, so they need the
+    team domain (where the signing keys live) and at least one AUD tag (which
+    applications' tokens to accept). ``load_config`` and ``build_app`` both
+    call this, so a Config built in code is checked the same way.
+    """
+    if mode not in ACCESS_MODES:
+        raise ValueError(
+            f"DOCSERVER_ACCESS_MODE must be one of off, log or enforce, got {mode!r}."
+        )
+    if mode == "off":
+        return
+    missing = [
+        name
+        for name, present in (
+            ("DOCSERVER_ACCESS_TEAM_DOMAIN", bool(team_domain)),
+            ("DOCSERVER_ACCESS_AUDS", bool(auds)),
+        )
+        if not present
+    ]
+    if missing:
+        names = " and ".join(missing)
+        verb = "is" if len(missing) == 1 else "are"
+        default_note = " (the default)" if mode == "enforce" else ""
+        raise ValueError(
+            f"DOCSERVER_ACCESS_MODE={mode}{default_note} checks Cloudflare Access logins, but "
+            f"{names} {verb} not set, so no login could be verified. Set "
+            "DOCSERVER_ACCESS_TEAM_DOMAIN to the Access team domain (like "
+            "myteam.cloudflareaccess.com) and DOCSERVER_ACCESS_AUDS to the comma-separated AUD "
+            "tags of the Access applications in front of this server (or access_team_domain "
+            "and access_auds in the config file). For local development without Cloudflare "
+            "Access, set DOCSERVER_ACCESS_MODE=off."
+        )
+    problem = team_domain_problem(team_domain)
+    if problem:
+        raise ValueError(problem)
+
+
+def _access_setting(env_var: str, yaml_key: str, raw: dict[str, object]) -> tuple[str, object]:
+    """Return (where it came from, value): the env var when set and non-empty, else the
+    YAML key (None when absent). An empty env value (compose's ``${VAR:-}``) means "not set"."""
+    env_value = os.environ.get(env_var)
+    if env_value is not None and env_value.strip():
+        return env_var, env_value
+    return f"{env_var} (YAML {yaml_key})", raw.get(yaml_key)
+
+
+def _parse_access_mode(raw: dict[str, object]) -> AccessMode:
+    source, value = _access_setting("DOCSERVER_ACCESS_MODE", "access_mode", raw)
+    if value is None:
+        return "enforce"
+    # YAML 1.1 reads a bare ``off`` as the boolean false.
+    text = "off" if value is False else str(value).strip().lower()
+    for mode in ACCESS_MODES:
+        if text == mode:
+            return mode
+    raise ValueError(f"{source} must be one of off, log or enforce, got {value!r}.")
+
+
+def _parse_team_domain(raw: dict[str, object]) -> str:
+    source, value = _access_setting("DOCSERVER_ACCESS_TEAM_DOMAIN", "access_team_domain", raw)
+    team = str(value).strip().lower() if value is not None else ""
+    if team:
+        problem = team_domain_problem(team, source)
+        if problem:
+            raise ValueError(problem)
+    return team
+
+
+def _parse_auds(raw: dict[str, object]) -> list[str]:
+    _source, value = _access_setting("DOCSERVER_ACCESS_AUDS", "access_auds", raw)
+    if value is None:
+        return []
+    items = (
+        [str(v) for v in cast("list[object]", value)]
+        if isinstance(value, list)
+        else str(value).split(",")
+    )
+    auds: list[str] = []
+    for item in items:
+        aud = item.strip()
+        if aud and aud not in auds:
+            auds.append(aud)
+    return auds
+
+
+def _parse_service_tokens(raw: dict[str, object]) -> dict[str, str]:
+    """``name:sha256hex,...`` from the env var, or a name → hash mapping from YAML.
+
+    Error messages never quote an entry's hash part: an operator who pasted the
+    raw token instead of its hash would otherwise find it in the log.
+    """
+    source, value = _access_setting("DOCSERVER_SERVICE_TOKENS", "service_tokens", raw)
+    if value is None:
+        return {}
+    pairs: list[tuple[str, str] | None] = []
+    if isinstance(value, dict):
+        pairs = [(str(k), str(v)) for k, v in cast("dict[object, object]", value).items()]
+    else:
+        for entry in str(value).split(","):
+            stripped = entry.strip()
+            if not stripped:
+                continue
+            name, sep, digest = stripped.partition(":")
+            pairs.append((name.strip(), digest.strip()) if sep else None)
+
+    tokens: dict[str, str] = {}
+    for index, pair in enumerate(pairs, start=1):
+        if pair is None:
+            raise ValueError(
+                f"{source}: entry {index} is not name:sha256hex. Each entry is the caller's "
+                "name, a colon, and the SHA-256 of its token as 64 hex characters, like "
+                f"sre-agent:<hash>. {_HASH_HINT}"
+            )
+        name, digest = pair
+        if not _SERVICE_TOKEN_NAME_RE.fullmatch(name):
+            raise ValueError(
+                f"{source}: entry {index} has an invalid name. A name is 1 to 64 letters, "
+                "digits, '.', '_' or '-', starting with a letter or digit; it labels the "
+                "caller in logs."
+            )
+        if not _SHA256_HEX_RE.fullmatch(digest):
+            raise ValueError(
+                f"{source}: the entry for '{name}' is not a SHA-256 digest of 64 hex "
+                f"characters. Store the token's hash, not the token. {_HASH_HINT}"
+            )
+        if name in tokens:
+            raise ValueError(
+                f"{source}: the name '{name}' appears twice. Give each caller its own name."
+            )
+        tokens[name] = digest.lower()
+    return tokens
+
+
+def _parse_proxy_secret(raw: dict[str, object]) -> str:
+    _source, value = _access_setting("DOCSERVER_PROXY_SECRET", "proxy_secret", raw)
+    return str(value).strip() if value is not None else ""
 
 
 def _ingest_limit(env_var: str, yaml_key: str, raw: dict[str, object], default: float) -> float:
@@ -135,6 +344,53 @@ def _ingest_limit(env_var: str, yaml_key: str, raw: dict[str, object], default: 
             f"{source} must be a finite number >= 0 (0 disables the limit), got {value!r}"
         )
     return seconds
+
+
+def _positive_int(env_var: str, yaml_key: str, raw: dict[str, object], default: int) -> int:
+    """Read a positive whole number: env var, then YAML, then default."""
+    env_value = os.environ.get(env_var)
+    # An empty value (compose's ``${VAR:-}``) means "not set".
+    if env_value is not None and env_value.strip():
+        source, value = env_var, env_value.strip()
+    else:
+        source, value = f"{yaml_key} (YAML)", str(raw.get(yaml_key, default)).strip()
+    try:
+        number = int(value)
+    except ValueError:
+        raise ValueError(f"{source} must be a whole number of 1 or more, got {value!r}") from None
+    if number < 1:
+        raise ValueError(f"{source} must be a whole number of 1 or more, got {value!r}")
+    return number
+
+
+def _bounded_int(
+    env_var: str, yaml_key: str, raw: dict[str, object], default: int, upper: int
+) -> int:
+    """A :func:`_positive_int` that may not exceed *upper*."""
+    number = _positive_int(env_var, yaml_key, raw, default)
+    if number > upper:
+        raise ValueError(f"{env_var} (YAML {yaml_key}) must be at most {upper}, got {number}")
+    return number
+
+
+def _optional_positive_int(env_var: str, yaml_key: str, raw: dict[str, object]) -> int | None:
+    """A positive whole number from the env var or YAML; None when neither sets it."""
+    env_value = os.environ.get(env_var)
+    yaml_value = raw.get(yaml_key)
+    if (env_value is None or not env_value.strip()) and yaml_value in (None, ""):
+        return None
+    return _positive_int(env_var, yaml_key, raw, 1)
+
+
+def _parse_public_chat_model(raw: dict[str, object]) -> str:
+    """``DOCSERVER_PUBLIC_CHAT_MODEL``, then YAML ``public_chat_model``, then the default."""
+    env_value = os.environ.get("DOCSERVER_PUBLIC_CHAT_MODEL", "").strip()
+    if env_value:
+        return env_value
+    yaml_value = raw.get("public_chat_model")
+    if isinstance(yaml_value, str) and yaml_value.strip():
+        return yaml_value.strip()
+    return Config.public_chat_model
 
 
 def _parse_sources(raw: list[dict[str, object]]) -> list[RepoSource]:
@@ -165,6 +421,12 @@ def _parse_sources(raw: list[dict[str, object]]) -> list[RepoSource]:
         else:
             glob_patterns = ["**/*.md"]
 
+        public_raw = item.get("public", False)
+        if not isinstance(public_raw, bool):
+            raise ValueError(
+                f"Source '{name}': 'public' must be true or false (unquoted), got {public_raw!r}."
+            )
+
         exclude_raw = item.get("exclude_patterns")
         if isinstance(exclude_raw, list):
             exclude_patterns = [str(p) for p in cast("list[object]", exclude_raw)]
@@ -188,6 +450,7 @@ def _parse_sources(raw: list[dict[str, object]]) -> list[RepoSource]:
                 glob_patterns=glob_patterns,
                 exclude_patterns=exclude_patterns,
                 is_remote=is_remote,
+                public=public_raw,
             )
         )
     seen_names: dict[str, str] = {}
@@ -218,6 +481,21 @@ def load_config(path: str | None = None) -> Config:
       - DOCSERVER_PORT
       - DOCSERVER_INGEST_TIMEOUT (YAML ``ingest_timeout``)
       - DOCSERVER_INGEST_STALL_TIMEOUT (YAML ``ingest_stall_timeout``)
+      - DOCSERVER_ACCESS_MODE (YAML ``access_mode``; default ``enforce``)
+      - DOCSERVER_ACCESS_TEAM_DOMAIN (YAML ``access_team_domain``)
+      - DOCSERVER_ACCESS_AUDS, comma-separated (YAML ``access_auds``, a list)
+      - DOCSERVER_SERVICE_TOKENS, ``name:sha256hex,...`` (YAML ``service_tokens``, a map)
+      - DOCSERVER_PROXY_SECRET (YAML ``proxy_secret``)
+      - DOCSERVER_PUBLIC_CHAT_PER_HOUR (YAML ``public_chat_per_hour``; default 10)
+      - DOCSERVER_PUBLIC_CHAT_PER_DAY (YAML ``public_chat_per_day``; default 200)
+      - DOCSERVER_PUBLIC_CHAT_MODEL (YAML ``public_chat_model``; default ``claude-haiku-5-5``)
+      - DOCSERVER_RERANK_CANDIDATES (YAML ``rerank_candidates``; default 40)
+      - DOCSERVER_RERANK_MAX_TOKENS (YAML ``rerank_max_tokens``; default 256, at most 512)
+      - DOCSERVER_QUERY_PAD_TOKENS (YAML ``query_pad_tokens``; default 128, at most 384)
+      - DOCSERVER_ORT_THREADS (YAML ``ort_threads``; unset = ONNX Runtime's default)
+
+    Raises ``ValueError`` for a setting that cannot work, including ``log`` or
+    ``enforce`` without the team domain and an AUD (``check_access_settings``).
     """
     if path is None:
         path = os.environ.get("DOCSERVER_CONFIG", "/config/sources.yaml")
@@ -300,6 +578,43 @@ def load_config(path: str | None = None) -> Config:
         "DOCSERVER_INGEST_STALL_TIMEOUT", "ingest_stall_timeout", raw, Config.ingest_stall_seconds
     )
 
+    access_mode = _parse_access_mode(raw)
+    access_team_domain = _parse_team_domain(raw)
+    access_auds = _parse_auds(raw)
+    service_tokens = _parse_service_tokens(raw)
+    proxy_secret = _parse_proxy_secret(raw)
+    check_access_settings(access_mode, access_team_domain, access_auds)
+
+    public_chat_per_hour = _positive_int(
+        "DOCSERVER_PUBLIC_CHAT_PER_HOUR",
+        "public_chat_per_hour",
+        raw,
+        Config.public_chat_per_hour,
+    )
+    public_chat_per_day = _positive_int(
+        "DOCSERVER_PUBLIC_CHAT_PER_DAY", "public_chat_per_day", raw, Config.public_chat_per_day
+    )
+    public_chat_model = _parse_public_chat_model(raw)
+
+    rerank_candidates = _positive_int(
+        "DOCSERVER_RERANK_CANDIDATES", "rerank_candidates", raw, DEFAULT_RERANK_CANDIDATES
+    )
+    rerank_max_tokens = _bounded_int(
+        "DOCSERVER_RERANK_MAX_TOKENS",
+        "rerank_max_tokens",
+        raw,
+        DEFAULT_RERANK_MAX_TOKENS,
+        RERANK_MAX_TOKENS_LIMIT,
+    )
+    query_pad_tokens = _bounded_int(
+        "DOCSERVER_QUERY_PAD_TOKENS",
+        "query_pad_tokens",
+        raw,
+        DEFAULT_QUERY_PAD_TOKENS,
+        QUERY_PAD_TOKENS_LIMIT,
+    )
+    ort_threads = _optional_positive_int("DOCSERVER_ORT_THREADS", "ort_threads", raw)
+
     return Config(
         sources=sources,
         data_dir=data_dir,
@@ -311,6 +626,18 @@ def load_config(path: str | None = None) -> Config:
         chroma_port=chroma_port,
         ingest_timeout_seconds=ingest_timeout_seconds,
         ingest_stall_seconds=ingest_stall_seconds,
+        access_mode=access_mode,
+        access_team_domain=access_team_domain,
+        access_auds=access_auds,
+        service_tokens=service_tokens,
+        proxy_secret=proxy_secret,
+        public_chat_per_hour=public_chat_per_hour,
+        public_chat_per_day=public_chat_per_day,
+        public_chat_model=public_chat_model,
+        rerank_candidates=rerank_candidates,
+        rerank_max_tokens=rerank_max_tokens,
+        query_pad_tokens=query_pad_tokens,
+        ort_threads=ort_threads,
     )
 
 

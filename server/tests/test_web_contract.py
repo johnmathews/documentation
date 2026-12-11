@@ -164,6 +164,7 @@ def _seed_doc(doc_id: str, title: str, chunk: str, doc_type: str) -> None:
 @pytest.fixture(scope="module")
 def client(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TestClient]:
     config = Config(
+        access_mode="off",
         sources=[RepoSource(name="docs", path="https://github.com/example/docs.git")],
         data_dir=str(tmp_path_factory.mktemp("contract") / "data"),
         poll_interval_seconds=9999,
@@ -175,7 +176,7 @@ def client(tmp_path_factory: pytest.TempPathFactory) -> Iterator[TestClient]:
         [{"role": "user", "content": "Which port?"}, {"role": "assistant", "content": "8080."}],
         page_context={"source": "docs", "category": "guides"},
     )
-    yield TestClient(mcp.streamable_http_app())
+    yield TestClient(server_module.build_app(mcp))
 
 
 def _ok(response: Any) -> Any:
@@ -219,6 +220,7 @@ def responses(client: TestClient) -> dict[str, list[Json]]:
         "PageContext": [conversation["page_context"]],
         "BookmarkEntry": bookmarks,
         "ScanTriggerResponse": [rescan],
+        "SessionInfo": [_ok(client.get("/api/session"))],
     }
 
 
@@ -236,6 +238,7 @@ _MAPPED = (
     "PageContext",
     "BookmarkEntry",
     "ScanTriggerResponse",
+    "SessionInfo",
 )
 
 _UNMAPPED: dict[str, str] = {
@@ -252,7 +255,7 @@ _UNMAPPED: dict[str, str] = {
 
 # Contracts C1 and C2 name the exact key set, so the server may not send a
 # key the webapp does not declare either.
-_EXACT = ("TreeDocument", "SearchResult")
+_EXACT = ("TreeDocument", "SearchResult", "SessionInfo")
 
 
 # ---------------------------------------------------------------------------

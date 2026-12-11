@@ -157,8 +157,9 @@ cases and fails when a `+server.ts` is added or removed without a matching case:
 | `DELETE /api/bookmarks/:id`            | `DELETE /api/bookmarks/:id`                  |
 
 - **Helpers.** Most routes use `proxyGet`, `proxyPost` or `proxyDelete` (`src/lib/server/api.ts`). `/api/files/` uses
-  `proxyGetRaw`, which keeps `Content-Type` and `Content-Disposition` and sets `Content-Length`. Two routes call
-  `fetch` directly: `DELETE /api/conversations/:id` and `POST /api/chat/stream`.
+  `proxyGetRaw`, which keeps `Content-Type` and `Content-Disposition` and sets `Content-Length`. One route calls
+  `fetch` directly, `POST /api/chat/stream`, so it can stream, and it sends the same identity headers. Each helper
+  takes the route's `RequestEvent` first, for those headers (*Identity forwarding* below).
 - **Headers.** `proxyGet` drops every upstream header except the names in its optional `passHeaders` list, copied
   only when the docs server sent them, so nothing reaches the browser by accident. `/api/search` passes
   `X-Search-Degraded`, which names the search stages that failed (e.g. `dense` or `dense,rerank`).
@@ -166,8 +167,55 @@ cases and fails when a `+server.ts` is added or removed without a matching case:
   `POST`, `bookmarks/check`) time out, after 90 s, with a 502 "Request timed out". `/api/chat/stream` has no timeout.
 - **Streaming.** `/api/chat/stream` returns the upstream body unbuffered with `text/event-stream`, so each event
   reaches the browser as it arrives.
-- **IDs.** The doc-ID routes (`documents`, `files`, `bookmarks/:id`) pass the ID through unencoded, so its colon
-  survives. `conversations/:id` and `sources/:name` URL-encode their parameter.
+- **IDs.** SvelteKit decodes route params, so `/api/bookmarks/..%2Fconversations%2Fx` arrives as
+  `../conversations/x`, which a URL would resolve to another endpoint. Every route with a param first runs
+  `encodePathParam`, which refuses a `.` or `..` segment or a backslash with a 400 `{"error": "Invalid document ID"}`
+  and no upstream call. The doc-ID routes (`documents`, `files`, `bookmarks/:id`) then percent-encode each segment,
+  keeping `/` between segments and the doc-ID colon readable. `conversations/:id` and `sources/:name` encode the whole
+  param as one segment.
+
+### Identity forwarding
+
+The docs server decides what each visitor may see (server ADR 0005). The webapp only carries the proof.
+`upstreamHeaders(event)` in `src/lib/server/api.ts` builds the headers every upstream call sends:
+
+| Header | Value | Sent when |
+| --- | --- | --- |
+| `Cf-Access-Jwt-Assertion` | the browser request's own header, unchanged | Cloudflare Access put one on the request |
+| `X-Docs-Proxy-Secret` | `DOCS_PROXY_SECRET` | the variable is set |
+| `X-Docs-Client-IP` | `CF-Connecting-IP`, else the socket address (`getClientAddress()`) | an address is known |
+
+Nothing else from the browser request goes upstream: no cookies, no `Authorization`, no other header. The server
+verifies the JWT itself. It trusts `X-Docs-Client-IP`, its rate-limit key for the public demo, only when the secret
+matches its `DOCSERVER_PROXY_SECRET`. Without the secret the server keys public limits on the webapp's own address,
+so every demo visitor shares one allowance.
+
+Cloudflare may deliver a signed-in browser's identity only as the `CF_Authorization` cookie, without the header. The
+comment on `upstreamHeaders` marks it as the one place to add a fallback that sends the cookie's value as
+`Cf-Access-Jwt-Assertion`. The cookie header itself must never be forwarded.
+
+### Public demo mode
+
+`src/routes/+layout.server.ts` calls `loadScope` (`src/lib/server/session.ts`) once per full page load. It sends
+`GET /api/session` upstream with the headers above and returns `"private"` or `"public"` as `data.scope`. It fails
+closed: a network error, a non-2xx status, a 5-second timeout or an unexpected body all mean `public`, logged as
+`session_error`. Pages treat anything but `"private"` as public.
+
+In public scope the UI:
+
+- shows a GOV.UK notification banner under the service navigation on every page (`PublicDemoBanner.svelte`): "This
+  is a public demo. It shows documentation from public GitHub repositories only." The layout adds its height to
+  `--header-height` and measures it again on resize
+- hides the Scan now button, the server status link and the Bookmarks navigation link
+- shows `NotInPublicDemo.svelte` in place of `/bookmarks` and `/status`
+- on the doc page, renders no bookmark toggle (`BookmarkButton`, `FloatingDocControls canBookmark={false}`) and makes
+  no bookmark lookup
+- on `/chat`, drops the conversation history column, its delete control and the history fetch, and shows one
+  conversation with a New button
+- on the home page, fetches no health summary and shows no Status column.
+
+Hiding a control is presentation only. The docs server refuses every write and every read of the owner's data in
+public scope (403), whatever the UI shows.
 
 ### Markdown rendering & XSS hardening
 
@@ -250,6 +298,8 @@ above):
   - each row is exactly `doc_id, source, file_path, title, created_at, modified_at, score, snippet, type` (contract C1).
 - `POST /api/chat/stream` — the chat agent, streamed as server-sent events (`status`, `tool_call`, `tool_result`,
   `reply`, `error`).
+- `GET /api/session` — `{"scope": "private" | "public"}`. Called server-side only, by `+layout.server.ts`. The webapp
+  has no `/api/session` route of its own.
 - `GET`/`DELETE /api/conversations…`, `/api/bookmarks…`, `GET /health` and `POST /rescan`.
 
 The server's `tests/test_web_contract.py` parses `src/lib/api.ts` and checks its interfaces, the `DocType` list, the
@@ -270,5 +320,10 @@ The UI connects to the backend via the internal Docker network using `http://doc
 | Variable            | Where        | Description                                    |
 | ------------------- | ------------ | ---------------------------------------------- |
 | `API_URL`           | UI container | Backend URL (default: `http://localhost:8080`) |
+| `DOCS_PROXY_SECRET` | UI container | Sent as `X-Docs-Proxy-Secret`. Must equal the server's `DOCSERVER_PROXY_SECRET`. Unset: the client IP is still sent, but the server ignores it |
 | `ANTHROPIC_API_KEY` | MCP server   | Required for the chat endpoint                 |
 | `PORT`              | UI container | Server port (default: `3000`)                  |
+
+SvelteKit 3 hands the app code only the variables declared in `src/env.ts`, imported from `$app/env/private`. An
+undeclared variable reads as `undefined` with no error, so add one line there for each new UI variable. `PORT` is read
+by adapter-node itself and needs no declaration.

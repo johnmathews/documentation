@@ -1,23 +1,14 @@
-import { proxyGet, getApiBase } from "$lib/server/api";
+import { encodePathParam, invalidPathResponse, proxyDelete, proxyGet } from "$lib/server/api";
 import type { RequestHandler } from "./$types";
 
-export const GET: RequestHandler = async ({ params }) => {
- return proxyGet(`/api/conversations/${encodeURIComponent(params.id)}`);
+// encodeURIComponent keeps the ID one segment ("/" becomes %2F), but a URL still resolves "." and "..", so those are
+// refused before any upstream call.
+export const GET: RequestHandler = async (event) => {
+ if (encodePathParam(event.params.id) === null) return invalidPathResponse();
+ return proxyGet(event, `/api/conversations/${encodeURIComponent(event.params.id)}`);
 };
 
-export const DELETE: RequestHandler = async ({ params }) => {
- try {
-  const res = await fetch(`${getApiBase()}/api/conversations/${encodeURIComponent(params.id)}`, {
-   method: "DELETE",
-  });
-  return new Response(res.body, {
-   status: res.status,
-   headers: { "Content-Type": "application/json" },
-  });
- } catch {
-  return new Response(JSON.stringify({ error: "Backend unavailable" }), {
-   status: 502,
-   headers: { "Content-Type": "application/json" },
-  });
- }
+export const DELETE: RequestHandler = async (event) => {
+ if (encodePathParam(event.params.id) === null) return invalidPathResponse();
+ return proxyDelete(event, `/api/conversations/${encodeURIComponent(event.params.id)}`);
 };

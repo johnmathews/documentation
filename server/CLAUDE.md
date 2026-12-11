@@ -14,7 +14,7 @@ how the server and webapp connect, the three databases, and how changes ship.
   - `embedding.py` - ONNX bi-encoder (all-mpnet-base-v2): embeds chunks at ingestion and the query for the dense leg of L1; owns `INFERENCE_SLOT`
   - `reranker.py` - ONNX cross-encoder for L2 reranking
   - `tools.py` - The tool logic, shared by MCP and the chat agent; `MCP_CAPS` / `CHAT_CAPS` set what each may return
-  - `server.py` - FastMCP wiring of the seven tools, REST routes, agentic chat endpoint
+  - `server.py` - MCPServer wiring of the seven tools, REST routes, agentic chat endpoint; `build_app()` returns the one ASGI app (`/mcp` + REST) that `run_server()` serves with uvicorn
   - `conversations.py` - Server-side conversation persistence (SQLite)
   - `bookmarks.py` - Document bookmarks/favourites persistence (SQLite)
   - `logging_config.py` - Structured JSON logging for Docker
@@ -33,12 +33,13 @@ how the server and webapp connect, the three databases, and how changes ship.
   `with closing(sqlite3.connect(p)) as conn, conn:`
 - `uv run ruff check src tests && uv run ruff format --check src tests` - Lint and format, as CI
 - `git config blame.ignoreRevsFile .git-blame-ignore-revs` - Once per clone, so blame skips the ruff-format baseline
-- `uv run python -m docserver` - Run server locally
+- `DOCSERVER_ACCESS_MODE=off uv run python -m docserver` - Run server locally (without an access mode the server
+  defaults to `enforce`, which refuses to start with no Cloudflare team domain and AUD; fast path: root `CLAUDE.md`)
 - `docker compose up -d` - Run containerized
 
 ## Backend must run whenever a frontend does
 
-If you start a local webapp instance — for Playwright, UI change checks, screenshots, or manual verification — you **must** also start this backend (`uv run python -m docserver`, or `docker compose up -d` for the full stack). The webapp has no mock data layer and proxies every route to the docserver; without it the UI shows empty / error states that don't reflect real behaviour.
+If you start a local webapp instance — for Playwright, UI change checks, screenshots, or manual verification — you **must** also start this backend (`DOCSERVER_ACCESS_MODE=off uv run python -m docserver`, or the fast path in the root `CLAUDE.md`, or `docker compose up -d` for the full stack). The webapp has no mock data layer and proxies every route to the docserver; without it the UI shows empty / error states that don't reflect real behaviour.
 
 ## Architecture Decisions
 
@@ -47,7 +48,9 @@ If you start a local webapp instance — for Playwright, UI change checks, scree
   - L1 retrieval: SQLite FTS5 BM25 (over chunk content + title, title-weighted 2x;
     the query becomes quoted tokens joined by OR, stop-words dropped)
     + ChromaDB cosine (all-mpnet-base-v2, 768 dims), fused with Reciprocal Rank
-    Fusion (k=60). Top 50 chunks pass to L2. A failed stage is reported in
+    Fusion (k=60). Top 40 chunks (`DOCSERVER_RERANK_CANDIDATES`) pass to L2; the
+    query pads to 128 tokens, pairs are cut to 256 and batched by length (ADR 0004
+    note of 2026-12-11). A failed stage is reported in
     `SearchOutcome.degraded`, not raised.
   - L2 reranking: cross-encoder/ms-marco-MiniLM-L6-v2 (ONNX int8, ~23MB on disk,
     ~85MB resident). Reorders L1 candidates with full query–passage attention,

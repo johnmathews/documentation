@@ -1,4 +1,13 @@
-"""ONNX Runtime embedding function for all-mpnet-base-v2, compatible with ChromaDB."""
+"""ONNX Runtime embedding function for all-mpnet-base-v2, compatible with ChromaDB.
+
+Chunks (``__call__``, the ingestion path) are padded to 384 tokens. A search
+query (:meth:`OnnxEmbeddingFunction.embed_query`) is padded to
+``query_pad_tokens`` (default 128, ``DOCSERVER_QUERY_PAD_TOKENS``) instead: the
+model is int8 with dynamic quantization, whose scale comes from the whole input
+tensor, pad positions included. From 128 tokens on the vector matched the
+384-token one (cosine 1.0000 on 51 queries); below 128 it moves. 128 costs
+about a third of the 384-token forward pass (ADR 0004).
+"""
 
 from __future__ import annotations
 
@@ -12,6 +21,8 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 from chromadb.api.types import Documents, EmbeddingFunction, Embeddings, Space
+
+from docserver.config import DEFAULT_QUERY_PAD_TOKENS
 
 logger = logging.getLogger(__name__)
 
@@ -105,17 +116,26 @@ def _download_model_files(target_dir: Path) -> None:
 
 
 class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
-    """ChromaDB-compatible embedding function using ONNX Runtime for all-mpnet-base-v2."""
+    """ChromaDB-compatible embedding function using ONNX Runtime for all-mpnet-base-v2.
+
+    *query_pad_tokens* is the length :meth:`embed_query` pads a query to;
+    *ort_threads* sets the session's intra-op threads (None keeps ONNX
+    Runtime's default).
+    """
 
     def __init__(
         self,
         model_dir: str | Path | None = None,
         *,
         batch_size: int | None = None,
+        query_pad_tokens: int = DEFAULT_QUERY_PAD_TOKENS,
+        ort_threads: int | None = None,
     ) -> None:
         self._model_dir = Path(model_dir) if model_dir else _default_model_dir()
         self._model_ready = False
         self._batch_size = self._resolve_batch_size(batch_size)
+        self._query_pad_tokens = query_pad_tokens
+        self._ort_threads = ort_threads
         # Guards the lazy load: functools.cached_property has no lock, so
         # concurrent first calls would each build an ONNX session.
         self._load_lock = threading.Lock()
@@ -216,7 +236,7 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
         """
         unloaded = False
         with INFERENCE_SLOT, self._load_lock:
-            for attr in ("_session", "_tokenizer"):
+            for attr in ("_session", "_tokenizer", "_query_tokenizer"):
                 if attr in self.__dict__:
                     del self.__dict__[attr]
                     unloaded = True
@@ -235,10 +255,21 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
         return tokenizer
 
     @cached_property
+    def _query_tokenizer(self) -> Any:
+        # A query longer than query_pad_tokens keeps its own length (up to
+        # the 384-token truncation); padding only lengthens.
+        tokenizer = self._Tokenizer.from_file(str(self._model_dir / "tokenizer.json"))
+        tokenizer.enable_truncation(max_length=_MAX_SEQ_LENGTH)
+        tokenizer.enable_padding(pad_id=1, pad_token="<pad>", length=self._query_pad_tokens)
+        return tokenizer
+
+    @cached_property
     def _session(self) -> Any:
         so = self._ort.SessionOptions()
         so.log_severity_level = 3
         so.graph_optimization_level = self._ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        if self._ort_threads is not None:
+            so.intra_op_num_threads = self._ort_threads
 
         providers = self._ort.get_available_providers()
         # CoreML is slower than CPU for this workload.
@@ -257,14 +288,16 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
         return cast("npt.NDArray[np.float32]", v / norm[:, np.newaxis])
 
     def _forward(
-        self, documents: list[str], batch_size: int | None = None
+        self, documents: list[str], batch_size: int | None = None, tokenizer: Any = None
     ) -> npt.NDArray[np.float32]:
         if batch_size is None:
             batch_size = self._batch_size
+        if tokenizer is None:
+            tokenizer = self._tokenizer
         all_embeddings = []
         for i in range(0, len(documents), batch_size):
             batch = documents[i : i + batch_size]
-            encoded = [self._tokenizer.encode(d) for d in batch]
+            encoded = [tokenizer.encode(d) for d in batch]
 
             input_ids = np.array([e.ids for e in encoded], dtype=np.int64)
             attention_mask = np.array([e.attention_mask for e in encoded], dtype=np.int64)
@@ -314,6 +347,18 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
             "Embeddings",
             [np.array(e, dtype=np.float32) for e in embeddings],
         )
+
+    def embed_query(self, query: str) -> Embeddings:
+        """Embed one search query, padded to ``query_pad_tokens`` (module docstring).
+
+        Returns a one-element list, the shape Chroma's ``query_embeddings`` takes.
+        """
+        with INFERENCE_SLOT:
+            self._load()
+            with self._load_lock:
+                tokenizer = self._query_tokenizer
+            embeddings = self._forward([query], batch_size=1, tokenizer=tokenizer)
+        return cast("Embeddings", [np.array(embeddings[0], dtype=np.float32)])
 
     @staticmethod
     def name() -> str:

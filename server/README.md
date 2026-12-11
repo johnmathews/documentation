@@ -17,7 +17,7 @@ Git Repos (local/remote)
         |               ChromaDB sidecar (HTTP) for vector embeddings
         |
         v
-  [MCP Server]          FastMCP, stateless streamable HTTP. Long-running,
+  [MCP Server]          MCPServer, stateless streamable HTTP. Long-running,
         |               isolated from ingestion's memory + GIL pressure.
         |
         v
@@ -59,7 +59,7 @@ Returns the best chunk per parent document.
 | Parameter       | Type  | Default | Description                                                                    |
 | --------------- | ----- | ------- | ------------------------------------------------------------------------------ |
 | `query`         | `str` | --      | Natural language search query (required).                                      |
-| `num_results`   | `int` | `10`    | Maximum number of results, clamped to 1--50.                                   |
+| `num_results`   | `int` | `10`    | Maximum number of results, clamped to 1--50 and to `DOCSERVER_RERANK_CANDIDATES` (default 40). |
 | `source`        | `str` | `""`    | Optional source name to restrict results to one repo.                          |
 | `exclude_types` | `str` | `""`    | Comma-separated doc types to leave out, e.g. `journal,not-docs`. Known types: `documentation`, `journal`, `prompt`, `not-docs`. |
 
@@ -206,6 +206,27 @@ Notable fields:
 This endpoint is used by the Docker health check configured in `docker-compose.yml` and by the webapp's
 `depends_on: condition: service_healthy` gate. `docs/operations.md` → *Health Endpoint* lists every field.
 
+## Access and the session endpoint
+
+Every request, REST and `/mcp` alike, gets a scope from the first identity that checks out: a Cloudflare Access JWT
+in `Cf-Access-Jwt-Assertion` (RS256, exact `iss`, an allowed `aud`; a user's or a service token's), then an
+`Authorization: Bearer` token listed in `DOCSERVER_SERVICE_TOKENS`, then a loopback peer (`docker exec ... curl
+localhost` inside the container). Any of these is **private**; anything else is **public** (anonymous).
+`DOCSERVER_ACCESS_MODE` decides what that means (see the table below); each request logs one `access_decision`
+event with a label (`user`, `service`, the token's name, `loopback`, `anonymous`), never a token or an email.
+
+The loopback rule trusts the socket peer only (uvicorn runs with `proxy_headers=False`). Behind the webapp or
+cloudflared the peer is another container or host, so it is never loopback in production. In local dev everything is
+loopback, which is fine because local dev runs with `DOCSERVER_ACCESS_MODE=off`.
+
+`GET /api/session` returns `{"scope": "private"}` or `{"scope": "public"}` for the caller.
+
+Public scope is the public demo. It sees only the sources marked `public: true` in `sources.yaml`, and a private
+source or doc ID gets the same 404 as a missing one. It cannot rescan, reindex, or read or write bookmarks and stored
+conversations (403, or an error result over MCP). Its chat stores nothing and is rate-limited. The details, the
+rollout order and the rollback (`DOCSERVER_ACCESS_MODE=log`) are in `docs/operations.md` → *Access*, and the reasons
+in [ADR 0005](docs/adr/0005-access-model-and-public-scope.md).
+
 ## Quick Start
 
 Run these from `server/` in [`johnmathews/documentation`](https://github.com/johnmathews/documentation).
@@ -277,6 +298,9 @@ Add to your MCP client configuration (e.g., `.mcp.json`):
 }
 ```
 
+This is the local compose stack, which runs with `DOCSERVER_ACCESS_MODE=off`, so the client sees every source. Against
+a server in `enforce`, a client needs a credential (`docs/operations.md` → *Access*) or it gets public scope.
+
 ### Updating to a new release
 
 CI overwrites each image's `latest` tag on every push to `main` that changes that part's code, and adds a `sha-*`
@@ -289,8 +313,9 @@ docker compose up -d             # recreates containers using the new images
 
 The persistent volumes (`docserver-data`, `chroma-data`) are preserved across this — no re-ingestion is needed unless
 the sidecar's storage format has changed in a major Chroma upgrade. Roll back with `docker compose pull --policy never`
-plus an explicit older tag if a release is broken. Production on the infra VM is deployed by hand: see
-`docs/operations.md` → *Production deploy*.
+plus an explicit older tag if a release is broken. Production on the infra VM deploys each green build through
+What's Up Docker once home-server PR #601 is live, and by hand until then: see `docs/operations.md` → *Production
+deploy*.
 
 ### Persistent volumes
 
@@ -338,6 +363,10 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_CHROMA_PORT`           | `8000`                 | Port the Chroma sidecar listens on.                                                                |
 | `DOCSERVER_INGEST_NICE`           | `10` (set by supervisor) | Nice offset applied to each ingestion worker subprocess. Lower priority than the docserver process. |
 | `DOCSERVER_EMBEDDING_BATCH_SIZE`  | `8`                    | Chunks per ONNX inference call. Per-call activation memory scales with this — larger batches peak higher. Raise to 16/32 on hosts with more headroom. |
+| `DOCSERVER_RERANK_CANDIDATES`     | `40`                   | Chunks the cross-encoder reranks per search (the top of the RRF list). Fewer is faster but drops good matches that L1 ranked low; it also caps `search_docs` `num_results` and `/api/search` `limit`. `50` restores the pre-2026-12-11 behaviour. YAML `rerank_candidates`. |
+| `DOCSERVER_RERANK_MAX_TOKENS`     | `256`                  | Tokens per (query, chunk) pair the cross-encoder reads; longer chunks are cut. 1 to 512. `512` restores the old behaviour. YAML `rerank_max_tokens`. |
+| `DOCSERVER_QUERY_PAD_TOKENS`      | `128`                  | Length a search query is padded to before it is embedded. 1 to 384. Below 128 the int8 model returns a slightly different vector (ADR 0004); `384` restores the old behaviour. Chunk embedding at ingestion is unchanged (384). YAML `query_pad_tokens`. |
+| `DOCSERVER_ORT_THREADS`           | unset                  | ONNX Runtime intra-op threads for the server's query embedder and reranker. Unset keeps ONNX Runtime's default (one per physical core). The ingestion worker ignores it. YAML `ort_threads`. |
 | `DOCSERVER_INGEST_ON_START`       | `true`                 | Run a cycle at startup. `0` skips it.                                                                |
 | `DOCSERVER_INGEST_TIMEOUT`        | `3600`                 | Total seconds one ingestion worker may run before it is killed. `0` disables.                        |
 | `DOCSERVER_INGEST_STALL_TIMEOUT`  | `300`                  | Seconds a worker may print nothing (outside its git sync) before it is killed. `0` disables.         |
@@ -345,6 +374,14 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_MAX_CONVERSATIONS`     | `1000`                 | Chat conversations kept; older ones are pruned.                                                    |
 | `DOCSERVER_MODEL_DIR`             | `/data/models/all-mpnet-base-v2` | Embedding model directory.                                                               |
 | `DOCSERVER_RERANKER_MODEL_DIR`    | `/data/models/ms-marco-MiniLM-L6-v2` | Reranker model directory.                                                            |
+| `DOCSERVER_ACCESS_MODE`           | `enforce`              | `off` (everyone private; local dev), `log` (verify and log each request's would-be scope, grant private), or `enforce` (a request without a valid identity gets the read-only public scope). `log` and `enforce` refuse to start without the two settings below. YAML `access_mode`. |
+| `DOCSERVER_ACCESS_TEAM_DOMAIN`    | unset                  | Cloudflare Access team domain, e.g. `myteam.cloudflareaccess.com` (bare host). Keys come from `https://<domain>/cdn-cgi/access/certs`. YAML `access_team_domain`. |
+| `DOCSERVER_ACCESS_AUDS`           | unset                  | Comma-separated Access application AUD tags a `Cf-Access-Jwt-Assertion` may carry. YAML `access_auds` (a list). |
+| `DOCSERVER_SERVICE_TOKENS`        | unset                  | LAN callers' bearer tokens, `name:sha256hex,...` (SHA-256 of the token, 64 hex characters). `Authorization: Bearer <token>` with a match is private, logged as `name`. YAML `service_tokens` (a name → hash map). |
+| `DOCSERVER_PROXY_SECRET`          | unset                  | Shared secret with the webapp. Only a request whose `X-Docs-Proxy-Secret` matches has its `X-Docs-Client-IP` trusted as the client IP (for rate limits); otherwise the socket peer is used. YAML `proxy_secret`. |
+| `DOCSERVER_PUBLIC_CHAT_PER_HOUR`  | `10`                   | Public-scope chats one visitor (client IP) may send in any rolling hour; more get 429. In memory, reset on restart. Private chat is never limited. YAML `public_chat_per_hour`. |
+| `DOCSERVER_PUBLIC_CHAT_PER_DAY`   | `200`                  | Public-scope chats all visitors together may send per UTC day; more get 429 until midnight UTC. YAML `public_chat_per_day`. |
+| `DOCSERVER_PUBLIC_CHAT_MODEL`     | `claude-haiku-5-5`     | Anthropic model ID for public-scope chat (at most 3 tool rounds, 2,000-character messages, sent with `x-llm-user: demo`). Private chat uses `DOCSERVER_CHAT_MODEL`. YAML `public_chat_model`. |
 
 See `docs/operations.md` for the full table, and *Ingestion limits* there for how the two timeouts behave.
 
@@ -379,11 +416,12 @@ uv run ruff check src tests && uv run ruff format --check src tests
    embeddings). Only pre-computed vectors cross the wire to Chroma, so the sidecar stays small (~256 MB).
 
 5. **Search.** Two-stage hybrid pipeline. **L1**: SQLite FTS5 BM25 and ChromaDB cosine each return their top-100
-   candidates; results are merged with Reciprocal Rank Fusion (k=60) and the top 50 chunks pass to L2. **L2**: a
-   cross-encoder (`ms-marco-MiniLM-L6-v2`, ONNX int8) reranks the candidates with full query–passage attention,
-   then dedup-to-parent picks the best chunk per parent. Both models are pre-baked into the Docker image so cold
+   candidates; results are merged with Reciprocal Rank Fusion (k=60) and the top 40 chunks
+   (`DOCSERVER_RERANK_CANDIDATES`) pass to L2. **L2**: a cross-encoder (`ms-marco-MiniLM-L6-v2`, ONNX int8) reranks
+   the candidates with full query–passage attention, each pair cut to 256 tokens and batched in order of length,
+   then dedup-to-parent picks the best chunk per parent. The query is padded to 128 tokens before it is embedded. Both models are pre-baked into the Docker image so cold
    start avoids any network download.
 
-6. **Serving.** The FastMCP server exposes seven tools over stateless streamable HTTP. Agents can search
+6. **Serving.** The MCP server (the mcp SDK's `MCPServer`, served by uvicorn) exposes seven tools over stateless streamable HTTP. Agents can search
    hybrid-style, query by metadata, or retrieve specific documents a page at a time. A `/health` endpoint returns indexing status (including the most recent
    worker cycle's RSS / duration) for container orchestration and operator visibility.

@@ -149,7 +149,7 @@ def test_main_classifies_doc_types(tmp_path, monkeypatch, capsys):
     # not the fallback. SELECT * via get_document returns the type column.
     kb = KnowledgeBase(config.data_dir)
     try:
-        doc = kb.get_document("repo-types:journal/260515-entry.md")
+        doc = kb.get_document("repo-types:journal/260515-entry.md", allowed_sources=None)
         assert doc is not None
         assert doc["type"] == "journal", (
             f"worker did not classify doc; got type={doc['type']!r}. "

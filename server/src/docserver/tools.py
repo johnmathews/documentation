@@ -9,9 +9,16 @@ drift apart. A :class:`ToolCaps` sets what differs between them:
   fewer results, short snippets and small document pages;
 - MCP clients get full chunks and pages of up to 100 000 characters.
 
-A caller mistake raises :class:`ToolError`. The MCP server lets it propagate
-(FastMCP turns it into an error result); the chat agent turns it back into
-the plain text the model reads.
+A caller mistake raises :class:`ToolError`. The MCP server re-raises it as
+mcp's own ``ToolError`` (in ``server._run_tool``), which the client gets as an
+error result with this text; the chat agent turns it back into the plain text
+the model reads.
+
+**Scope.** Every tool that reads documents takes ``allowed_sources`` (the request's
+``Scope.allowed_sources``: None for every source) as a required keyword and hands it
+to the knowledge base; the callers pass it in explicitly, so nothing here reads the
+request context. ``get_bookmarks`` takes the whole ``Scope``: bookmarks are the
+owner's, so a public scope gets :class:`NotInPublicScope`.
 """
 
 from __future__ import annotations
@@ -26,8 +33,9 @@ from typing import TYPE_CHECKING, Any
 from docserver.knowledge_base import parent_doc_id
 
 if TYPE_CHECKING:
+    from docserver.access import Scope
     from docserver.bookmarks import BookmarkStore
-    from docserver.knowledge_base import KnowledgeBase, SearchOutcome
+    from docserver.knowledge_base import AllowedSources, KnowledgeBase, SearchOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +72,9 @@ CHAT_CAPS = ToolCaps(
     json_indent=None,
 )
 
-# search_max is the L1 output size: asking for more could never return more.
+# search_max is the most an MCP caller may ask for. run_search also caps it at
+# the knowledge base's rerank candidates (DOCSERVER_RERANK_CANDIDATES, 40 by
+# default): a search never returns more chunks than it reranks.
 MCP_CAPS = ToolCaps(
     caller="mcp",
     search_default=10,
@@ -83,11 +93,34 @@ class ToolError(Exception):
 
 
 class DocumentNotFound(ToolError):
-    """``get_document`` was given an ID that is not in the index."""
+    """``get_document`` was given an ID that is not in the index.
+
+    Also raised for an ID outside the caller's scope, with the same text, so a
+    public caller cannot tell a private document from a missing one.
+    """
 
     def __init__(self, doc_id: str) -> None:
         super().__init__(f"Document '{doc_id}' not found.")
         self.doc_id = doc_id
+
+
+def public_refusal(what: str) -> str:
+    """The one message every refusal in public scope uses, REST and MCP alike.
+
+    *what* names the operation as the subject of the sentence, e.g.
+    ``"Re-indexing"`` or ``"Viewing bookmarks"``.
+    """
+    return (
+        f"{what} is not available in the public demo: the demo is read-only "
+        "and shows only public documentation."
+    )
+
+
+class NotInPublicScope(ToolError):
+    """A tool that writes, or reads the owner's data, called in public scope."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(public_refusal(what))
 
 
 # ---- Search logging ----------------------------------------------------------
@@ -186,6 +219,7 @@ def run_search_docs(
     source: str | None = None,
     exclude_types: list[str] | str | None = None,
     *,
+    allowed_sources: AllowedSources,
     ingestion_running: bool | None = None,
 ) -> str:
     """Hybrid search; one numbered result per block, blank-line separated.
@@ -197,9 +231,12 @@ def run_search_docs(
     t0 = time.monotonic()
     outcome = kb.search_detailed(
         query=query,
-        n_results=_clamp(num_results, caps.search_default, caps.search_max),
+        n_results=_clamp(
+            num_results, caps.search_default, min(caps.search_max, kb.rerank_candidates)
+        ),
         source_filter=source or None,
         exclude_types=_exclude_list(exclude_types),
+        allowed_sources=allowed_sources,
     )
     duration_ms = int((time.monotonic() - t0) * 1000)
     logger.info(
@@ -229,6 +266,7 @@ def run_query_docs(
     kb: KnowledgeBase,
     caps: ToolCaps,
     *,
+    allowed_sources: AllowedSources,
     source: str | None = None,
     file_path_contains: str | None = None,
     title_contains: str | None = None,
@@ -257,6 +295,7 @@ def run_query_docs(
             modified_after=modified_after or None,
             modified_before=modified_before or None,
             order_by=order_by or "indexed",
+            allowed_sources=allowed_sources,
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
@@ -274,15 +313,17 @@ def run_get_document(
     doc_id: str,
     offset: int = 0,
     max_chars: int | None = None,
+    *,
+    allowed_sources: AllowedSources,
 ) -> str:
     """One page of a document's text, with its metadata, as JSON.
 
     A parent whose own row is empty (a PDF) is rebuilt from its chunks. The
     page holds ``content[offset : offset + max_chars]``; ``next_offset`` is
     where the next page starts, or None at the end. Raises
-    :class:`DocumentNotFound` for an unknown ID.
+    :class:`DocumentNotFound` for an unknown ID or one outside *allowed_sources*.
     """
-    doc = kb.get_full_document(doc_id)
+    doc = kb.get_full_document(doc_id, allowed_sources=allowed_sources)
     if doc is None:
         raise DocumentNotFound(doc_id)
     content = str(doc.get("content") or "")
@@ -309,24 +350,35 @@ def run_get_document(
     return _dumps(page, caps)
 
 
-def run_list_sources(kb: KnowledgeBase, caps: ToolCaps) -> str:
-    """Indexed sources with file and chunk counts, as JSON."""
-    summary = kb.get_sources_summary()
+def run_list_sources(kb: KnowledgeBase, caps: ToolCaps, *, allowed_sources: AllowedSources) -> str:
+    """Indexed sources within *allowed_sources*, with file and chunk counts, as JSON."""
+    summary = kb.get_sources_summary(allowed_sources=allowed_sources)
     if not summary:
         return "No sources have been indexed yet."
     return _dumps(summary, caps)
 
 
 def run_get_bookmarks(
-    kb: KnowledgeBase, caps: ToolCaps, bookmarks: BookmarkStore, user_id: str = "default"
+    kb: KnowledgeBase,
+    caps: ToolCaps,
+    bookmarks: BookmarkStore,
+    user_id: str = "default",
+    *,
+    scope: Scope,
 ) -> str:
-    """A user's bookmarks with each document's title, source and path, as JSON."""
+    """A user's bookmarks with each document's title, source and path, as JSON.
+
+    Raises:
+        NotInPublicScope: *scope* is not private. Bookmarks are the owner's.
+    """
+    if not scope.is_private:
+        raise NotInPublicScope("Viewing bookmarks")
     rows = bookmarks.list_all(user_id or "default")
     if not rows:
         return "No bookmarked documents."
     enriched: list[dict[str, str | None]] = []
     for bm in rows:
-        doc = kb.get_document(bm["doc_id"])
+        doc = kb.get_document(bm["doc_id"], allowed_sources=scope.allowed_sources)
         enriched.append(
             {
                 "doc_id": bm["doc_id"],

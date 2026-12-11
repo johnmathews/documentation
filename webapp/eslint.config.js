@@ -1,4 +1,3 @@
-import svelteConfig from './svelte.config.js';
 import { defineConfig } from 'eslint/config';
 import globals from 'globals';
 import js from '@eslint/js';
@@ -23,8 +22,7 @@ export default defineConfig(
 			parserOptions: {
 				projectService: true,
 				extraFileExtensions: ['.svelte'],
-				parser: ts.parser,
-				svelteConfig
+				parser: ts.parser
 			}
 		}
 	},

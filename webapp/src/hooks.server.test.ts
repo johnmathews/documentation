@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { logger } = vi.hoisted(() => ({
 	logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-vi.mock("$env/dynamic/private", () => ({ env: { API_URL: "http://backend.test:8080" } }));
+vi.mock("$app/env/private", () => ({ API_URL: "http://backend.test:8080" }));
 vi.mock("$lib/server/logger", () => ({ logger, newRequestId: () => "req1" }));
 
 import { handle, handleError } from "./hooks.server";

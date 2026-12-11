@@ -19,13 +19,16 @@ cd ../server
 uv sync --group dev
 
 # Start the server
-DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml uv run python -m docserver
+DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml DOCSERVER_ACCESS_MODE=off \
+  uv run python -m docserver
 ```
 
 The backend starts on **port 8080** by default.
 
 - `DOCSERVER_DATA_DIR=./local-data` is required because the default `/data` path only exists inside the Docker container.
 - `DOCSERVER_CONFIG=./config/sources.local.yaml` points to a local sources config. See `../server/README.md` for how to configure sources.
+- `DOCSERVER_ACCESS_MODE=off` gives every request private scope. The server's default, `enforce`, refuses to start
+  without Cloudflare Access settings.
 
 **Fast path for UI work.** By default the backend runs an ingestion cycle on
 startup and again every 30 minutes — it loads the embedding model, git-fetches
@@ -37,7 +40,7 @@ corpus and skip all automatic ingestion:
 
 ```bash
 DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml \
-DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 \
+DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 DOCSERVER_ACCESS_MODE=off \
 uv run python -m docserver
 ```
 
@@ -61,6 +64,13 @@ The frontend starts on **port 5173** and proxies API requests to the backend at 
 
 Open http://localhost:5173 — you should see the UI without "Backend unavailable" errors. If the backend has no sources configured, you'll see "No documentation sources have been indexed yet", which is normal.
 
+### Seeing the public demo locally
+
+The webapp and the server on one machine talk over loopback, which the server always treats as private, so the demo
+banner never shows in the setup above. To see public mode, start the server as in `../server/docs/operations.md` →
+*Trying public scope locally* (placeholder Access settings, `enforce`), and set `API_URL` in `.env` to the machine's
+LAN address, `http://<LAN address>:8080`. Only sources marked `public: true` in `sources.local.yaml` then appear.
+
 ## Configuration
 
 The `.env` file configures the backend URL for local development:
@@ -70,6 +80,10 @@ API_URL=http://localhost:8080
 ```
 
 In Docker/production, this is overridden by the `environment` key in `server/docker-compose.yml` (`API_URL=http://docserver:8080`). Do not change the port in `.env` — the backend defaults to 8080.
+
+`DOCS_PROXY_SECRET` is optional locally. Set it to the server's `DOCSERVER_PROXY_SECRET` only to test the public
+chat limits per visitor. Every variable the server code reads must be declared in `src/env.ts`
+(`docs/architecture.md` → *Environment Variables*).
 
 ## Key commands
 
@@ -109,8 +123,10 @@ src/
     links.ts              # Relative-link rewriter; sanitises marked output before return
     sanitise.ts           # sanitiseHtml() — DOMPurify wrapper for both {@html} surfaces
     server/
-      api.ts              # Server-side proxy utilities (proxyGet/proxyPost/proxyDelete/proxyGetRaw)
-      api.test.ts         # Proxy helpers: URLs, timeouts, 502s, logging, header passthrough
+      api.ts              # Proxy helpers (proxyGet/proxyPost/proxyDelete/proxyGetRaw), upstreamHeaders, encodePathParam
+      api.test.ts         # Proxy helpers: URLs, timeouts, 502s, logging, identity headers, path guard
+      session.ts          # loadScope: GET /api/session, fails closed to "public"
+      session.test.ts
     components/
       Sidebar.svelte      # Source-rooted folder tree navigation (uses TreeNode)
       TreeNode.svelte     # Recursive collapsible folder/leaf renderer
@@ -120,8 +136,13 @@ src/
       ChatPanel.svelte    # Conversation area used by the /chat page (.messages is aria-live)
       Breadcrumbs.svelte  # Breadcrumb navigation (clickable folder segments; supports a generic `crumbs` prop)
       BookmarkButton.svelte  # Bookmark toggle (inline in the doc-meta bar)
+      PublicDemoBanner.svelte  # GOV.UK notification banner shown in public scope
+      NotInPublicDemo.svelte   # Stand-in for /bookmarks and /status in public scope
   routes/
-    +layout.svelte        # Main layout (header, sidebar, search drawer; Chat is a nav link to /chat)
+    +layout.server.ts     # Loads the visitor's scope once per page load (data.scope)
+    +layout.svelte        # Main layout (header, sidebar, search drawer, Chat nav link to /chat, demo banner)
+    layout.test.ts        # Public mode: banner shown, write controls hidden
+    public-scope.test.ts  # Public mode across pages
     chat/                 # Standalone /chat page (history list + conversation area)
     source/[name]/[...path]/  # Folder-browse route (concertina subtree, shared with /source/[name])
     +page.svelte          # Home page (project list with metadata + summary bar)

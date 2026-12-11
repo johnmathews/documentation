@@ -7,6 +7,11 @@
 		type ConversationSummary,
 	} from "$lib/api";
 	import { currentDocId, currentPageContext } from "$lib/stores.svelte";
+	import type { PageProps } from "./$types";
+
+	let { data }: PageProps = $props();
+	// The public demo keeps no conversations: no history list, no delete, one conversation at a time.
+	let isPublic = $derived(data?.scope !== "private");
 
 	// Standalone page — not tied to a current doc. Pick up any context that
 	// happens to be set (e.g. user navigated here from a doc), but null is fine.
@@ -33,7 +38,7 @@
 	}
 
 	$effect(() => {
-		refreshHistory();
+		if (!isPublic) refreshHistory();
 	});
 
 	async function openConversation(id: string) {
@@ -70,7 +75,7 @@
 	function onConversationChange(id: string | null) {
 		activeId = id;
 		// A reply may have created a new conversation — keep the list current.
-		refreshHistory();
+		if (!isPublic) refreshHistory();
 	}
 
 	function formatDate(dateStr: string): string {
@@ -96,8 +101,9 @@
 	<title>Chat - Documentation Library</title>
 </svelte:head>
 
-<div class="chat-page" class:show-conversation={mobileView === "conversation"}>
-	<aside class="history" aria-label="Conversation history">
+<div class="chat-page" class:show-conversation={isPublic || mobileView === "conversation"}>
+	{#if !isPublic}
+	<aside id="conversation-history" class="history" aria-label="Conversation history">
 		<div class="history-head">
 			<h1>Conversations</h1>
 			<button type="button" class="new-btn" onclick={newConversation} title="New conversation">
@@ -135,14 +141,28 @@
 			{/if}
 		</div>
 	</aside>
+	{/if}
 
 	<section class="conversation" aria-label="Conversation">
-		<button type="button" class="back-btn" onclick={() => (mobileView = "list")}>
-			<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-				<polyline points="15 18 9 12 15 6" />
-			</svg>
-			Conversations
-		</button>
+		{#if !isPublic}
+			<button type="button" class="back-btn" onclick={() => (mobileView = "list")}>
+				<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+					<polyline points="15 18 9 12 15 6" />
+				</svg>
+				Conversations
+			</button>
+		{:else}
+			<!-- No history column in the demo, so the page heading and "New" sit above the conversation. -->
+			<div class="history-head">
+				<h1>Chat</h1>
+				<button type="button" class="new-btn" onclick={newConversation} title="New conversation">
+					<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+						<line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
+					</svg>
+					New
+				</button>
+			</div>
+		{/if}
 		<ChatPanel bind:this={chat} {docId} {pageContext} {onConversationChange} />
 	</section>
 </div>

@@ -470,3 +470,76 @@ class TestThreadSafety:
         errors = _run_in_threads(4, lambda: fn(["hello"]))
         assert errors == []
         assert gate.max_inside == 1
+
+
+# ---------------------------------------------------------------------------
+# Query padding (issue 23): a query pads to query_pad_tokens, chunks to 384.
+# ---------------------------------------------------------------------------
+
+# Real search queries, short and long, from the production logs and the local set
+# the latency harness used.
+_QUERIES = [
+    "docker",
+    "how does the docserver ingest a git repository",
+    "Prometheus alert rules for disk usage on the TrueNAS pool",
+    "what ports are used on the infra VM and which services listen on them",
+    "strava",
+    "cloudflare access service token for the MCP server, and how NanoClaw sends it "
+    "through OneCLI when it calls the docs server from the home LAN",
+]
+
+
+class TestQueryPadding:
+    def test_pad_128_matches_pad_384(self, ef: OnnxEmbeddingFunction) -> None:
+        """With the int8 model, padding a query to 128 gives the 384-token vector."""
+        pad_128 = OnnxEmbeddingFunction(model_dir=ef._model_dir, query_pad_tokens=128)
+        pad_384 = OnnxEmbeddingFunction(model_dir=ef._model_dir, query_pad_tokens=384)
+        for query in _QUERIES:
+            a = np.asarray(pad_128.embed_query(query)[0])
+            b = np.asarray(pad_384.embed_query(query)[0])
+            assert np.max(np.abs(a - b)) < 1e-4, query
+
+    def test_pad_384_query_is_the_chunk_path(self, ef: OnnxEmbeddingFunction) -> None:
+        """384 is the old behaviour: the query embeds exactly as a chunk does."""
+        pad_384 = OnnxEmbeddingFunction(model_dir=ef._model_dir, query_pad_tokens=384)
+        for query in _QUERIES[:3]:
+            np.testing.assert_array_equal(pad_384.embed_query(query)[0], ef([query])[0])
+
+    def test_query_pads_to_the_setting_and_chunks_to_384(self, ef: OnnxEmbeddingFunction) -> None:
+        fn = OnnxEmbeddingFunction(model_dir=ef._model_dir, query_pad_tokens=128)
+        fn._load()
+        assert len(fn._query_tokenizer.encode("docker").ids) == 128
+        assert len(fn._tokenizer.encode("docker").ids) == 384
+
+    def test_long_query_keeps_its_length(self, ef: OnnxEmbeddingFunction) -> None:
+        fn = OnnxEmbeddingFunction(model_dir=ef._model_dir, query_pad_tokens=128)
+        fn._load()
+        # Truncated at 384 like a chunk; between 128 and 384 a query keeps its length.
+        assert len(fn._query_tokenizer.encode("docker networking " * 200).ids) == 384
+        assert len(fn._query_tokenizer.encode("docker networking " * 100).ids) == 302
+
+    def test_embed_query_shape(self, ef: OnnxEmbeddingFunction) -> None:
+        result = ef.embed_query("docker compose")
+        assert len(result) == 1
+        assert len(result[0]) == 768
+        assert abs(float(np.linalg.norm(result[0])) - 1.0) < 1e-5
+
+    def test_unload_drops_the_query_tokenizer(self, ef: OnnxEmbeddingFunction) -> None:
+        ef.embed_query("trigger load")
+        assert "_query_tokenizer" in ef.__dict__
+        ef.unload()
+        assert "_query_tokenizer" not in ef.__dict__
+
+    def test_ort_threads_set_on_the_session(self, tmp_path: Path) -> None:
+        fn, fake_ort = _fake_embedding_fn(tmp_path, _Concurrency(hold_s=0.0))
+        built: list[object] = []
+        real_build = fake_ort.InferenceSession
+
+        def build(*args: object, **kwargs: object) -> object:
+            built.append(kwargs["sess_options"])
+            return real_build(*args, **kwargs)
+
+        fake_ort.InferenceSession = build  # type: ignore[method-assign]
+        fn._ort_threads = 2
+        _ = fn._session
+        assert built[0].intra_op_num_threads == 2

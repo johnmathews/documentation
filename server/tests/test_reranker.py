@@ -192,7 +192,7 @@ class TestThreadSafety:
         built: list[object] = []
 
         class SlowCrossEncoder:
-            def __init__(self) -> None:
+            def __init__(self, **_settings: object) -> None:
                 time.sleep(0.1)
                 built.append(self)
 
@@ -203,3 +203,137 @@ class TestThreadSafety:
         assert errors == []
         assert len(built) == 1
         assert all(r is built[0] for r in seen)
+
+
+# ---------------------------------------------------------------------------
+# Length-sorted batches (issue 23): fewer pad tokens, scores in candidate order.
+# ---------------------------------------------------------------------------
+
+
+class _LengthTokenizer:
+    """One token per word plus three specials; ``type_ids`` mark the passage side."""
+
+    @classmethod
+    def from_file(cls, _path: str) -> _LengthTokenizer:
+        return cls()
+
+    def enable_truncation(self, **_kwargs: object) -> None:
+        pass
+
+    def encode_batch(self, pairs: list[tuple[str, str]]) -> list[SimpleNamespace]:
+        out = []
+        for _query, passage in pairs:
+            n = len(passage.split()) + 3
+            out.append(SimpleNamespace(ids=[7] * n, attention_mask=[1] * n, type_ids=[1] * n))
+        return out
+
+
+class _LengthSession:
+    """Scores each row with its unpadded length and records each batch's shape."""
+
+    def __init__(self) -> None:
+        self.shapes: list[tuple[int, int]] = []
+        self.pad_tokens = 0
+
+    def get_inputs(self) -> list[SimpleNamespace]:
+        return [SimpleNamespace(name="input_ids"), SimpleNamespace(name="attention_mask")]
+
+    def run(self, _outputs: None, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+        mask = feed["attention_mask"]
+        self.shapes.append(mask.shape)
+        self.pad_tokens += int((mask == 0).sum())
+        return [mask.sum(axis=1, keepdims=True).astype(np.float32)]
+
+
+def _length_reranker(tmp_path: Path) -> tuple[OnnxCrossEncoder, _LengthSession]:
+    model = OnnxCrossEncoder(model_dir=tmp_path)
+    model._Tokenizer = _LengthTokenizer
+    session = _LengthSession()
+    model.__dict__["_session"] = session
+    return model, session
+
+
+# Word counts out of order, more than one batch of 8.
+_WORD_COUNTS = [40, 3, 25, 1, 60, 7, 7, 33, 2, 18, 50, 5]
+
+
+class TestSortedBatches:
+    def test_scores_come_back_in_candidate_order(self, tmp_path: Path) -> None:
+        model, _ = _length_reranker(tmp_path)
+        passages = [" ".join(["w"] * n) for n in _WORD_COUNTS]
+        scores = model._score_pairs("q", passages)
+        assert scores.tolist() == [float(n + 3) for n in _WORD_COUNTS]
+
+    def test_rerank_keeps_each_score_with_its_candidate(self, tmp_path: Path) -> None:
+        model, _ = _length_reranker(tmp_path)
+        candidates = [_candidate(f"d{n}", " ".join(["w"] * n)) for n in _WORD_COUNTS]
+        ranked = model._rerank("q", candidates, top_k=len(candidates))
+        assert [(c["doc_id"], c["score"]) for c in ranked] == [
+            (f"d{n}", float(n + 3)) for n in sorted(_WORD_COUNTS, reverse=True)
+        ]
+
+    def test_batches_are_padded_to_their_own_longest_pair(self, tmp_path: Path) -> None:
+        model, session = _length_reranker(tmp_path)
+        model._score_pairs("q", [" ".join(["w"] * n) for n in _WORD_COUNTS])
+        lengths = sorted(n + 3 for n in _WORD_COUNTS)
+        assert session.shapes == [(8, lengths[7]), (4, lengths[-1])]
+        sorted_pad = sum(lengths[7] - n for n in lengths[:8]) + sum(
+            lengths[-1] - n for n in lengths[8:]
+        )
+        assert session.pad_tokens == sorted_pad
+        # Batches in candidate order would pad each pair to 63 and 53 tokens.
+        unsorted = [n + 3 for n in _WORD_COUNTS]
+        unsorted_pad = sum(max(unsorted[:8]) - n for n in unsorted[:8]) + sum(
+            max(unsorted[8:]) - n for n in unsorted[8:]
+        )
+        assert sorted_pad < unsorted_pad
+
+    def test_pairs_are_cut_to_max_tokens(self, reranker_model: OnnxCrossEncoder) -> None:
+        model = OnnxCrossEncoder(model_dir=reranker_model._model_dir, max_tokens=256)
+        long_passage = "docker networking " * 400
+        encoded = model._tokenizer.encode_batch([("docker compose network", long_passage)])
+        assert len(encoded[0].ids) == 256
+        assert OnnxCrossEncoder(model_dir=reranker_model._model_dir).max_tokens == 256
+
+    def test_ort_threads_set_on_the_session(self, tmp_path: Path) -> None:
+        model, fake_ort = _fake_reranker(tmp_path, _Concurrency(hold_s=0.0))
+        built: list[object] = []
+        real_build = fake_ort.InferenceSession
+
+        def build(*args: object, **kwargs: object) -> object:
+            built.append(kwargs["sess_options"])
+            return real_build(*args, **kwargs)
+
+        fake_ort.InferenceSession = build  # type: ignore[method-assign]
+        model.ort_threads = 3
+        _ = model._session
+        assert built[0].intra_op_num_threads == 3
+
+    def test_default_threads_leave_ort_alone(self, tmp_path: Path) -> None:
+        model, fake_ort = _fake_reranker(tmp_path, _Concurrency(hold_s=0.0))
+        built: list[object] = []
+        real_build = fake_ort.InferenceSession
+
+        def build(*args: object, **kwargs: object) -> object:
+            built.append(kwargs["sess_options"])
+            return real_build(*args, **kwargs)
+
+        fake_ort.InferenceSession = build  # type: ignore[method-assign]
+        _ = model._session
+        assert not hasattr(built[0], "intra_op_num_threads")
+
+
+class TestConfigureReranker:
+    def test_other_settings_rebuild_the_singleton(self, monkeypatch) -> None:
+        import docserver.reranker as reranker_module
+
+        monkeypatch.setattr(reranker_module, "_reranker", None)
+        monkeypatch.setattr(reranker_module, "_settings", (256, None))
+        first = reranker_module.get_reranker()
+        reranker_module.configure_reranker(max_tokens=256, ort_threads=None)
+        assert reranker_module.get_reranker() is first
+
+        reranker_module.configure_reranker(max_tokens=384, ort_threads=2)
+        second = reranker_module.get_reranker()
+        assert second is not first
+        assert (second.max_tokens, second.ort_threads) == (384, 2)

@@ -204,6 +204,56 @@ def test_owner_sees_the_private_source(client: TestClient) -> None:
 
 
 # ---------------------------------------------------------------------------
+# /health caches its per-source summary until an ingestion cycle finishes (issue 23)
+# ---------------------------------------------------------------------------
+
+
+def test_health_twice_runs_the_summary_query_once(client: TestClient) -> None:
+    server_module._invalidate_sources_summary_cache()
+    kb = server_module._get_kb()
+    with patch.object(kb, "get_sources_summary", wraps=kb.get_sources_summary) as summary:
+        first = client.get("/health", headers=OWNER).json()
+        second = client.get("/health", headers=OWNER).json()
+    assert summary.call_count == 1
+    assert first["sources"] == second["sources"]
+    assert {s["source"] for s in first["sources"]} == {PUBLIC_SOURCE, PRIVATE_SOURCE}
+
+
+def test_a_finished_cycle_drops_the_cached_summary(client: TestClient) -> None:
+    server_module._invalidate_sources_summary_cache()
+    kb = server_module._get_kb()
+    on_cycle_success = server_module._get_supervisor()._on_cycle_success
+    assert on_cycle_success is not None
+    with patch.object(kb, "get_sources_summary", wraps=kb.get_sources_summary) as summary:
+        client.get("/health", headers=OWNER)
+        on_cycle_success()
+        client.get("/health", headers=OWNER)
+        client.get("/health", headers=OWNER)
+    assert summary.call_count == 2
+
+
+def test_public_health_after_a_cached_private_one_shows_only_public(
+    client: TestClient,
+) -> None:
+    """The cache holds every source; a public /health must filter it to its own.
+
+    The private source has a failed check (``warning``), so a public status built
+    from the unfiltered summary would read ``degraded``.
+    """
+    server_module._invalidate_sources_summary_cache()
+    kb = server_module._get_kb()
+    with patch.object(kb, "get_sources_summary", wraps=kb.get_sources_summary) as summary:
+        private = client.get("/health", headers=OWNER).json()
+        public = client.get("/health")
+    assert summary.call_count == 1, "the public /health must be served from the cache"
+    assert {s["source"] for s in private["sources"]} == {PUBLIC_SOURCE, PRIVATE_SOURCE}
+    assert private["status"] == "degraded"
+    assert public.status_code == 200
+    assert public.json()["status"] == "healthy"
+    assert_response_clean(public, "public /health after a cached private one")
+
+
+# ---------------------------------------------------------------------------
 # REST: every route in the route table, anonymously
 # ---------------------------------------------------------------------------
 
@@ -703,8 +753,7 @@ def test_public_results_survive_higher_ranked_private_chunks(
 ) -> None:
     # Small candidate lists, so six strong private chunks fill each leg on their own.
     monkeypatch.setattr(kb_module, "_RRF_CANDIDATE_K", 3)
-    monkeypatch.setattr(kb_module, "_L1_OUTPUT_SIZE", 3)
-    kb = KnowledgeBase(str(tmp_path / "data"))
+    kb = KnowledgeBase(str(tmp_path / "data"), rerank_candidates=3)
     try:
         for n in range(6):
             _seed(

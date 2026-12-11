@@ -1943,7 +1943,7 @@ def test_search_detailed_reports_degraded_stages(kb):
     assert outcome.timings.dense_n == 0
     assert outcome.results, "the BM25 leg still answers"
 
-    with patch.object(type(kb._embedding_fn), "__call__", side_effect=RuntimeError("onnx")):
+    with patch.object(type(kb._embedding_fn), "embed_query", side_effect=RuntimeError("onnx")):
         outcome = kb.search_detailed("prometheus", n_results=5, allowed_sources=None)
     assert "embed" in outcome.degraded
 
@@ -2403,3 +2403,101 @@ def test_sync_chroma_types_batches(kb, monkeypatch):
         assert kb._sync_chroma_types(updates) is True
     assert max(sizes) <= 2
     assert {_chroma_type(kb, i) for i in updates} == {"journal"}
+
+
+# ---------------------------------------------------------------------------
+# Search speed settings and the /health summary index (issue 23)
+# ---------------------------------------------------------------------------
+
+
+def _seed_chunks(kb, n: int) -> None:
+    for i in range(n):
+        kb.upsert_document(
+            f"src:doc{i}.md", "", {"source": "src", "file_path": f"doc{i}.md", "is_chunk": False}
+        )
+        kb.upsert_document(
+            f"src:doc{i}.md#chunk0",
+            f"lighthouse keeper rota number {i} for the harbour",
+            {"source": "src", "file_path": f"doc{i}.md", "chunk_index": 0, "is_chunk": True},
+        )
+
+
+def test_rerank_candidates_caps_the_l1_list(tmp_path):
+    kb = KnowledgeBase(str(tmp_path / "data"), rerank_candidates=3)
+    try:
+        _seed_chunks(kb, 6)
+        assert kb.rerank_candidates == 3
+        outcome = kb.search_detailed("lighthouse keeper rota", n_results=10, allowed_sources=None)
+        assert outcome.timings.l1_n == 3
+        assert len(outcome.results) == 3
+        parents = kb.search_documents_detailed(
+            "lighthouse keeper rota", n_results=10, allowed_sources=None
+        )
+        assert len(parents.results) == 3
+    finally:
+        kb.close()
+
+
+def test_rerank_candidates_default_is_40(kb):
+    assert kb.rerank_candidates == 40
+
+
+def test_rerank_candidates_must_be_positive(tmp_path):
+    with pytest.raises(ValueError, match="rerank_candidates"):
+        KnowledgeBase(str(tmp_path / "data"), rerank_candidates=0)
+
+
+def test_query_settings_reach_the_embedding_function(tmp_path):
+    kb = KnowledgeBase(str(tmp_path / "data"), query_pad_tokens=96, ort_threads=2)
+    try:
+        assert kb._embedding_fn._query_pad_tokens == 96
+        assert kb._embedding_fn._ort_threads == 2
+    finally:
+        kb.close()
+
+
+def test_dense_leg_embeds_the_query_with_query_padding(kb):
+    _seed_chunks(kb, 2)
+    with (
+        patch.object(
+            type(kb._embedding_fn), "embed_query", wraps=kb._embedding_fn.embed_query
+        ) as embed_query,
+        patch.object(type(kb._embedding_fn), "__call__") as chunk_path,
+    ):
+        kb.search_detailed("lighthouse", n_results=2, allowed_sources=None)
+    embed_query.assert_called_once()
+    chunk_path.assert_not_called()
+
+
+def _summary_plan(kb) -> str:
+    with kb._connect() as conn:
+        rows = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT source, "
+            "SUM(CASE WHEN is_chunk = FALSE OR chunk_index IS NULL THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN is_chunk = TRUE THEN 1 ELSE 0 END), MAX(indexed_at) "
+            "FROM documents WHERE 1 = 1 GROUP BY source ORDER BY source"
+        ).fetchall()
+    return " | ".join(str(row["detail"]) for row in rows)
+
+
+def test_sources_summary_reads_the_covering_index(kb):
+    with kb._connect() as conn:
+        columns = [
+            row["name"] for row in conn.execute("PRAGMA index_info(idx_documents_source_summary)")
+        ]
+    assert columns == ["source", "is_chunk", "chunk_index", "indexed_at"]
+    assert "COVERING INDEX idx_documents_source_summary" in _summary_plan(kb)
+
+
+def test_covering_index_is_added_to_an_existing_database(tmp_path):
+    import sqlite3
+
+    data_dir = tmp_path / "data"
+    KnowledgeBase(str(data_dir)).close()
+    with closing(sqlite3.connect(str(data_dir / "documents.db"))) as conn, conn:
+        conn.execute("DROP INDEX idx_documents_source_summary")
+    kb = KnowledgeBase(str(data_dir))
+    try:
+        assert "COVERING INDEX idx_documents_source_summary" in _summary_plan(kb)
+    finally:
+        kb.close()

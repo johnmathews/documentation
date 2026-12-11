@@ -72,7 +72,9 @@ CHAT_CAPS = ToolCaps(
     json_indent=None,
 )
 
-# search_max is the L1 output size: asking for more could never return more.
+# search_max is the most an MCP caller may ask for. run_search also caps it at
+# the knowledge base's rerank candidates (DOCSERVER_RERANK_CANDIDATES, 40 by
+# default): a search never returns more chunks than it reranks.
 MCP_CAPS = ToolCaps(
     caller="mcp",
     search_default=10,
@@ -229,7 +231,9 @@ def run_search_docs(
     t0 = time.monotonic()
     outcome = kb.search_detailed(
         query=query,
-        n_results=_clamp(num_results, caps.search_default, caps.search_max),
+        n_results=_clamp(
+            num_results, caps.search_default, min(caps.search_max, kb.rerank_candidates)
+        ),
         source_filter=source or None,
         exclude_types=_exclude_list(exclude_types),
         allowed_sources=allowed_sources,

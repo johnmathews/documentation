@@ -3,8 +3,9 @@
 Search is a two-stage hybrid pipeline:
 
 * **L1**: SQLite FTS5 BM25 over chunk content/title and ChromaDB cosine over chunk
-  embeddings, fused with Reciprocal Rank Fusion (k=60). Top ``_L1_OUTPUT_SIZE``
-  chunks pass to L2.
+  embeddings, fused with Reciprocal Rank Fusion (k=60). The top
+  ``rerank_candidates`` chunks (default 40, ``DOCSERVER_RERANK_CANDIDATES``) pass
+  to L2.
 * **L2**: cross-encoder rerank (see :mod:`docserver.reranker`).
 
 ``search_detailed`` and ``search_documents_detailed`` also return a
@@ -41,7 +42,12 @@ from typing import TYPE_CHECKING, ClassVar, TypedDict, cast
 
 import chromadb
 
-from docserver.config import DocTypesConfig, classify_doc_type
+from docserver.config import (
+    DEFAULT_QUERY_PAD_TOKENS,
+    DEFAULT_RERANK_CANDIDATES,
+    DocTypesConfig,
+    classify_doc_type,
+)
 from docserver.embedding import OnnxEmbeddingFunction
 from docserver.reranker import rerank_detailed, reranker_is_loaded
 
@@ -171,6 +177,12 @@ CREATE TABLE IF NOT EXISTS documents (
 CREATE INDEX IF NOT EXISTS idx_documents_source ON documents (source);
 CREATE INDEX IF NOT EXISTS idx_documents_file_path ON documents (file_path);
 CREATE INDEX IF NOT EXISTS idx_documents_is_chunk ON documents (is_chunk);
+-- Covers get_sources_summary (GROUP BY source over is_chunk, chunk_index,
+-- indexed_at), so /health reads the index alone instead of every row, whose
+-- content spills onto overflow pages. All four columns are in the original
+-- table, so it is safe here; on an existing database it is built on first boot.
+CREATE INDEX IF NOT EXISTS idx_documents_source_summary
+    ON documents (source, is_chunk, chunk_index, indexed_at);
 -- idx_documents_type lives in _MIGRATIONS so it runs AFTER the ALTER TABLE
 -- that adds the column. Putting it here would fail on the first restart
 -- against an existing DB: the index references `type`, but the table created
@@ -219,12 +231,12 @@ _MIGRATIONS = [
 _CHROMA_COLLECTION = "documents"
 
 # Hybrid search tuning. _RRF_CANDIDATE_K = top-K from each L1 leg before fusion.
-# _L1_OUTPUT_SIZE = candidates handed to L2 rerank. _RRF_K = standard RRF
+# The candidates handed to L2 rerank are KnowledgeBase.rerank_candidates
+# (DOCSERVER_RERANK_CANDIDATES). _RRF_K = standard RRF
 # damping (Cormack et al. 2009). _BM25_TITLE_WEIGHT > _BM25_CONTENT_WEIGHT lets
 # title-only matches outrank weak content matches without crowding out strong
 # content matches.
 _RRF_CANDIDATE_K = 100
-_L1_OUTPUT_SIZE = 50
 _RRF_K = 60
 _BM25_TITLE_WEIGHT = 2.0
 _BM25_CONTENT_WEIGHT = 1.0
@@ -413,8 +425,16 @@ class KnowledgeBase:
         *,
         chroma_host: str | None = None,
         chroma_port: int = 8000,
+        rerank_candidates: int = DEFAULT_RERANK_CANDIDATES,
+        query_pad_tokens: int = DEFAULT_QUERY_PAD_TOKENS,
+        ort_threads: int | None = None,
     ) -> None:
         """Initialise the knowledge base.
+
+        *rerank_candidates* is how many fused L1 chunks the cross-encoder
+        reranks; *query_pad_tokens* and *ort_threads* go to the embedding
+        function (see :mod:`docserver.embedding`). The ingestion worker keeps
+        the defaults: it embeds chunks, which always pad to 384 tokens.
 
         SQLite always lives at ``{data_dir}/documents.db``. ChromaDB has two
         backends:
@@ -432,6 +452,9 @@ class KnowledgeBase:
             extra={"event": "kb_init"},
         )
         os.makedirs(data_dir, exist_ok=True)
+        if rerank_candidates < 1:
+            raise ValueError(f"rerank_candidates must be 1 or more, got {rerank_candidates}")
+        self._rerank_candidates = rerank_candidates
 
         self._db_path = os.path.join(data_dir, "documents.db")
         self._init_sqlite()
@@ -447,7 +470,9 @@ class KnowledgeBase:
         }
         logger.info("SQLite initialized at %s", self._db_path, extra={"event": "kb_init"})
 
-        self._embedding_fn = OnnxEmbeddingFunction()
+        self._embedding_fn = OnnxEmbeddingFunction(
+            query_pad_tokens=query_pad_tokens, ort_threads=ort_threads
+        )
         if chroma_host:
             self._chroma_client = chromadb.HttpClient(
                 host=chroma_host,
@@ -482,6 +507,15 @@ class KnowledgeBase:
             _CHROMA_COLLECTION,
             extra={"event": "kb_init"},
         )
+
+    @property
+    def rerank_candidates(self) -> int:
+        """Fused L1 chunks the cross-encoder reranks per search.
+
+        No search returns more chunks than this, nor more parents, so callers
+        cap what they ask for at it.
+        """
+        return self._rerank_candidates
 
     def unload_embedding_model(self) -> bool:
         """Unload the embedding model to reclaim memory.
@@ -889,7 +923,7 @@ class KnowledgeBase:
         timings.embed_cold = not self._embedding_fn.is_loaded
         started = time.perf_counter()
         try:
-            query_embeddings = self._embedding_fn([query])
+            query_embeddings = self._embedding_fn.embed_query(query)
         except Exception as exc:
             timings.embed_ms = _ms_since(started)
             logger.exception(
@@ -1074,7 +1108,7 @@ class KnowledgeBase:
         *,
         allowed_sources: AllowedSources,
     ) -> list[SearchResult]:
-        """L1: both legs, fused with RRF; the top ``_L1_OUTPUT_SIZE`` chunks.
+        """L1: both legs, fused with RRF; the top :attr:`rerank_candidates` chunks.
 
         ``exclude_types`` and ``allowed_sources`` are applied inside both legs,
         so the dense and BM25 candidate sets are filtered the same way before
@@ -1114,7 +1148,7 @@ class KnowledgeBase:
         by_id.update({r["doc_id"]: r for r in dense})
 
         l1_top: list[SearchResult] = []
-        for doc_id, rrf_score in self._rrf_fuse([dense, bm25])[:_L1_OUTPUT_SIZE]:
+        for doc_id, rrf_score in self._rrf_fuse([dense, bm25])[: self._rerank_candidates]:
             base = by_id.get(doc_id)
             if base is None:
                 continue
@@ -1625,7 +1659,7 @@ class KnowledgeBase:
         """Hybrid parent-doc search: BM25 + dense + RRF + rerank, deduplicated to parents.
 
         L1 fuses dense and BM25 candidates with RRF; L2 reranks all
-        ``_L1_OUTPUT_SIZE`` of them, so the cross-encoder sees every chunk
+        :attr:`rerank_candidates` of them, so the cross-encoder sees every chunk
         rather than the first per parent. Chunks are then deduped to their
         parent docs (best-scoring chunk wins) and the top ``n_results``
         parents are returned. ``score`` is the rerank logit (higher = better).

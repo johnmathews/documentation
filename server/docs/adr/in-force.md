@@ -40,8 +40,23 @@
 ## 4. Search
 
 - Search is two stages. L1: SQLite FTS5 BM25 (title weighted 2×) and ChromaDB cosine each return 100 chunks, fused
-  with RRF (k=60) into 50. L2: the `ms-marco-MiniLM-L6-v2` cross-encoder reranks them, and results are deduplicated to
-  the best chunk per parent. (0004)
+  with RRF (k=60) into 40 (`DOCSERVER_RERANK_CANDIDATES`; 50 before 2026-12-11). L2: the `ms-marco-MiniLM-L6-v2`
+  cross-encoder reranks them, and results are deduplicated to the best chunk per parent. (0004)
+- Rerank is the cost of search, not 80–150 ms as 0004 first said: 6.1 s of a 6.9 s production p50 before 2026-12-11.
+  Pairs are cut to 256 tokens and batched by length, and the query pads to 128 tokens; every setting restores the old
+  value by env var. (0004, note of 2026-12-11)
 - `score` is the rerank logit: higher is better. A failed rerank returns the L1 order instead of an error. (0004)
 
 - **In force:** 0004
+
+## 5. Access
+
+- The server decides each request's scope in `AccessMiddleware`, for REST and `/mcp` alike. A verified Cloudflare
+  Access JWT, a bearer token listed in `DOCSERVER_SERVICE_TOKENS` or a loopback peer gets private scope. Anything
+  else gets public scope. (0005)
+- `DOCSERVER_ACCESS_MODE` is `off`, `log` or `enforce` (default). `log` and `enforce` refuse to start without a team
+  domain and an AUD. Rollback is `log`. (0005)
+- Public scope sees only sources marked `public: true`, filtered inside both search legs, and cannot write or read
+  the owner's data. Public chat stores nothing and is rate-limited. Login decides scope, the hostname does not. (0005)
+
+- **In force:** 0005

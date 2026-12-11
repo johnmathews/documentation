@@ -59,7 +59,7 @@ Returns the best chunk per parent document.
 | Parameter       | Type  | Default | Description                                                                    |
 | --------------- | ----- | ------- | ------------------------------------------------------------------------------ |
 | `query`         | `str` | --      | Natural language search query (required).                                      |
-| `num_results`   | `int` | `10`    | Maximum number of results, clamped to 1--50.                                   |
+| `num_results`   | `int` | `10`    | Maximum number of results, clamped to 1--50 and to `DOCSERVER_RERANK_CANDIDATES` (default 40). |
 | `source`        | `str` | `""`    | Optional source name to restrict results to one repo.                          |
 | `exclude_types` | `str` | `""`    | Comma-separated doc types to leave out, e.g. `journal,not-docs`. Known types: `documentation`, `journal`, `prompt`, `not-docs`. |
 
@@ -221,6 +221,12 @@ loopback, which is fine because local dev runs with `DOCSERVER_ACCESS_MODE=off`.
 
 `GET /api/session` returns `{"scope": "private"}` or `{"scope": "public"}` for the caller.
 
+Public scope is the public demo. It sees only the sources marked `public: true` in `sources.yaml`, and a private
+source or doc ID gets the same 404 as a missing one. It cannot rescan, reindex, or read or write bookmarks and stored
+conversations (403, or an error result over MCP). Its chat stores nothing and is rate-limited. The details, the
+rollout order and the rollback (`DOCSERVER_ACCESS_MODE=log`) are in `docs/operations.md` → *Access*, and the reasons
+in [ADR 0005](docs/adr/0005-access-model-and-public-scope.md).
+
 ## Quick Start
 
 Run these from `server/` in [`johnmathews/documentation`](https://github.com/johnmathews/documentation).
@@ -292,6 +298,9 @@ Add to your MCP client configuration (e.g., `.mcp.json`):
 }
 ```
 
+This is the local compose stack, which runs with `DOCSERVER_ACCESS_MODE=off`, so the client sees every source. Against
+a server in `enforce`, a client needs a credential (`docs/operations.md` → *Access*) or it gets public scope.
+
 ### Updating to a new release
 
 CI overwrites each image's `latest` tag on every push to `main` that changes that part's code, and adds a `sha-*`
@@ -304,8 +313,9 @@ docker compose up -d             # recreates containers using the new images
 
 The persistent volumes (`docserver-data`, `chroma-data`) are preserved across this — no re-ingestion is needed unless
 the sidecar's storage format has changed in a major Chroma upgrade. Roll back with `docker compose pull --policy never`
-plus an explicit older tag if a release is broken. Production on the infra VM is deployed by hand: see
-`docs/operations.md` → *Production deploy*.
+plus an explicit older tag if a release is broken. Production on the infra VM deploys each green build through
+What's Up Docker once home-server PR #601 is live, and by hand until then: see `docs/operations.md` → *Production
+deploy*.
 
 ### Persistent volumes
 
@@ -353,6 +363,10 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_CHROMA_PORT`           | `8000`                 | Port the Chroma sidecar listens on.                                                                |
 | `DOCSERVER_INGEST_NICE`           | `10` (set by supervisor) | Nice offset applied to each ingestion worker subprocess. Lower priority than the docserver process. |
 | `DOCSERVER_EMBEDDING_BATCH_SIZE`  | `8`                    | Chunks per ONNX inference call. Per-call activation memory scales with this — larger batches peak higher. Raise to 16/32 on hosts with more headroom. |
+| `DOCSERVER_RERANK_CANDIDATES`     | `40`                   | Chunks the cross-encoder reranks per search (the top of the RRF list). Fewer is faster but drops good matches that L1 ranked low; it also caps `search_docs` `num_results` and `/api/search` `limit`. `50` restores the pre-2026-12-11 behaviour. YAML `rerank_candidates`. |
+| `DOCSERVER_RERANK_MAX_TOKENS`     | `256`                  | Tokens per (query, chunk) pair the cross-encoder reads; longer chunks are cut. 1 to 512. `512` restores the old behaviour. YAML `rerank_max_tokens`. |
+| `DOCSERVER_QUERY_PAD_TOKENS`      | `128`                  | Length a search query is padded to before it is embedded. 1 to 384. Below 128 the int8 model returns a slightly different vector (ADR 0004); `384` restores the old behaviour. Chunk embedding at ingestion is unchanged (384). YAML `query_pad_tokens`. |
+| `DOCSERVER_ORT_THREADS`           | unset                  | ONNX Runtime intra-op threads for the server's query embedder and reranker. Unset keeps ONNX Runtime's default (one per physical core). The ingestion worker ignores it. YAML `ort_threads`. |
 | `DOCSERVER_INGEST_ON_START`       | `true`                 | Run a cycle at startup. `0` skips it.                                                                |
 | `DOCSERVER_INGEST_TIMEOUT`        | `3600`                 | Total seconds one ingestion worker may run before it is killed. `0` disables.                        |
 | `DOCSERVER_INGEST_STALL_TIMEOUT`  | `300`                  | Seconds a worker may print nothing (outside its git sync) before it is killed. `0` disables.         |
@@ -402,9 +416,10 @@ uv run ruff check src tests && uv run ruff format --check src tests
    embeddings). Only pre-computed vectors cross the wire to Chroma, so the sidecar stays small (~256 MB).
 
 5. **Search.** Two-stage hybrid pipeline. **L1**: SQLite FTS5 BM25 and ChromaDB cosine each return their top-100
-   candidates; results are merged with Reciprocal Rank Fusion (k=60) and the top 50 chunks pass to L2. **L2**: a
-   cross-encoder (`ms-marco-MiniLM-L6-v2`, ONNX int8) reranks the candidates with full query–passage attention,
-   then dedup-to-parent picks the best chunk per parent. Both models are pre-baked into the Docker image so cold
+   candidates; results are merged with Reciprocal Rank Fusion (k=60) and the top 40 chunks
+   (`DOCSERVER_RERANK_CANDIDATES`) pass to L2. **L2**: a cross-encoder (`ms-marco-MiniLM-L6-v2`, ONNX int8) reranks
+   the candidates with full query–passage attention, each pair cut to 256 tokens and batched in order of length,
+   then dedup-to-parent picks the best chunk per parent. The query is padded to 128 tokens before it is embedded. Both models are pre-baked into the Docker image so cold
    start avoids any network download.
 
 6. **Serving.** The MCP server (the mcp SDK's `MCPServer`, served by uvicorn) exposes seven tools over stateless streamable HTTP. Agents can search

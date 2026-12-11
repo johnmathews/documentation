@@ -63,6 +63,7 @@ from docserver.knowledge_base import (
 )
 from docserver.logging_config import setup_logging
 from docserver.public_limits import PublicChatLimiter, SearchBusy, SearchGate
+from docserver.reranker import configure_reranker
 from docserver.tools import CHAT_CAPS, MCP_CAPS
 
 # Scalar type alias matching knowledge_base.Scalar
@@ -713,6 +714,52 @@ def _invalidate_inventory_cache() -> None:
         _inventory_cache.clear()
 
 
+# /health's per-source summary (a GROUP BY over every documents row) only
+# changes when an ingestion cycle writes, so it is computed once and kept until
+# the supervisor reports a finished cycle (issue 23). One entry holds every
+# source, tagged with the knowledge base it came from; a public /health filters
+# it to its scope's sources, the same rows the scoped query returns. The
+# generation counter stops a build that started before an invalidation from
+# storing its stale result.
+_summary_cache_lock = threading.Lock()
+_summary_cache: tuple[KnowledgeBase, list[SourceSummary]] | None = None
+_summary_cache_generation = 0
+
+
+def _cached_sources_summary(
+    kb: KnowledgeBase, allowed_sources: AllowedSources
+) -> list[SourceSummary]:
+    """``kb.get_sources_summary`` for *allowed_sources*, from the cache when it holds *kb*'s."""
+    global _summary_cache
+    with _summary_cache_lock:
+        cached = _summary_cache
+        generation = _summary_cache_generation
+    if cached is not None and cached[0] is kb:
+        summary = cached[1]
+    else:
+        summary = kb.get_sources_summary(allowed_sources=None)
+        with _summary_cache_lock:
+            if generation == _summary_cache_generation:
+                _summary_cache = (kb, summary)
+    if allowed_sources is None:
+        return list(summary)
+    return [s for s in summary if s["source"] in allowed_sources]
+
+
+def _invalidate_sources_summary_cache() -> None:
+    """Drop the cached per-source summary; the next /health recomputes it."""
+    global _summary_cache, _summary_cache_generation
+    with _summary_cache_lock:
+        _summary_cache = None
+        _summary_cache_generation += 1
+
+
+def _on_ingestion_cycle_success() -> None:
+    """The supervisor's hook after a cycle that finished: drop what it may have changed."""
+    _invalidate_inventory_cache()
+    _invalidate_sources_summary_cache()
+
+
 # Single shared Anthropic client. The SDK's underlying httpx client holds a
 # connection pool; creating a new instance per request leaks sockets and
 # grows memory over time. Created lazily on first use inside
@@ -1263,7 +1310,7 @@ def create_mcp(config: Config) -> MCPServer:
         ``branch`` (public repositories; the webapp's "View on GitHub" link).
         No counts, errors, stats, ingestion progress or Chroma error."""
         kb = _get_kb()
-        summary = kb.get_sources_summary(allowed_sources=scope.allowed_sources)
+        summary = _cached_sources_summary(kb, scope.allowed_sources)
         statuses = kb.get_source_statuses()
         labels = [
             _compute_source_status(statuses.get(s["source"]), config.poll_interval_seconds)
@@ -1289,7 +1336,7 @@ def create_mcp(config: Config) -> MCPServer:
             ingester = _get_ingester()
             summary, last_check_times, source_statuses = await asyncio.to_thread(
                 lambda: (
-                    kb.get_sources_summary(allowed_sources=None),
+                    _cached_sources_summary(kb, None),
                     ingester.get_last_check_times(),
                     kb.get_source_statuses(),
                 )
@@ -1534,7 +1581,8 @@ def create_mcp(config: Config) -> MCPServer:
         """Search documents (contract C1).
 
         Query params: ``q`` (required), ``source``, ``limit`` (default 20,
-        clamped to 1..100; a non-integer is a 400), and the types to leave
+        clamped to 1..100 and to the rerank candidates, since no search returns
+        more parents than it reranks chunks; a non-integer is a 400), and the types to leave
         out, as ``exclude_types`` (comma-separated) and/or repeated
         ``exclude_type``. Both forms are merged, trimmed and de-duplicated;
         type names are exact and case-sensitive. Each row is
@@ -1555,7 +1603,7 @@ def create_mcp(config: Config) -> MCPServer:
             source = params.get("source", "") or None
             raw_limit = params.get("limit", "20")
             try:
-                limit = max(1, min(int(raw_limit), 100))
+                limit = max(1, min(int(raw_limit), 100, kb.rerank_candidates))
             except ValueError:
                 return _json({"error": f"'limit' must be an integer, got {raw_limit!r}"}, 400)
             exclude_types = _parse_exclude_types(
@@ -2132,7 +2180,8 @@ def create_mcp(config: Config) -> MCPServer:
         Args:
             query: Natural language search query.
             num_results: Maximum number of results to return (default 10,
-                at most 50).
+                at most 50, and never more than the chunks reranked per
+                search: 40 by default).
             source: Optional source name to filter results to a specific
                 repository. Use list_sources to see available source names.
             exclude_types: Comma-separated document types to exclude (e.g.
@@ -2389,7 +2438,12 @@ def init_app(config: Config | None = None) -> MCPServer:
         config.data_dir,
         chroma_host=config.chroma_host,
         chroma_port=config.chroma_port,
+        rerank_candidates=config.rerank_candidates,
+        query_pad_tokens=config.query_pad_tokens,
+        ort_threads=config.ort_threads,
     )
+    configure_reranker(max_tokens=config.rerank_max_tokens, ort_threads=config.ort_threads)
+    _invalidate_sources_summary_cache()
 
     # Stage 2: load doc-type classifier config and reclassify on startup only
     # when the config's content hash differs from the previous run. The KB
@@ -2407,7 +2461,7 @@ def init_app(config: Config | None = None) -> MCPServer:
     _ingester = Ingester(config, _kb, doc_types_config=doc_types_config)
     _supervisor = IngesterSupervisor(
         config,
-        on_cycle_success=_invalidate_inventory_cache,
+        on_cycle_success=_on_ingestion_cycle_success,
     )
     _conversations = ConversationStore(config.data_dir)
     _bookmarks = BookmarkStore(config.data_dir)

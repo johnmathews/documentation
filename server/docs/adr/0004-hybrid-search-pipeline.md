@@ -98,11 +98,63 @@ Bad / accepted:
 - +23 MB on the Docker image (pre-baked reranker). One-time storage cost.
 - Search latency increases by ~80–150 ms on warm calls (50-pair scoring
   on CPU). Well within the 1 s target the operator stipulated.
+  **Wrong; see the note of 2026-12-11 below.** Rerank measured 6.1 s p50
+  in production.
 - FTS5 backfill on first deploy: a one-shot
   `INSERT INTO chunks_fts SELECT … FROM documents` runs once on init when
   `chunks_fts` is empty. Idempotent and fast for current corpus size.
 - Score field semantics changed. Anything downstream that assumed
   ascending-score ordering would break. The webapp does not.
+
+**Note added 2026-12-11 (issue 23): the measured cost, and the tuning.**
+The 80–150 ms estimate above was never measured. Production on 2026-12-10
+(journal `261210-search-latency-prod.md`): search p50 6853 ms, of which rerank
+6125 ms, query embedding 558 ms, BM25 108 ms and dense 57 ms. The infra VM is
+about 11.7x slower than an M2 Max laptop on rerank and 9.8x on embedding.
+
+Two costs were padding. Rerank batches of 8 were padded to the longest pair in
+candidate order, and every query was padded to 384 tokens. Four changes ship,
+each an env var whose old value restores the old behaviour:
+
+| Setting | Was | Now |
+| --- | --- | --- |
+| Pairs batched by token length, scores put back in candidate order | candidate order | sorted |
+| `DOCSERVER_QUERY_PAD_TOKENS` | 384 | 128 |
+| `DOCSERVER_RERANK_MAX_TOKENS` | 512 | 256 |
+| `DOCSERVER_RERANK_CANDIDATES` (also caps MCP `num_results` and `/api/search` `limit`) | 50 | 40 |
+
+`DOCSERVER_ORT_THREADS` (unset: ONNX Runtime's default) sets both sessions'
+intra-op threads, for the VM if it turns out to run inference on fewer threads
+than it has.
+
+Measured with the run's latency harness (51 queries: 31 real production
+queries and 20 local ones; the server's own L1 and L2 calls; median of two
+repeats per query) on a 10,186-row copy of the local corpus, M2 Max, two
+back-to-back runs of the old code and the new:
+
+| | embed p50 | rerank p50 | total p50 | total p95 |
+| --- | ---: | ---: | ---: | ---: |
+| before (run 1 / run 2) | 61.8 / 62.0 ms | 496.1 / 514.3 ms | 574.4 / 593.8 ms | 784.6 / 780.5 ms |
+| after (run 1 / run 2) | 23.2 / 23.2 ms | 175.2 / 174.5 ms | 211.6 / 208.7 ms | 237.5 / 248.8 ms |
+| after / before | 0.37x | 0.35x / 0.34x | 0.37x / 0.35x | |
+
+Projected production p50, scaling each production stage by its laptop ratio:
+about 2.5 s (rerank about 2.1 s, embed 0.21 s, BM25 and dense 0.17 s), down
+from 6.9 s. A projection, not a measurement: the production figure comes from
+the deploy that follows.
+
+The ranking cost, measured as agreement with the old top-10 (there are no
+relevance labels): overlap@10 0.84, top-1 0.88, mean parents in a 20-result
+`/api/search` 15.3 instead of 16.6. The floor is not 1.00: the models are int8
+with dynamic quantization, so a pair's score depends a little on its batch
+neighbours, and sorting alone already scores overlap@10 0.95 and top-1 0.92.
+Padding the query to 128 gives the same vector as 384 (cosine 1.0000 on all
+51 queries; below 128 it moves), so the corpus needs no re-embed. The issue's
+own proposal, 20 candidates of 256 tokens, was rejected: overlap@10 0.68, and
+the webapp would show about half as many results (8.7 parents), because 28% of
+the old top-10 came from RRF ranks 21 to 50. Smaller cross-encoders (L4, L2,
+TinyBERT-L2) disagreed with L6 more than these settings do (top-1 0.59 to
+0.65), so L6 stays.
 
 ## Alternatives considered
 

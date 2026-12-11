@@ -7,7 +7,7 @@ import socket
 import threading
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import httpx
 import pytest
@@ -1329,12 +1329,12 @@ class TestInputValidation:
         assert isinstance(result, str)
 
     def test_search_clamps_num_results_high(self, app) -> None:
-        """num_results=1000 should be clamped to 50, the L1 output size (no error)."""
+        """num_results=1000 is clamped to 40, the chunks a search reranks (no error)."""
         kb = server_module._get_kb()
         with patch.object(kb, "search_detailed", wraps=kb.search_detailed) as search:
             result = _call_tool(app, "search_docs", query="port", num_results=1000)
         assert isinstance(result, str)
-        assert search.call_args.kwargs["n_results"] == 50
+        assert search.call_args.kwargs["n_results"] == kb.rerank_candidates == 40
 
     def test_query_clamps_limit_low(self, app) -> None:
         """limit=0 should be clamped to 1."""
@@ -1868,10 +1868,24 @@ class TestApiSearchEndpoint:
         assert response.status_code == 200
         assert len(response.json()) == 1
 
-    def test_limit_above_100_is_capped(self, client) -> None:
+    def test_limit_is_capped_at_the_rerank_candidates(self, client) -> None:
+        """No search returns more parents than it reranks chunks (40 by default)."""
         empty = SearchOutcome(results=[], timings=SearchTimings())
         kb = server_module._get_kb()
         with patch.object(kb, "search_documents_detailed", return_value=empty) as search:
+            client.get("/api/search", params={"q": "port", "limit": "500"})
+            assert search.call_args.kwargs["n_results"] == 40
+            client.get("/api/search", params={"q": "port", "limit": "25"})
+            assert search.call_args.kwargs["n_results"] == 25
+
+    def test_limit_above_100_is_capped(self, client) -> None:
+        empty = SearchOutcome(results=[], timings=SearchTimings())
+        kb = server_module._get_kb()
+        with (
+            patch.object(type(kb), "rerank_candidates", new_callable=PropertyMock) as candidates,
+            patch.object(kb, "search_documents_detailed", return_value=empty) as search,
+        ):
+            candidates.return_value = 500
             client.get("/api/search", params={"q": "port", "limit": "500"})
         assert search.call_args.kwargs["n_results"] == 100
 

@@ -48,7 +48,9 @@ If you start a local webapp instance — for Playwright, UI change checks, scree
   - L1 retrieval: SQLite FTS5 BM25 (over chunk content + title, title-weighted 2x;
     the query becomes quoted tokens joined by OR, stop-words dropped)
     + ChromaDB cosine (all-mpnet-base-v2, 768 dims), fused with Reciprocal Rank
-    Fusion (k=60). Top 50 chunks pass to L2. A failed stage is reported in
+    Fusion (k=60). Top 40 chunks (`DOCSERVER_RERANK_CANDIDATES`) pass to L2; the
+    query pads to 128 tokens, pairs are cut to 256 and batched by length (ADR 0004
+    note of 2026-12-11). A failed stage is reported in
     `SearchOutcome.degraded`, not raised.
   - L2 reranking: cross-encoder/ms-marco-MiniLM-L6-v2 (ONNX int8, ~23MB on disk,
     ~85MB resident). Reorders L1 candidates with full query–passage attention,

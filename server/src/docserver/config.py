@@ -94,6 +94,16 @@ class RepoSource:
 
 type AccessMode = Literal["off", "log", "enforce"]
 
+# Search speed defaults (issue 23; the measurements are in ADR 0004). Setting
+# 50 / 512 / 384 restores the pipeline as it was before 2026-12-11.
+DEFAULT_RERANK_CANDIDATES = 40
+DEFAULT_RERANK_MAX_TOKENS = 256
+DEFAULT_QUERY_PAD_TOKENS = 128
+# The models' own limits: ms-marco-MiniLM-L6-v2 has 512 positions, and the
+# embedder truncates every input to 384 tokens (embedding._MAX_SEQ_LENGTH).
+RERANK_MAX_TOKENS_LIMIT = 512
+QUERY_PAD_TOKENS_LIMIT = 384
+
 
 @dataclass
 class Config:
@@ -139,6 +149,15 @@ class Config:
     public_chat_per_hour: int = 10
     public_chat_per_day: int = 200
     public_chat_model: str = "claude-haiku-5-5"
+    # Search speed (issue 23, ADR 0004): how many RRF candidates the cross-encoder
+    # reranks, how many tokens of each (query, chunk) pair it reads, how far a query
+    # is padded before it is embedded, and ONNX Runtime's intra-op threads for the
+    # server's two models (None keeps ONNX Runtime's default). init_app hands them to
+    # the knowledge base and the reranker.
+    rerank_candidates: int = DEFAULT_RERANK_CANDIDATES
+    rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
+    query_pad_tokens: int = DEFAULT_QUERY_PAD_TOKENS
+    ort_threads: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +363,25 @@ def _positive_int(env_var: str, yaml_key: str, raw: dict[str, object], default: 
     return number
 
 
+def _bounded_int(
+    env_var: str, yaml_key: str, raw: dict[str, object], default: int, upper: int
+) -> int:
+    """A :func:`_positive_int` that may not exceed *upper*."""
+    number = _positive_int(env_var, yaml_key, raw, default)
+    if number > upper:
+        raise ValueError(f"{env_var} (YAML {yaml_key}) must be at most {upper}, got {number}")
+    return number
+
+
+def _optional_positive_int(env_var: str, yaml_key: str, raw: dict[str, object]) -> int | None:
+    """A positive whole number from the env var or YAML; None when neither sets it."""
+    env_value = os.environ.get(env_var)
+    yaml_value = raw.get(yaml_key)
+    if (env_value is None or not env_value.strip()) and yaml_value in (None, ""):
+        return None
+    return _positive_int(env_var, yaml_key, raw, 1)
+
+
 def _parse_public_chat_model(raw: dict[str, object]) -> str:
     """``DOCSERVER_PUBLIC_CHAT_MODEL``, then YAML ``public_chat_model``, then the default."""
     env_value = os.environ.get("DOCSERVER_PUBLIC_CHAT_MODEL", "").strip()
@@ -451,6 +489,10 @@ def load_config(path: str | None = None) -> Config:
       - DOCSERVER_PUBLIC_CHAT_PER_HOUR (YAML ``public_chat_per_hour``; default 10)
       - DOCSERVER_PUBLIC_CHAT_PER_DAY (YAML ``public_chat_per_day``; default 200)
       - DOCSERVER_PUBLIC_CHAT_MODEL (YAML ``public_chat_model``; default ``claude-haiku-5-5``)
+      - DOCSERVER_RERANK_CANDIDATES (YAML ``rerank_candidates``; default 40)
+      - DOCSERVER_RERANK_MAX_TOKENS (YAML ``rerank_max_tokens``; default 256, at most 512)
+      - DOCSERVER_QUERY_PAD_TOKENS (YAML ``query_pad_tokens``; default 128, at most 384)
+      - DOCSERVER_ORT_THREADS (YAML ``ort_threads``; unset = ONNX Runtime's default)
 
     Raises ``ValueError`` for a setting that cannot work, including ``log`` or
     ``enforce`` without the team domain and an AUD (``check_access_settings``).
@@ -554,6 +596,25 @@ def load_config(path: str | None = None) -> Config:
     )
     public_chat_model = _parse_public_chat_model(raw)
 
+    rerank_candidates = _positive_int(
+        "DOCSERVER_RERANK_CANDIDATES", "rerank_candidates", raw, DEFAULT_RERANK_CANDIDATES
+    )
+    rerank_max_tokens = _bounded_int(
+        "DOCSERVER_RERANK_MAX_TOKENS",
+        "rerank_max_tokens",
+        raw,
+        DEFAULT_RERANK_MAX_TOKENS,
+        RERANK_MAX_TOKENS_LIMIT,
+    )
+    query_pad_tokens = _bounded_int(
+        "DOCSERVER_QUERY_PAD_TOKENS",
+        "query_pad_tokens",
+        raw,
+        DEFAULT_QUERY_PAD_TOKENS,
+        QUERY_PAD_TOKENS_LIMIT,
+    )
+    ort_threads = _optional_positive_int("DOCSERVER_ORT_THREADS", "ort_threads", raw)
+
     return Config(
         sources=sources,
         data_dir=data_dir,
@@ -573,6 +634,10 @@ def load_config(path: str | None = None) -> Config:
         public_chat_per_hour=public_chat_per_hour,
         public_chat_per_day=public_chat_per_day,
         public_chat_model=public_chat_model,
+        rerank_candidates=rerank_candidates,
+        rerank_max_tokens=rerank_max_tokens,
+        query_pad_tokens=query_pad_tokens,
+        ort_threads=ort_threads,
     )
 
 

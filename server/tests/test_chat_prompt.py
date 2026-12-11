@@ -408,6 +408,8 @@ class TestExecuteChatTool:
     class MockKB:
         """Minimal mock for KnowledgeBase methods used by _execute_chat_tool."""
 
+        rerank_candidates = 40
+
         def search_detailed(
             self,
             *,

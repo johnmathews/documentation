@@ -66,8 +66,9 @@ def _seed_chunk(kb: KnowledgeBase, parent: str, index: int, content: str) -> Non
 class _FakeSearchKB:
     """Stands in for KnowledgeBase.search_detailed with fixed results."""
 
-    def __init__(self, results: list[dict[str, Any]]) -> None:
+    def __init__(self, results: list[dict[str, Any]], rerank_candidates: int = 40) -> None:
         self._results = results
+        self.rerank_candidates = rerank_candidates
         self.calls: list[dict[str, Any]] = []
 
     def search_detailed(self, **kwargs: Any) -> SearchOutcome[Any]:
@@ -203,7 +204,17 @@ class TestSearchFormat:
         run_search_docs(fake, MCP_CAPS, "q", allowed_sources=None)  # type: ignore[arg-type]
         run_search_docs(fake, MCP_CAPS, "q", num_results=99, allowed_sources=None)  # type: ignore[arg-type]
         run_search_docs(fake, MCP_CAPS, "q", num_results=0, allowed_sources=None)  # type: ignore[arg-type]
-        assert [c["n_results"] for c in fake.calls] == [3, 10, 10, 50, 1]
+        # MCP's 99 is capped at the 40 chunks a search reranks, not MCP's own 50.
+        assert [c["n_results"] for c in fake.calls] == [3, 10, 10, 40, 1]
+
+    def test_mcp_cap_follows_the_rerank_candidates(self) -> None:
+        wide = _FakeSearchKB([], rerank_candidates=80)
+        run_search_docs(wide, MCP_CAPS, "q", num_results=99, allowed_sources=None)  # type: ignore[arg-type]
+        narrow = _FakeSearchKB([], rerank_candidates=5)
+        run_search_docs(narrow, MCP_CAPS, "q", num_results=99, allowed_sources=None)  # type: ignore[arg-type]
+        run_search_docs(narrow, CHAT_CAPS, "q", num_results=8, allowed_sources=None)  # type: ignore[arg-type]
+        assert wide.calls[0]["n_results"] == MCP_CAPS.search_max == 50
+        assert [c["n_results"] for c in narrow.calls] == [5, 5]
 
     def test_empty(self) -> None:
         out = run_search_docs(_FakeSearchKB([]), MCP_CAPS, "q", allowed_sources=None)  # type: ignore[arg-type]

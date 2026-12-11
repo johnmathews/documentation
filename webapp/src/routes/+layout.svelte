@@ -241,6 +241,11 @@
 </svelte:head>
 
 <div class="app-layout">
+ {#if isPublic}
+  <!-- The public demo notice comes first, above everything else (John, 2026-12-11). -->
+  <PublicDemoBanner />
+ {/if}
+
  <!-- Band 1: Header with logo/product name -->
  <header class="govuk-header">
   <div class="govuk-header__container">
@@ -388,9 +393,6 @@
   </div>
  </nav>
 
- {#if isPublic}
-  <PublicDemoBanner />
- {/if}
 
  {#if sidebarOpen || searchOpen}
   <button

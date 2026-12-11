@@ -101,10 +101,16 @@ def test_out_of_range_offset_bounds_do_not_raise(kb: KnowledgeBase) -> None:
         {"source": "src", "file_path": "a.md", "created_at": "2026-12-02T04:30:00+00:00"},
     )
     assert [
-        d["doc_id"] for d in kb.query_documents(created_before="9999-12-31T23:59:59-05:00")
+        d["doc_id"]
+        for d in kb.query_documents(
+            created_before="9999-12-31T23:59:59-05:00", allowed_sources=None
+        )
     ] == ["src:a.md"]
     assert [
-        d["doc_id"] for d in kb.query_documents(created_after="0001-01-01T00:00:00+02:00")
+        d["doc_id"]
+        for d in kb.query_documents(
+            created_after="0001-01-01T00:00:00+02:00", allowed_sources=None
+        )
     ] == ["src:a.md"]
 
 
@@ -115,7 +121,7 @@ def test_order_by_created_uses_the_instant_not_the_string(tmp_path: Path) -> Non
     _ingest_two_offset_docs(tmp_path)
     kb = KnowledgeBase(str(tmp_path / "data"))
     try:
-        docs = kb.query_documents(order_by="created")
+        docs = kb.query_documents(order_by="created", allowed_sources=None)
     finally:
         kb.close()
     # Newest first: early.md is 04:30 UTC, late.md is 00:00 UTC.
@@ -126,8 +132,10 @@ def test_created_after_bound_uses_the_instant(tmp_path: Path) -> None:
     _ingest_two_offset_docs(tmp_path)
     kb = KnowledgeBase(str(tmp_path / "data"))
     try:
-        after = kb.query_documents(created_after="2026-12-02T02:00:00+00:00")
-        before = kb.query_documents(created_before="2026-12-02T02:00:00+00:00")
+        after = kb.query_documents(created_after="2026-12-02T02:00:00+00:00", allowed_sources=None)
+        before = kb.query_documents(
+            created_before="2026-12-02T02:00:00+00:00", allowed_sources=None
+        )
     finally:
         kb.close()
     assert [d["doc_id"] for d in after] == ["src:early.md"]
@@ -162,7 +170,10 @@ def test_offset_bounds_are_converted_to_utc(kb: KnowledgeBase, bound: str) -> No
     )
 
     def ids(**bounds: str) -> list[_Scalar]:
-        return [d["doc_id"] for d in kb.query_documents(order_by="created", **bounds)]
+        return [
+            d["doc_id"]
+            for d in kb.query_documents(order_by="created", **bounds, allowed_sources=None)
+        ]
 
     assert ids(created_after=bound) == ["src:c.md", "src:b.md"]
     assert ids(created_before=bound) == ["src:b.md", "src:a.md"]
@@ -176,12 +187,15 @@ def test_bare_date_and_naive_bounds_compare_as_utc(kb: KnowledgeBase) -> None:
         "",
         {"source": "src", "file_path": "a.md", "created_at": "2026-12-02T04:30:00+00:00"},
     )
-    assert [d["doc_id"] for d in kb.query_documents(created_after="2026-12-02")] == ["src:a.md"]
-    assert kb.query_documents(created_before="2026-12-02") == []
-    assert [d["doc_id"] for d in kb.query_documents(created_after="2026-12-02T04:00")] == [
-        "src:a.md"
-    ]
-    assert kb.query_documents(created_after="2026-12-02T05:00") == []
+    assert [
+        d["doc_id"] for d in kb.query_documents(created_after="2026-12-02", allowed_sources=None)
+    ] == ["src:a.md"]
+    assert kb.query_documents(created_before="2026-12-02", allowed_sources=None) == []
+    assert [
+        d["doc_id"]
+        for d in kb.query_documents(created_after="2026-12-02T04:00", allowed_sources=None)
+    ] == ["src:a.md"]
+    assert kb.query_documents(created_after="2026-12-02T05:00", allowed_sources=None) == []
 
 
 # ---- the backfill -----------------------------------------------------------

@@ -241,7 +241,7 @@ def test_real_worker_via_supervisor_classifies_doc_types(tmp_path: Path, monkeyp
 
     kb = KnowledgeBase(str(data_dir))
     try:
-        doc = kb.get_document("repo-end-to-end:journal/260515-entry.md")
+        doc = kb.get_document("repo-end-to-end:journal/260515-entry.md", allowed_sources=None)
         assert doc is not None
         assert doc["type"] == "journal", (
             f"subprocess did not classify doc; got type={doc['type']!r}"

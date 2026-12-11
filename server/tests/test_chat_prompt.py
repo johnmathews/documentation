@@ -6,6 +6,7 @@ and compact tool results for the agentic chat endpoint.
 
 import json
 
+from docserver.access import Scope
 from docserver.knowledge_base import SearchOutcome, SearchTimings
 from docserver.server import (
     CHAT_SYSTEM_INSTRUCTIONS,
@@ -17,6 +18,8 @@ from docserver.server import (
     build_inventory_context,
     build_system_prompt,
 )
+
+PRIVATE = Scope.private("test")
 
 # ---- Fixtures ---------------------------------------------------------------
 
@@ -412,6 +415,7 @@ class TestExecuteChatTool:
             n_results: int,
             source_filter: str | None = None,
             exclude_types: list[str] | None = None,
+            allowed_sources: frozenset[str] | None = None,
         ) -> SearchOutcome:
             return SearchOutcome(results=self._results(query), timings=SearchTimings())
 
@@ -448,19 +452,19 @@ class TestExecuteChatTool:
                 }
             ]
 
-        def get_full_document(self, doc_id: str):
+        def get_full_document(self, doc_id: str, *, allowed_sources=None):
             if doc_id == "missing:doc":
                 return None
             if doc_id == "large:doc":
                 return {"doc_id": doc_id, "title": "Large", "content": "x" * 20000}
             return {"doc_id": doc_id, "title": "Found", "content": "Content here"}
 
-        def get_sources_summary(self):
+        def get_sources_summary(self, *, allowed_sources=None):
             return [{"source": "test-source", "file_count": 5, "chunk_count": 20}]
 
     def test_search_docs_returns_results(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "search_docs", {"query": "hello"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "search_docs", {"query": "hello"}, scope=PRIVATE)  # type: ignore[arg-type]
         assert "Test Doc" in result
         assert "Result for: hello" in result
 
@@ -468,7 +472,7 @@ class TestExecuteChatTool:
         """Chat search results use the one shared format: a numbered header,
         then a doc_id line, then the snippet."""
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "search_docs", {"query": "hello"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "search_docs", {"query": "hello"}, scope=PRIVATE)  # type: ignore[arg-type]
         assert result.startswith("[1] Test Doc — test-source:docs/test.md\n")
         assert "| score: 0.95\n" in result
         assert result.endswith("Result for: hello")
@@ -489,19 +493,19 @@ class TestExecuteChatTool:
                 ]
 
         kb = LongContentKB()
-        result = _execute_chat_tool(kb, "search_docs", {"query": "test"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "search_docs", {"query": "test"}, scope=PRIVATE)  # type: ignore[arg-type]
         assert len(result) < 500
         assert "..." in result
 
     def test_search_docs_empty(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "search_docs", {"query": "empty"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "search_docs", {"query": "empty"}, scope=PRIVATE)  # type: ignore[arg-type]
         assert "No matching documents found" in result
 
     def test_query_docs_returns_compact_fields(self):
         """query_docs should return only key fields (doc_id, title, source, file_path)."""
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "query_docs", {"source": "test"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "query_docs", {"source": "test"}, scope=PRIVATE)  # type: ignore[arg-type]
         parsed = json.loads(result)
         assert len(parsed) == 1
         doc = parsed[0]
@@ -511,30 +515,32 @@ class TestExecuteChatTool:
     def test_query_docs_excludes_extra_metadata(self):
         """query_docs should NOT include chunk_index, size_bytes, dates, etc."""
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "query_docs", {"source": "test"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "query_docs", {"source": "test"}, scope=PRIVATE)  # type: ignore[arg-type]
         assert "chunk_index" not in result
         assert "size_bytes" not in result
         assert "created_at" not in result
 
     def test_query_docs_empty(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "query_docs", {"source": "empty"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "query_docs", {"source": "empty"}, scope=PRIVATE)  # type: ignore[arg-type]
         assert "No matching documents found" in result
 
     def test_get_document_found(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "get_document", {"doc_id": "test:docs/test.md"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(
+            kb, "get_document", {"doc_id": "test:docs/test.md"}, scope=PRIVATE
+        )  # type: ignore[arg-type]
         assert "Found" in result
         assert "Content here" in result
 
     def test_get_document_not_found(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "get_document", {"doc_id": "missing:doc"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "get_document", {"doc_id": "missing:doc"}, scope=PRIVATE)  # type: ignore[arg-type]
         assert result == "Document 'missing:doc' not found."
 
     def test_get_document_truncates_large_docs(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "get_document", {"doc_id": "large:doc"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "get_document", {"doc_id": "large:doc"}, scope=PRIVATE)  # type: ignore[arg-type]
         page = json.loads(result)
         assert page["returned_chars"] == 6000
         assert page["next_offset"] == 6000
@@ -542,32 +548,38 @@ class TestExecuteChatTool:
 
     def test_get_document_offset(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "get_document", {"doc_id": "large:doc", "offset": 18000})  # type: ignore[arg-type]
+        result = _execute_chat_tool(
+            kb, "get_document", {"doc_id": "large:doc", "offset": 18000}, scope=PRIVATE
+        )  # type: ignore[arg-type]
         page = json.loads(result)
         assert page["returned_chars"] == 2000
         assert page["next_offset"] is None
 
     def test_list_sources(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "list_sources", {})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "list_sources", {}, scope=PRIVATE)  # type: ignore[arg-type]
         assert "test-source" in result
         assert "5" in result
 
     def test_unknown_tool(self):
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "nonexistent", {})  # type: ignore[arg-type]
+        result = _execute_chat_tool(kb, "nonexistent", {}, scope=PRIVATE)  # type: ignore[arg-type]
         assert "Unknown tool" in result
 
     def test_search_docs_invalid_num_results(self):
         """Non-numeric num_results falls back to default without crashing."""
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "search_docs", {"query": "hello", "num_results": "five"})  # type: ignore[arg-type]
+        result = _execute_chat_tool(
+            kb, "search_docs", {"query": "hello", "num_results": "five"}, scope=PRIVATE
+        )  # type: ignore[arg-type]
         assert "Test Doc" in result
 
     def test_query_docs_invalid_limit(self):
         """Non-numeric limit falls back to default without crashing."""
         kb = self.MockKB()
-        result = _execute_chat_tool(kb, "query_docs", {"source": "test", "limit": None})  # type: ignore[arg-type]
+        result = _execute_chat_tool(
+            kb, "query_docs", {"source": "test", "limit": None}, scope=PRIVATE
+        )  # type: ignore[arg-type]
         assert "Test Doc" in result
 
 

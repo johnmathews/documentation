@@ -863,7 +863,7 @@ class TestIngester:
         assert len(md_chunk_ids) >= 1
 
         # Verify the PDF doc has empty content
-        pdf_doc = kb.get_document("repo-pdf:manual.pdf")
+        pdf_doc = kb.get_document("repo-pdf:manual.pdf", allowed_sources=None)
         assert pdf_doc is not None
         assert pdf_doc["content"] == ""
         assert pdf_doc["title"] == "manual"
@@ -1514,9 +1514,9 @@ class TestIngester:
         assert result["old-name"] == 2  # parent + chunk
 
         # Data should exist under new name
-        assert kb.get_document("new-name:readme.md") is not None
-        assert kb.get_document("new-name:readme.md#chunk0") is not None
-        assert kb.get_document("new-name:readme.md")["source"] == "new-name"
+        assert kb.get_document("new-name:readme.md", allowed_sources=None) is not None
+        assert kb.get_document("new-name:readme.md#chunk0", allowed_sources=None) is not None
+        assert kb.get_document("new-name:readme.md", allowed_sources=None)["source"] == "new-name"
 
         # Old name should be gone
         assert kb.get_all_doc_ids_for_source("old-name") == set()
@@ -1558,7 +1558,7 @@ class TestIngester:
         result = ingester.cleanup_orphaned_sources()
 
         assert "old-src" in result
-        assert kb.get_document("new-src:doc.md") is not None
+        assert kb.get_document("new-src:doc.md", allowed_sources=None) is not None
 
     def test_no_false_rename_when_new_source_has_data(self, tmp_path: Path, kb) -> None:
         """Don't rename if the new source name already has data in the KB."""
@@ -1594,7 +1594,7 @@ class TestIngester:
         assert "old-src" in result
         assert kb.get_all_doc_ids_for_source("old-src") == set()
         # new-src's existing data should be untouched
-        assert kb.get_document("new-src:b.md") is not None
+        assert kb.get_document("new-src:b.md", allowed_sources=None) is not None
 
 
 class TestNormaliseRepoUrl:
@@ -1767,8 +1767,10 @@ class TestCreatedAtIsUtc:
             for path in (early, late):
                 doc = parser.parse_markdown(path, "src", repo_dir)
                 kb.upsert_document(doc["doc_id"], "", {**doc["metadata"], "is_chunk": False})
-            by_created = kb.query_documents(order_by="created")
-            after = kb.query_documents(created_after="2026-12-02T02:00:00+00:00")
+            by_created = kb.query_documents(order_by="created", allowed_sources=None)
+            after = kb.query_documents(
+                created_after="2026-12-02T02:00:00+00:00", allowed_sources=None
+            )
         finally:
             kb.close()
         assert [d["doc_id"] for d in by_created] == ["src:early.md", "src:late.md"]
@@ -1817,11 +1819,11 @@ class TestBatchIngestion:
         assert stats["myrepo"]["new"] == 2
 
         # Both parent docs should exist.
-        assert kb.get_document("myrepo:docs/setup.md") is not None
-        assert kb.get_document("myrepo:docs/deploy.md") is not None
+        assert kb.get_document("myrepo:docs/setup.md", allowed_sources=None) is not None
+        assert kb.get_document("myrepo:docs/deploy.md", allowed_sources=None) is not None
 
         # Chunks should be searchable.
-        results = kb.search("deployment production")
+        results = kb.search("deployment production", allowed_sources=None)
         assert len(results) >= 1
 
         kb.close()
@@ -1860,8 +1862,8 @@ class TestRemoteSyncIntegration:
 
         assert stats["test-remote"]["errors"] == 0
         assert stats["test-remote"]["new"] >= 1
-        assert kb.get_document("test-remote:README.md") is not None
-        assert kb.get_document("test-remote:docs/guide.md") is not None
+        assert kb.get_document("test-remote:README.md", allowed_sources=None) is not None
+        assert kb.get_document("test-remote:docs/guide.md", allowed_sources=None) is not None
 
     def test_sync_detects_new_commits(self, tmp_path: Path, kb) -> None:
         """After initial index, pushing a new commit should be detected on next run_once."""
@@ -1894,7 +1896,7 @@ class TestRemoteSyncIntegration:
         assert stats2["test-remote"]["new"] >= 1, (
             f"Expected new files to be detected after push, got: {stats2['test-remote']}"
         )
-        assert kb.get_document("test-remote:docs/new-feature.md") is not None
+        assert kb.get_document("test-remote:docs/new-feature.md", allowed_sources=None) is not None
 
     def test_sync_detects_modified_files(self, tmp_path: Path, kb) -> None:
         """Modifying an existing file in the remote should be detected."""
@@ -1911,7 +1913,7 @@ class TestRemoteSyncIntegration:
 
         # First run: clone and index
         ingester.run_once()
-        doc_before = kb.get_document("test-remote:README.md")
+        doc_before = kb.get_document("test-remote:README.md", allowed_sources=None)
         assert doc_before is not None
         assert doc_before["content"] == "# Init\n"
 
@@ -1929,7 +1931,7 @@ class TestRemoteSyncIntegration:
         assert stats2["test-remote"]["modified"] >= 1, (
             f"Expected modified files after push, got: {stats2['test-remote']}"
         )
-        doc_after = kb.get_document("test-remote:README.md")
+        doc_after = kb.get_document("test-remote:README.md", allowed_sources=None)
         assert "Updated README" in doc_after["content"]
 
     def test_sync_detects_deleted_files(self, tmp_path: Path, kb) -> None:
@@ -1954,7 +1956,7 @@ class TestRemoteSyncIntegration:
 
         # First run: index everything
         ingester.run_once()
-        assert kb.get_document("test-remote:docs/to-delete.md") is not None
+        assert kb.get_document("test-remote:docs/to-delete.md", allowed_sources=None) is not None
 
         # Delete the file in the remote by pushing without it
         clone_dir = bare_path.parent / "delete-workdir"
@@ -1972,7 +1974,7 @@ class TestRemoteSyncIntegration:
         assert stats2["test-remote"]["deleted"] >= 1, (
             f"Expected deletions after removing file, got: {stats2['test-remote']}"
         )
-        assert kb.get_document("test-remote:docs/to-delete.md") is None
+        assert kb.get_document("test-remote:docs/to-delete.md", allowed_sources=None) is None
 
     def test_no_changes_short_circuits_file_walk(self, tmp_path: Path, kb) -> None:
         """When a remote's HEAD did not advance, the second run should skip the
@@ -2165,7 +2167,7 @@ class TestRemoteSyncIntegration:
         )
         ingester1 = Ingester(config1, kb)
         ingester1.run_once()
-        assert kb.get_document("test-remote:docs/from-new-url.md") is None
+        assert kb.get_document("test-remote:docs/from-new-url.md", allowed_sources=None) is None
 
         # Re-create ingester with updated URL pointing to second repo
         config2 = Config(
@@ -2178,7 +2180,9 @@ class TestRemoteSyncIntegration:
         ingester2.run_once()
 
         # The origin URL should have been updated, fetching from the new remote
-        assert kb.get_document("test-remote:docs/from-new-url.md") is not None
+        assert (
+            kb.get_document("test-remote:docs/from-new-url.md", allowed_sources=None) is not None
+        )
 
     # ------------------------------------------------------------------
     # Resume marker (F2): a walk killed part-way must be finished by the
@@ -2244,7 +2248,7 @@ class TestRemoteSyncIntegration:
         assert stats["test-remote"]["files"] == 3, stats["test-remote"]
         assert stats["test-remote"]["errors"] == 0
         for doc_id in self._THREE_IDS:
-            assert kb.get_document(doc_id) is not None, doc_id
+            assert kb.get_document(doc_id, allowed_sources=None) is not None, doc_id
 
     def test_killed_walk_after_new_commit_resumes(self, tmp_path: Path, kb) -> None:
         """The production shape: the source is already indexed, a push adds
@@ -2265,8 +2269,8 @@ class TestRemoteSyncIntegration:
         stats = Ingester(config, kb).run_once()
 
         assert stats["test-remote"]["files"] == 5, stats["test-remote"]
-        assert kb.get_document("test-remote:docs/c.md") is not None
-        assert kb.get_document("test-remote:docs/d.md") is not None
+        assert kb.get_document("test-remote:docs/c.md", allowed_sources=None) is not None
+        assert kb.get_document("test-remote:docs/d.md", allowed_sources=None) is not None
 
     def test_marker_written_after_complete_walk(self, tmp_path: Path, kb, caplog) -> None:
         import logging
@@ -2319,13 +2323,13 @@ class TestRemoteSyncIntegration:
             stats = Ingester(config, kb).run_once()
 
         assert stats["test-remote"]["errors"] >= 1
-        assert kb.get_document("test-remote:docs/a.md") is None
-        assert kb.get_document("test-remote:docs/b.md") is not None
+        assert kb.get_document("test-remote:docs/a.md", allowed_sources=None) is None
+        assert kb.get_document("test-remote:docs/b.md", allowed_sources=None) is not None
         assert not self._marker(tmp_path).exists()
 
         stats2 = Ingester(config, kb).run_once()
         assert stats2["test-remote"]["new"] == 1
-        assert kb.get_document("test-remote:docs/a.md") is not None
+        assert kb.get_document("test-remote:docs/a.md", allowed_sources=None) is not None
 
     def test_parse_error_does_not_block_marker(self, tmp_path: Path, kb) -> None:
         """A file that cannot be parsed will fail again next cycle, so it must
@@ -2370,7 +2374,7 @@ class TestRemoteSyncIntegration:
 
         assert stats["test-remote"]["new"] == 3
         for doc_id in self._THREE_IDS:
-            assert kb.get_document(doc_id) is not None, doc_id
+            assert kb.get_document(doc_id, allowed_sources=None) is not None, doc_id
 
     def test_parent_upserted_after_chunks(self, tmp_path: Path, kb) -> None:
         """A parent row carries the content hash that makes the next cycle skip
@@ -2420,7 +2424,7 @@ class TestRemoteSyncIntegration:
         assert (clone / ".git").is_dir()
         assert self._marker(tmp_path).read_text().strip() == self._clone_head(tmp_path)
         for doc_id in self._THREE_IDS:
-            assert kb.get_document(doc_id) is not None, doc_id
+            assert kb.get_document(doc_id, allowed_sources=None) is not None, doc_id
 
     def test_unreadable_clone_does_not_prune_source(self, tmp_path: Path, kb) -> None:
         """If the clone cannot be restored, the source's documents stay put:
@@ -2435,7 +2439,7 @@ class TestRemoteSyncIntegration:
 
         assert stats["test-remote"]["deleted"] == 0
         for doc_id in self._THREE_IDS:
-            assert kb.get_document(doc_id) is not None, doc_id
+            assert kb.get_document(doc_id, allowed_sources=None) is not None, doc_id
 
     # -- gate round 1 (W10): stale chunks, sibling prefixes, unsafe names --
 
@@ -2481,7 +2485,7 @@ class TestRemoteSyncIntegration:
 
         Ingester(config, kb).run_once()
 
-        parent = kb.get_document("test-remote:docs/a.md")
+        parent = kb.get_document("test-remote:docs/a.md", allowed_sources=None)
         assert parent is not None
         total = int(parent["total_chunks"])
         assert total < long_count
@@ -2513,7 +2517,7 @@ class TestRemoteSyncIntegration:
             data_dir=str(tmp_path / "data"),
         )
         Ingester(config, kb).run_once()
-        assert kb.get_document("test-remote:docs/a.mdx") is not None
+        assert kb.get_document("test-remote:docs/a.mdx", allowed_sources=None) is not None
 
         work_dir = tmp_path / "delete-mdx"
         work = GitRepo.clone_from(str(bare_path), str(work_dir), branch="main")
@@ -2527,9 +2531,9 @@ class TestRemoteSyncIntegration:
 
         Ingester(config, kb).run_once()
 
-        assert kb.get_document("test-remote:docs/a.mdx") is None
+        assert kb.get_document("test-remote:docs/a.mdx", allowed_sources=None) is None
         assert not self._chunk_ids(kb, "test-remote:docs/a.mdx")
-        assert kb.get_document("test-remote:docs/a.md") is not None
+        assert kb.get_document("test-remote:docs/a.md", allowed_sources=None) is not None
 
     def test_transient_read_error_keeps_old_copy_and_withholds_marker(
         self, tmp_path: Path, kb
@@ -2551,7 +2555,7 @@ class TestRemoteSyncIntegration:
 
         assert stats["test-remote"]["errors"] == 1
         assert stats["test-remote"]["deleted"] == 0
-        assert kb.get_document("test-remote:docs/a.md") is not None
+        assert kb.get_document("test-remote:docs/a.md", allowed_sources=None) is not None
         assert self._chunk_ids(kb, "test-remote:docs/a.md")
         assert self._marker(tmp_path).read_text().strip() != self._clone_head(tmp_path)
 

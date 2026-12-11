@@ -16,10 +16,22 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
 import docserver.server as server_module
+from docserver.access import Identity, RequestAccess, Scope, bind_access
 from docserver.config import Config, RepoSource
 from docserver.knowledge_base import SearchOutcome, SearchTimings
 from docserver.server import _check_port
 from docserver.tools import CHAT_CAPS, MCP_CAPS, _process_memory_mb
+
+# Tools called directly (not through the app) need a request's access bound, as
+# AccessMiddleware would: these tests run as the owner.
+PRIVATE = Scope.private("test")
+PRIVATE_ACCESS = RequestAccess(
+    mode="off",
+    identity=Identity(kind="unchecked", label="test"),
+    scope=PRIVATE,
+    would_be=PRIVATE,
+    client_ip="127.0.0.1",
+)
 
 
 @pytest.fixture
@@ -120,7 +132,8 @@ def _call_tool(mcp, name: str, **kwargs) -> str:
     """
     tool = mcp._tool_manager.get_tool(name)
     assert tool is not None, f"Tool '{name}' not found"
-    return asyncio.run(tool.run(kwargs, Context(mcp_server=mcp)))
+    with bind_access(PRIVATE_ACCESS):
+        return asyncio.run(tool.run(kwargs, Context(mcp_server=mcp)))
 
 
 @pytest.fixture
@@ -243,7 +256,7 @@ class TestSearchTelemetryLog:
     def test_chat_search_tool_logs_search_event(self, app, caplog) -> None:
         kb = server_module._get_kb()
         with caplog.at_level(logging.INFO, logger="docserver"):
-            server_module._execute_chat_tool(kb, "search_docs", {"query": "port"})
+            server_module._execute_chat_tool(kb, "search_docs", {"query": "port"}, scope=PRIVATE)
 
         records = _search_records(caplog, "search")
         assert len(records) == 1
@@ -319,7 +332,9 @@ class TestToolContract:
 
     def test_chat_query_docs_bad_order_by_is_text(self, app):
         kb = server_module._get_kb()
-        result = server_module._execute_chat_tool(kb, "query_docs", {"order_by": "size"})
+        result = server_module._execute_chat_tool(
+            kb, "query_docs", {"order_by": "size"}, scope=PRIVATE
+        )
         assert "order_by" in result
         assert "modified" in result
 
@@ -329,7 +344,9 @@ class TestToolContract:
 
     def test_chat_query_docs_bad_date_is_text(self, app):
         kb = server_module._get_kb()
-        result = server_module._execute_chat_tool(kb, "query_docs", {"created_after": "last week"})
+        result = server_module._execute_chat_tool(
+            kb, "query_docs", {"created_after": "last week"}, scope=PRIVATE
+        )
         assert "created_after" in result
         assert "ISO" in result
 
@@ -463,7 +480,7 @@ class TestGetDocumentEdges:
         kb = server_module._get_kb()
         parsed = json.loads(
             server_module._execute_chat_tool(
-                kb, "get_document", {"doc_id": "docs:setup.md", "offset": "4"}
+                kb, "get_document", {"doc_id": "docs:setup.md", "offset": "4"}, scope=PRIVATE
             )
         )
         assert parsed["offset"] == 4
@@ -472,7 +489,7 @@ class TestGetDocumentEdges:
         kb = server_module._get_kb()
         parsed = json.loads(
             server_module._execute_chat_tool(
-                kb, "get_document", {"doc_id": "docs:setup.md", "offset": "later"}
+                kb, "get_document", {"doc_id": "docs:setup.md", "offset": "later"}, scope=PRIVATE
             )
         )
         assert parsed["offset"] == 0
@@ -484,7 +501,10 @@ class TestChatNullArguments:
     def test_null_source_searches_everything(self, app):
         kb = server_module._get_kb()
         result = server_module._execute_chat_tool(
-            kb, "search_docs", {"query": "what port does the web server use", "source": None}
+            kb,
+            "search_docs",
+            {"query": "what port does the web server use", "source": None},
+            scope=PRIVATE,
         )
         assert result.startswith("[1] ")
 
@@ -494,12 +514,15 @@ class TestChatNullArguments:
             kb,
             "query_docs",
             {"source": None, "title_contains": None, "order_by": None},
+            scope=PRIVATE,
         )
         assert "docs:setup.md" in result
 
     def test_null_doc_id_is_not_found(self, app):
         kb = server_module._get_kb()
-        result = server_module._execute_chat_tool(kb, "get_document", {"doc_id": None})
+        result = server_module._execute_chat_tool(
+            kb, "get_document", {"doc_id": None}, scope=PRIVATE
+        )
         assert "None" not in result
         assert "not found" in result
 
@@ -510,7 +533,7 @@ class TestSharedImplementation:
         kb = server_module._get_kb()
         with patch("docserver.tools.run_get_document", return_value="shared") as run:
             chat = server_module._execute_chat_tool(
-                kb, "get_document", {"doc_id": "docs:setup.md", "offset": 7}
+                kb, "get_document", {"doc_id": "docs:setup.md", "offset": 7}, scope=PRIVATE
             )
             mcp = _call_tool(app, "get_document", doc_id="docs:setup.md")
         assert chat == mcp == "shared"
@@ -531,7 +554,7 @@ class TestSharedImplementation:
         kb = server_module._get_kb()
         name = tool.removeprefix("run_")
         with patch(f"docserver.tools.{tool}", return_value="shared") as run:
-            chat = server_module._execute_chat_tool(kb, name, chat_input)
+            chat = server_module._execute_chat_tool(kb, name, chat_input, scope=PRIVATE)
             mcp = _call_tool(app, name, **mcp_args)
         assert chat == mcp == "shared"
         assert run.call_count == 2
@@ -638,9 +661,10 @@ class TestEventLoopNotBlocked:
             assert (await client.get("/health")).status_code == 200  # warm up
             with patch.object(kb, "search_detailed", side_effect=slow_search):
                 t0 = time.monotonic()
-                task = asyncio.create_task(
-                    tool.run({"query": "anything"}, Context(mcp_server=app))
-                )
+                with bind_access(PRIVATE_ACCESS):
+                    task = asyncio.create_task(
+                        tool.run({"query": "anything"}, Context(mcp_server=app))
+                    )
                 while not entered.is_set():
                     await asyncio.sleep(0.005)
                 response = await client.get("/health")
@@ -704,7 +728,10 @@ class TestToolCallEvent:
             caplog.at_level(logging.INFO, logger="docserver.server"),
             patch.object(kb, "search_detailed", side_effect=slow_search),
         ):
-            task = asyncio.create_task(tool.run({"query": "anything"}, Context(mcp_server=app)))
+            with bind_access(PRIVATE_ACCESS):
+                task = asyncio.create_task(
+                    tool.run({"query": "anything"}, Context(mcp_server=app))
+                )
             while not entered.is_set():
                 await asyncio.sleep(0.005)
             task.cancel()
@@ -1262,18 +1289,18 @@ class TestInventoryCache:
     def test_cache_hits_avoid_kb_calls(self, app) -> None:
         kb = server_module._get_kb()
         with patch.object(kb, "get_document_tree", wraps=kb.get_document_tree) as mock_tree:
-            _ = server_module._get_cached_inventory(kb)
-            _ = server_module._get_cached_inventory(kb)
-            _ = server_module._get_cached_inventory(kb)
+            _ = server_module._get_cached_inventory(kb, None)
+            _ = server_module._get_cached_inventory(kb, None)
+            _ = server_module._get_cached_inventory(kb, None)
         # First call builds, subsequent calls hit the cache.
         assert mock_tree.call_count == 1
 
     def test_invalidation_forces_rebuild(self, app) -> None:
         kb = server_module._get_kb()
         with patch.object(kb, "get_document_tree", wraps=kb.get_document_tree) as mock_tree:
-            _ = server_module._get_cached_inventory(kb)
+            _ = server_module._get_cached_inventory(kb, None)
             server_module._invalidate_inventory_cache()
-            _ = server_module._get_cached_inventory(kb)
+            _ = server_module._get_cached_inventory(kb, None)
         assert mock_tree.call_count == 2
 
     def test_supervisor_invalidates_on_successful_cycle(self, app) -> None:
@@ -1283,16 +1310,16 @@ class TestInventoryCache:
         sup = server_module._get_supervisor()
 
         # Prime the cache.
-        _ = server_module._get_cached_inventory(kb)
+        _ = server_module._get_cached_inventory(kb, None)
         # Cache is now populated.
-        assert server_module._inventory_cache is not None
+        assert server_module._inventory_cache
 
         # Trigger the success callback the supervisor would fire after a
         # worker cycle that returned exit 0 with a parseable payload.
         assert sup._on_cycle_success is not None
         sup._on_cycle_success()
 
-        assert server_module._inventory_cache is None
+        assert server_module._inventory_cache == {}
 
 
 class TestInputValidation:

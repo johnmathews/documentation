@@ -809,7 +809,8 @@ def test_mcp_and_rest_requests_pass_through_the_middleware(
         response = client.post("/mcp", json=tools_list, headers=_MCP_HEADERS)
         assert response.status_code == 200
         assert len(_mcp_result(response)["tools"]) == 7
-        assert client.get("/api/conversations").status_code == 200
+        # Reached the route as anonymous: refused there (W4), not by the middleware.
+        assert client.get("/api/conversations").status_code == 403
     paths = [(r.path, r.kind) for r in _decisions(caplog)]
     assert ("/mcp", "anonymous") in paths
     assert ("/api/conversations", "anonymous") in paths

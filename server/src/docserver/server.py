@@ -27,9 +27,15 @@ from mcp.types import ToolAnnotations
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from starlette.responses import FileResponse, JSONResponse
 
-from docserver.access import AccessMiddleware, AccessPolicy, access_from_request
+from docserver.access import (
+    AccessMiddleware,
+    AccessPolicy,
+    Scope,
+    access_from_request,
+    current_scope,
+)
 from docserver.bookmarks import BookmarkStore
-from docserver.config import Config, load_config, load_doc_types_config_and_path
+from docserver.config import Config, RepoSource, load_config, load_doc_types_config_and_path
 from docserver.conversations import ConversationStore
 
 if TYPE_CHECKING:
@@ -37,6 +43,8 @@ if TYPE_CHECKING:
 
     from starlette.applications import Starlette
     from starlette.requests import Request
+
+    from docserver.knowledge_base import AllowedSources
 from docserver import tools
 from docserver.ingestion import Ingester
 from docserver.ingestion_supervisor import (
@@ -142,7 +150,9 @@ def _probe_chat_model(chat_model: str) -> None:
 
 # ---- Chat prompt building (pure functions, testable) -------------------------
 
-CHAT_SYSTEM_INSTRUCTIONS = (
+# The chat instructions in public scope: no get_bookmarks there (bookmarks are the
+# owner's), so no guideline that sends the model to it.
+CHAT_SYSTEM_INSTRUCTIONS_PUBLIC = (
     "You are a documentation assistant for a home server infrastructure project. "
     "You have access to tools to search, query, and retrieve documents across all "
     "indexed sources.\n\n"
@@ -155,11 +165,23 @@ CHAT_SYSTEM_INSTRUCTIONS = (
     "get_document to read full documents. Search proactively — don't guess.\n"
     "- You can search across ALL indexed sources. Every source is part of the "
     "same unified documentation server.\n"
-    "- Be concise and direct.\n"
-    "- Users can bookmark/favourite documents. When they mention 'bookmarks', "
+    "- Be concise and direct."
+)
+
+CHAT_SYSTEM_INSTRUCTIONS = (
+    CHAT_SYSTEM_INSTRUCTIONS_PUBLIC
+    + "\n- Users can bookmark/favourite documents. When they mention 'bookmarks', "
     "'starred docs', 'favourites', or 'saved documents', use get_bookmarks to "
     "retrieve their bookmarked documents."
 )
+
+# Chat tools a public-scope request may not have.
+_PRIVATE_ONLY_CHAT_TOOLS = frozenset({"get_bookmarks"})
+
+
+def chat_instructions(scope: Scope) -> str:
+    """The chat system instructions for *scope*."""
+    return CHAT_SYSTEM_INSTRUCTIONS if scope.is_private else CHAT_SYSTEM_INSTRUCTIONS_PUBLIC
 
 
 def _read_tool(title: str) -> dict[str, Any]:
@@ -281,6 +303,14 @@ CHAT_TOOLS: list[dict[str, Any]] = [
 ]
 
 CHAT_MAX_TOOL_ITERATIONS = 10
+
+
+def chat_tools_for(scope: Scope) -> list[dict[str, Any]]:  # pyright: ignore[reportExplicitAny]
+    """The chat tools offered to the model in *scope*: all of them when private,
+    without ``get_bookmarks`` when public."""
+    if scope.is_private:
+        return CHAT_TOOLS
+    return [t for t in CHAT_TOOLS if t["name"] not in _PRIVATE_ONLY_CHAT_TOOLS]
 
 
 # Type alias for the nested tree structure returned by KnowledgeBase.get_document_tree()
@@ -429,6 +459,8 @@ def _execute_chat_tool(
     tool_name: str,
     tool_input: dict[str, Any],  # pyright: ignore[reportExplicitAny]
     request_exclude_types: list[str] | None = None,
+    *,
+    scope: Scope,
 ) -> str:
     """Run one chat tool call through :mod:`docserver.tools` and return its text.
 
@@ -440,7 +472,12 @@ def _execute_chat_tool(
     *request_exclude_types* is the policy supplied in the HTTP request body
     (UI-driven exclusion). It is unioned with any exclude_types the model
     passes, so a UI-enforced policy always wins.
+
+    *scope* is the chat request's: every tool reads only its sources, and
+    ``get_bookmarks`` refuses a public scope (it is not offered there either,
+    see :func:`chat_tools_for`).
     """
+    allowed = scope.allowed_sources
     try:
         if tool_name == "search_docs":
             return tools.run_search_docs(
@@ -457,12 +494,14 @@ def _execute_chat_tool(
                 exclude_types=_merge_exclude_types(
                     tool_input.get("exclude_types"), request_exclude_types
                 ),
+                allowed_sources=allowed,
                 ingestion_running=_ingestion_running(),
             )
         if tool_name == "query_docs":
             return tools.run_query_docs(
                 kb,
                 CHAT_CAPS,
+                allowed_sources=allowed,
                 source=_str_arg(tool_input, "source") or None,
                 file_path_contains=_str_arg(tool_input, "file_path_contains") or None,
                 title_contains=_str_arg(tool_input, "title_contains") or None,
@@ -482,15 +521,17 @@ def _execute_chat_tool(
                 CHAT_CAPS,
                 _str_arg(tool_input, "doc_id"),
                 offset=_safe_int(tool_input.get("offset"), default=0, lo=0, hi=sys.maxsize),
+                allowed_sources=allowed,
             )
         if tool_name == "list_sources":
-            return tools.run_list_sources(kb, CHAT_CAPS)
+            return tools.run_list_sources(kb, CHAT_CAPS, allowed_sources=allowed)
         if tool_name == "get_bookmarks":
             return tools.run_get_bookmarks(
                 kb,
                 CHAT_CAPS,
                 _get_bookmarks(),
                 _str_arg(tool_input, "user_id", "default") or "default",
+                scope=scope,
             )
     except tools.ToolError as exc:
         return str(exc)
@@ -526,34 +567,42 @@ _bookmarks: BookmarkStore | None = None
 # bursty chat that re-allocates without changing the result. A short TTL
 # (60s) trades a small staleness window — bounded by the ingestion cadence
 # of ~30 min — for a per-request shortcut.
+#
+# One entry per scope, keyed by the scope's allowed sources (None for private):
+# the private inventory names every source, so it must never reach a public chat.
 _INVENTORY_CACHE_TTL_SECONDS = 60.0
 _inventory_cache_lock = threading.Lock()
-_inventory_cache: tuple[str, float] | None = None  # (rendered_inventory, expires_at_monotonic)
+# allowed_sources -> (rendered_inventory, expires_at_monotonic)
+_inventory_cache: dict[frozenset[str] | None, tuple[str, float]] = {}
 
 
-def _get_cached_inventory(kb: KnowledgeBase) -> str:
-    """Return the chat-system-prompt inventory string, with a short TTL cache."""
-    global _inventory_cache
+def _get_cached_inventory(kb: KnowledgeBase, allowed_sources: AllowedSources) -> str:
+    """Return the chat-system-prompt inventory of *allowed_sources*, with a short TTL cache."""
     now = time.monotonic()
     with _inventory_cache_lock:
-        if _inventory_cache is not None and _inventory_cache[1] > now:
-            return _inventory_cache[0]
+        cached = _inventory_cache.get(allowed_sources)
+        if cached is not None and cached[1] > now:
+            return cached[0]
     # Build outside the lock so concurrent chat requests don't serialize
     # on the table scan; the worst case is a few duplicate builds during
     # a cache miss, which is harmless.
-    doc_tree = kb.get_document_tree()
-    source_stats = {s["source"]: s for s in kb.get_sources_summary()}
+    doc_tree = kb.get_document_tree(allowed_sources=allowed_sources)
+    source_stats = {
+        s["source"]: s for s in kb.get_sources_summary(allowed_sources=allowed_sources)
+    }
     inventory = build_inventory_context(doc_tree, source_stats)
     with _inventory_cache_lock:
-        _inventory_cache = (inventory, time.monotonic() + _INVENTORY_CACHE_TTL_SECONDS)
+        _inventory_cache[allowed_sources] = (
+            inventory,
+            time.monotonic() + _INVENTORY_CACHE_TTL_SECONDS,
+        )
     return inventory
 
 
 def _invalidate_inventory_cache() -> None:
-    """Clear the cached inventory string. Called after a successful ingest."""
-    global _inventory_cache
+    """Clear every cached inventory string. Called after a successful ingest."""
     with _inventory_cache_lock:
-        _inventory_cache = None
+        _inventory_cache.clear()
 
 
 # Single shared Anthropic client. The SDK's underlying httpx client holds a
@@ -649,6 +698,10 @@ class _ChatRequest:
     # every search_docs / query_docs tool invocation regardless of what the
     # model passes — the UI toggle controls policy, not the model.
     exclude_types: list[str]
+    # The request's scope: the tools read only its sources, and the inventory,
+    # instructions and tool list are the ones for it.
+    scope: Scope
+    tools: list[dict[str, Any]]  # pyright: ignore[reportExplicitAny]
 
 
 async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse:
@@ -657,6 +710,7 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
     Returns a _ChatRequest on success, or a JSONResponse error to return directly.
     """
     kb = _get_kb()
+    scope = access_from_request(request).scope
     body: dict[str, Any] = await request.json()  # pyright: ignore[reportExplicitAny, reportAny]
     message: str = body.get("message", "")  # pyright: ignore[reportAny]
     if not message:
@@ -678,12 +732,12 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
     system_blocks: list[dict[str, Any]] = [  # pyright: ignore[reportExplicitAny]
         {
             "type": "text",
-            "text": f"Today's date is {current_date} (UTC).\n\n{CHAT_SYSTEM_INSTRUCTIONS}",
+            "text": f"Today's date is {current_date} (UTC).\n\n{chat_instructions(scope)}",
             "cache_control": {"type": "ephemeral"},
         },
     ]
 
-    inventory = await asyncio.to_thread(_get_cached_inventory, kb)
+    inventory = await asyncio.to_thread(_get_cached_inventory, kb, scope.allowed_sources)
 
     page_hint = ""
     if current_doc_id:
@@ -728,6 +782,8 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
         model=model,
         client=client,
         exclude_types=exclude_types,
+        scope=scope,
+        tools=chat_tools_for(scope),
     )
 
 
@@ -885,9 +941,29 @@ def _start_background_cycle(
 
 
 def create_mcp(config: Config) -> MCPServer:
-    """Create and return the MCPServer instance with all tools registered."""
-    source_names = [s.name for s in config.sources]
-    source_list = ", ".join(source_names) if source_names else "none configured yet"
+    """Create and return the MCPServer instance with all tools registered.
+
+    Every route and tool reads the request's scope (``AccessMiddleware``): the
+    REST routes through :func:`~docserver.access.access_from_request`, the tool
+    shells through :func:`~docserver.access.current_scope`, which they pass to
+    their bodies. A public scope sees only its sources, gets the same 404 for a
+    private name as for a missing one, and is refused every write and every
+    read of the owner's data (bookmarks, conversations, ingestion state).
+    """
+
+    def _visible_sources(scope: Scope) -> list[RepoSource]:
+        """The configured sources *scope* may see, in config order."""
+        allowed = scope.allowed_sources
+        return [s for s in config.sources if allowed is None or s.name in allowed]
+
+    def _refuse_public(what: str) -> JSONResponse:
+        """The one REST refusal of a public-scope request (``tools.public_refusal``)."""
+        return _json({"error": tools.public_refusal(what)}, 403)
+
+    def _require_private(scope: Scope, what: str) -> None:
+        """Raise :class:`~docserver.tools.NotInPublicScope` unless *scope* is private."""
+        if not scope.is_private:
+            raise tools.NotInPublicScope(what)
 
     server = MCPServer(
         "Documentation Server",
@@ -902,9 +978,10 @@ def create_mcp(config: Config) -> MCPServer:
             "- Self-hosted services and their configuration\n"
             "- Project architecture, design decisions, and development history\n"
             "- Past debugging sessions, incident notes, and operational runbooks\n\n"
-            f"Currently indexed sources: {source_list}\n\n"
+            # No source names here: every client gets these instructions, whatever
+            # its scope. list_sources names the sources the caller may search.
             "Start with search_docs for natural language questions, or list_sources "
-            "to see what documentation is available."
+            "to see which documentation sources you can search."
         ),
     )
 
@@ -947,14 +1024,60 @@ def create_mcp(config: Config) -> MCPServer:
             return "warning"
         return "healthy"
 
+    def _overall_status(chroma_ok: bool, labels: list[str], search: SearchHealth) -> str:
+        """``error`` if every source is error/unknown, ``degraded`` if any is
+        warning/error, Chroma is down or a recent search was degraded, else
+        ``healthy``."""
+        if not chroma_ok:
+            overall = "degraded"
+        elif not labels:
+            overall = "healthy"
+        elif all(s in ("error", "unknown") for s in labels):
+            overall = "error"
+        elif any(s in ("warning", "error") for s in labels):
+            overall = "degraded"
+        else:
+            overall = "healthy"
+        if _search_degraded_now(search) and overall == "healthy":
+            overall = "degraded"
+        return overall
+
+    def _chat_available() -> bool:
+        return _chat_model_valid and bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+    def _public_health(scope: Scope) -> dict[str, object]:
+        """``/health`` for a public scope: the overall status of its sources, whether
+        chat is available, and each visible source's name, ``repo_url`` and
+        ``branch`` (public repositories; the webapp's "View on GitHub" link).
+        No counts, errors, stats, ingestion progress or Chroma error."""
+        kb = _get_kb()
+        summary = kb.get_sources_summary(allowed_sources=scope.allowed_sources)
+        statuses = kb.get_source_statuses()
+        labels = [
+            _compute_source_status(statuses.get(s["source"]), config.poll_interval_seconds)
+            for s in summary
+        ]
+        chroma_ok, _ = kb.ping_chroma()
+        return {
+            "status": _overall_status(chroma_ok, labels, kb.search_health()),
+            "chat_available": _chat_available(),
+            "sources": [
+                {"source": s.name, "repo_url": s.github_url, "branch": s.branch}
+                for s in _visible_sources(scope)
+            ],
+        }
+
     @server.custom_route("/health", methods=["GET"])
-    async def health(_request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+    async def health(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         try:
+            scope = access_from_request(request).scope
+            if not scope.is_private:
+                return JSONResponse(await asyncio.to_thread(_public_health, scope))
             kb = _get_kb()
             ingester = _get_ingester()
             summary, last_check_times, source_statuses = await asyncio.to_thread(
                 lambda: (
-                    kb.get_sources_summary(),
+                    kb.get_sources_summary(allowed_sources=None),
                     ingester.get_last_check_times(),
                     kb.get_source_statuses(),
                 )
@@ -995,22 +1118,8 @@ def create_mcp(config: Config) -> MCPServer:
                     }
                 )
 
-            # Overall status: error if ALL sources are error/unknown,
-            # degraded if ANY source is warning/error or Chroma is down,
-            # else healthy.
-            if not chroma_ok:
-                overall = "degraded"
-            elif not per_source_labels:
-                overall = "healthy"
-            elif all(s in ("error", "unknown") for s in per_source_labels):
-                overall = "error"
-            elif any(s in ("warning", "error") for s in per_source_labels):
-                overall = "degraded"
-            else:
-                overall = "healthy"
             search = kb.search_health()
-            if _search_degraded_now(search) and overall == "healthy":
-                overall = "degraded"
+            overall = _overall_status(chroma_ok, per_source_labels, search)
 
             return JSONResponse(
                 {
@@ -1028,8 +1137,7 @@ def create_mcp(config: Config) -> MCPServer:
                     "current_progress": _get_supervisor().current_progress,
                     "chat_model_valid": _chat_model_valid,
                     "chat_model_error": _chat_model_error,
-                    "chat_available": _chat_model_valid
-                    and bool(os.environ.get("ANTHROPIC_API_KEY")),
+                    "chat_available": _chat_available(),
                     "search": search,
                 }
             )
@@ -1058,8 +1166,10 @@ def create_mcp(config: Config) -> MCPServer:
         Concurrency is owned by the supervisor — only one cycle runs at a
         time, and it does not matter whether the cycle was triggered by
         the scheduler or by this endpoint. A second /rescan during an
-        in-flight cycle returns 409.
+        in-flight cycle returns 409. A public scope gets 403.
         """
+        if not access_from_request(request).scope.can_write:
+            return _refuse_public("Rescanning sources")
         try:
             source = request.query_params.get("source", "")
             force = request.query_params.get("force", "").lower() == "true"
@@ -1075,19 +1185,20 @@ def create_mcp(config: Config) -> MCPServer:
     # ---- REST API for Web UI -------------------------------------------
 
     @server.custom_route("/api/tree", methods=["GET"])
-    async def api_tree(_request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
-        """Return document tree: sources → categories → documents."""
+    async def api_tree(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        """Return document tree: sources → categories → documents (the scope's sources)."""
         try:
             kb = _get_kb()
-            tree = await asyncio.to_thread(kb.get_document_tree)
+            allowed = access_from_request(request).scope.allowed_sources
+            tree = await asyncio.to_thread(kb.get_document_tree, allowed_sources=allowed)
             return _json(tree)
         except Exception:
             logger.exception("API tree failed.")
             return _json({"error": "Internal error"}, 500)
 
     @server.custom_route("/api/sources/tree", methods=["GET"])
-    async def api_sources_tree(_request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
-        """Return per-source file lists for every configured source.
+    async def api_sources_tree(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+        """Return per-source file lists for every configured source the scope may see.
 
         The webapp builds the nested folder tree client-side by splitting
         each ``file_path`` on ``/``. One network round-trip serves the
@@ -1095,13 +1206,19 @@ def create_mcp(config: Config) -> MCPServer:
         """
         try:
             kb = _get_kb()
+            scope = access_from_request(request).scope
             # Iterate configured sources rather than only those with rows in
             # the KB so newly-configured but not-yet-indexed sources still
             # appear in the webapp sidebar.
             payload = await asyncio.to_thread(
                 lambda: [
-                    {"source": src.name, "files": kb.get_source_files(src.name)}
-                    for src in config.sources
+                    {
+                        "source": src.name,
+                        "files": kb.get_source_files(
+                            src.name, allowed_sources=scope.allowed_sources
+                        ),
+                    }
+                    for src in _visible_sources(scope)
                 ]
             )
             return _json({"sources": payload})
@@ -1113,17 +1230,20 @@ def create_mcp(config: Config) -> MCPServer:
     async def api_source_tree(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Return parent-doc file list for one source.
 
-        404 if the source is not configured. An empty file list (configured
-        source with nothing indexed yet) returns 200 with ``"files": []``.
+        404 if the source is not configured or the scope may not see it (the
+        same body for both). An empty file list (configured source with
+        nothing indexed yet) returns 200 with ``"files": []``.
         """
         try:
             kb = _get_kb()
+            scope = access_from_request(request).scope
             raw_name: str = str(request.path_params["name"])  # pyright: ignore[reportAny]
             name = unquote(raw_name)
-            configured = {src.name for src in config.sources}
-            if name not in configured:
+            if name not in {src.name for src in _visible_sources(scope)}:
                 return _json({"error": "Source not found"}, 404)
-            files = await asyncio.to_thread(kb.get_source_files, name)
+            files = await asyncio.to_thread(
+                kb.get_source_files, name, allowed_sources=scope.allowed_sources
+            )
             return _json({"source": name, "files": files})
         except Exception:
             logger.exception("API source tree failed.")
@@ -1131,12 +1251,13 @@ def create_mcp(config: Config) -> MCPServer:
 
     @server.custom_route("/api/documents/{doc_id:path}", methods=["GET"])
     async def api_get_document(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
-        """Return a single document by ID (URL-encoded)."""
+        """Return a single document by ID (URL-encoded); 404 outside the scope."""
         try:
             kb = _get_kb()
+            allowed = access_from_request(request).scope.allowed_sources
             raw_doc_id: str = str(request.path_params["doc_id"])  # pyright: ignore[reportAny]
             doc_id = unquote(raw_doc_id)
-            doc = kb.get_document(doc_id)
+            doc = kb.get_document(doc_id, allowed_sources=allowed)
             if doc is None:
                 return _json({"error": "Not found"}, 404)
             return _json(doc)
@@ -1146,12 +1267,13 @@ def create_mcp(config: Config) -> MCPServer:
 
     @server.custom_route("/api/files/{doc_id:path}", methods=["GET"])
     async def api_get_file(request: Request) -> JSONResponse | FileResponse:  # pyright: ignore[reportUnusedFunction]
-        """Serve a raw file from disk by doc_id (e.g. for PDFs)."""
+        """Serve a raw file from disk by doc_id (e.g. for PDFs); 404 outside the scope."""
         try:
             kb = _get_kb()
+            scope = access_from_request(request).scope
             raw_file_doc_id: str = str(request.path_params["doc_id"])  # pyright: ignore[reportAny]
             doc_id = unquote(raw_file_doc_id)
-            doc = kb.get_document(doc_id)
+            doc = kb.get_document(doc_id, allowed_sources=scope.allowed_sources)
             if doc is None:
                 return _json({"error": "Not found"}, 404)
 
@@ -1160,12 +1282,12 @@ def create_mcp(config: Config) -> MCPServer:
 
             # Find the matching source config to resolve the repo root.
             repo_source = None
-            for src in config.sources:
+            for src in _visible_sources(scope):
                 if src.name == source_name:
                     repo_source = src
                     break
             if repo_source is None:
-                return _json({"error": "Source not found"}, 404)
+                return _json({"error": "Not found"}, 404)
 
             # Resolve the absolute path on disk.
             if repo_source.is_remote:
@@ -1205,10 +1327,12 @@ def create_mcp(config: Config) -> MCPServer:
         ``exclude_type``. Both forms are merged, trimmed and de-duplicated;
         type names are exact and case-sensitive. Each row is
         ``doc_id, source, file_path, title, created_at, modified_at, score,
-        snippet, type``.
+        snippet, type``. Only the scope's sources are searched, inside both L1
+        legs; a ``source`` outside the scope gives no rows, like an unknown one.
         """
         try:
             kb = _get_kb()
+            allowed = access_from_request(request).scope.allowed_sources
             params = request.query_params
             query = params.get("q", "")
             if not query:
@@ -1229,6 +1353,7 @@ def create_mcp(config: Config) -> MCPServer:
                 n_results=limit,
                 source_filter=source,
                 exclude_types=exclude_types,
+                allowed_sources=allowed,
             )
             duration_ms = int((time.monotonic() - t0) * 1000)
             logger.info(
@@ -1293,7 +1418,7 @@ def create_mcp(config: Config) -> MCPServer:
                 max_tokens=CHAT_MAX_TOKENS,
                 system=req.system_blocks,  # type: ignore[arg-type]
                 messages=req.messages,
-                tools=CHAT_TOOLS,  # type: ignore[arg-type]
+                tools=req.tools,  # type: ignore[arg-type]
             )
             _log_token_usage(response, iteration=0)
 
@@ -1315,6 +1440,7 @@ def create_mcp(config: Config) -> MCPServer:
                             block.name,
                             tool_input,
                             request_exclude_types=req.exclude_types,
+                            scope=req.scope,
                         )
                         tool_duration_ms = int((time.monotonic() - tool_t0) * 1000)
                         tool_call_count += 1
@@ -1351,7 +1477,7 @@ def create_mcp(config: Config) -> MCPServer:
                     max_tokens=CHAT_MAX_TOKENS,
                     system=req.system_blocks,  # type: ignore[arg-type]
                     messages=req.messages,
-                    tools=CHAT_TOOLS,  # type: ignore[arg-type]
+                    tools=req.tools,  # type: ignore[arg-type]
                 )
                 _log_token_usage(response, iteration=iterations)
 
@@ -1469,7 +1595,7 @@ def create_mcp(config: Config) -> MCPServer:
                     max_tokens=CHAT_MAX_TOKENS,
                     system=req.system_blocks,  # type: ignore[arg-type]
                     messages=req.messages,
-                    tools=CHAT_TOOLS,  # type: ignore[arg-type]
+                    tools=req.tools,  # type: ignore[arg-type]
                 )
                 _log_token_usage(response, iteration=0)
 
@@ -1497,6 +1623,7 @@ def create_mcp(config: Config) -> MCPServer:
                                 block.name,
                                 tool_input,
                                 req.exclude_types,
+                                scope=req.scope,
                             )
                             tool_duration_ms = int((time.monotonic() - tool_t0) * 1000)
                             logger.info(
@@ -1547,7 +1674,7 @@ def create_mcp(config: Config) -> MCPServer:
                         max_tokens=CHAT_MAX_TOKENS,
                         system=req.system_blocks,  # type: ignore[arg-type]
                         messages=req.messages,
-                        tools=CHAT_TOOLS,  # type: ignore[arg-type]
+                        tools=req.tools,  # type: ignore[arg-type]
                     )
                     _log_token_usage(response, iteration=iterations)
 
@@ -1635,10 +1762,15 @@ def create_mcp(config: Config) -> MCPServer:
         )
 
     # ---- Conversation API ------------------------------------------------
+    #
+    # Stored conversations are the owner's: a public scope can neither list,
+    # read nor delete them (403 with the public-demo message).
 
     @server.custom_route("/api/conversations", methods=["GET"])
-    async def api_list_conversations(_request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
+    async def api_list_conversations(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """List saved conversations, most recent first."""
+        if not access_from_request(request).scope.is_private:
+            return _refuse_public("Viewing saved conversations")
         try:
             conversations = _get_conversations()
             return _json(conversations.list_all())
@@ -1649,7 +1781,10 @@ def create_mcp(config: Config) -> MCPServer:
     @server.custom_route("/api/conversations/{conv_id}", methods=["GET", "DELETE"])
     async def api_conversation(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Get or delete a conversation."""
-
+        if not access_from_request(request).scope.is_private:
+            if request.method == "DELETE":
+                return _refuse_public("Deleting a conversation")
+            return _refuse_public("Viewing saved conversations")
         try:
             conversations = _get_conversations()
             raw_conv_id: str = str(request.path_params["conv_id"])  # pyright: ignore[reportAny]
@@ -1669,10 +1804,16 @@ def create_mcp(config: Config) -> MCPServer:
             return _json({"error": "Internal error"}, 500)
 
     # ---- Bookmarks API --------------------------------------------------
+    #
+    # Bookmarks are the owner's: every bookmark route, read or write, refuses a
+    # public scope (403 with the public-demo message).
 
     @server.custom_route("/api/bookmarks", methods=["GET"])
     async def api_list_bookmarks(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """List bookmarked documents, enriched with doc metadata."""
+        scope = access_from_request(request).scope
+        if not scope.is_private:
+            return _refuse_public("Viewing bookmarks")
         try:
             bookmarks_store = _get_bookmarks()
             kb = _get_kb()
@@ -1681,7 +1822,7 @@ def create_mcp(config: Config) -> MCPServer:
 
             enriched: list[dict[str, Scalar]] = []
             for bm in bookmarks:
-                doc = kb.get_document(bm["doc_id"])
+                doc = kb.get_document(bm["doc_id"], allowed_sources=scope.allowed_sources)
                 enriched.append(
                     {
                         "doc_id": bm["doc_id"],
@@ -1704,6 +1845,8 @@ def create_mcp(config: Config) -> MCPServer:
     @server.custom_route("/api/bookmarks", methods=["POST"])
     async def api_add_bookmark(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Add a bookmark. Body: {doc_id, user_id?}"""
+        if not access_from_request(request).scope.can_write:
+            return _refuse_public("Bookmarking a document")
         try:
             bookmarks_store = _get_bookmarks()
             body: dict[str, Any] = await request.json()  # pyright: ignore[reportExplicitAny, reportAny]
@@ -1720,6 +1863,8 @@ def create_mcp(config: Config) -> MCPServer:
     @server.custom_route("/api/bookmarks/check", methods=["POST"])
     async def api_check_bookmarks(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Bulk-check bookmark status. Body: {doc_ids: [...], user_id?}"""
+        if not access_from_request(request).scope.is_private:
+            return _refuse_public("Viewing bookmarks")
         try:
             bookmarks_store = _get_bookmarks()
             body: dict[str, Any] = await request.json()  # pyright: ignore[reportExplicitAny, reportAny]
@@ -1734,6 +1879,8 @@ def create_mcp(config: Config) -> MCPServer:
     @server.custom_route("/api/bookmarks/{doc_id:path}", methods=["DELETE"])
     async def api_remove_bookmark(request: Request) -> JSONResponse:  # pyright: ignore[reportUnusedFunction]
         """Remove a bookmark by doc_id."""
+        if not access_from_request(request).scope.can_write:
+            return _refuse_public("Removing a bookmark")
         try:
             bookmarks_store = _get_bookmarks()
             raw_doc_id: str = str(request.path_params["doc_id"])  # pyright: ignore[reportAny]
@@ -1752,8 +1899,16 @@ def create_mcp(config: Config) -> MCPServer:
     # which runs it on a worker thread and logs an mcp_tool_call event. The
     # shells carry the signatures and docstrings MCPServer publishes to
     # clients; the bodies do the blocking work.
+    #
+    # Each shell reads the request's scope (current_scope(), set by
+    # AccessMiddleware; it raises outside a request) and passes it to its body:
+    # the read tools see only the scope's sources, and ingestion_status, reindex
+    # and get_bookmarks refuse a public scope with NotInPublicScope, which
+    # _run_tool turns into an MCP error result.
 
-    def _search_docs_body(query: str, num_results: int, source: str, exclude_types: str) -> str:
+    def _search_docs_body(
+        scope: Scope, query: str, num_results: int, source: str, exclude_types: str
+    ) -> str:
         return tools.run_search_docs(
             _get_kb(),
             MCP_CAPS,
@@ -1761,6 +1916,7 @@ def create_mcp(config: Config) -> MCPServer:
             num_results=num_results,
             source=source or None,
             exclude_types=exclude_types,
+            allowed_sources=scope.allowed_sources,
             ingestion_running=_ingestion_running(),
         )
 
@@ -1792,10 +1948,17 @@ def create_mcp(config: Config) -> MCPServer:
                 documentation, journal, prompt, not-docs.
         """
         return await _run_tool(
-            "search_docs", _search_docs_body, query, num_results, source, exclude_types
+            "search_docs",
+            _search_docs_body,
+            current_scope(),
+            query,
+            num_results,
+            source,
+            exclude_types,
         )
 
     def _query_docs_body(
+        scope: Scope,
         source: str,
         file_path_contains: str,
         title_contains: str,
@@ -1810,6 +1973,7 @@ def create_mcp(config: Config) -> MCPServer:
         return tools.run_query_docs(
             _get_kb(),
             MCP_CAPS,
+            allowed_sources=scope.allowed_sources,
             source=source,
             file_path_contains=file_path_contains,
             title_contains=title_contains,
@@ -1864,6 +2028,7 @@ def create_mcp(config: Config) -> MCPServer:
         return await _run_tool(
             "query_docs",
             _query_docs_body,
+            current_scope(),
             source,
             file_path_contains,
             title_contains,
@@ -1876,9 +2041,14 @@ def create_mcp(config: Config) -> MCPServer:
             order_by,
         )
 
-    def _get_document_body(doc_id: str, offset: int, max_chars: int) -> str:
+    def _get_document_body(scope: Scope, doc_id: str, offset: int, max_chars: int) -> str:
         return tools.run_get_document(
-            _get_kb(), MCP_CAPS, doc_id, offset=offset, max_chars=max_chars
+            _get_kb(),
+            MCP_CAPS,
+            doc_id,
+            offset=offset,
+            max_chars=max_chars,
+            allowed_sources=scope.allowed_sources,
         )
 
     @server.tool(**_read_tool("Get a document"))
@@ -1901,21 +2071,24 @@ def create_mcp(config: Config) -> MCPServer:
             offset: Character offset to start from (default 0).
             max_chars: Characters per page (default 20000, at most 100000).
         """
-        return await _run_tool("get_document", _get_document_body, doc_id, offset, max_chars)
+        return await _run_tool(
+            "get_document", _get_document_body, current_scope(), doc_id, offset, max_chars
+        )
 
-    def _list_sources_body() -> str:
-        return tools.run_list_sources(_get_kb(), MCP_CAPS)
+    def _list_sources_body(scope: Scope) -> str:
+        return tools.run_list_sources(_get_kb(), MCP_CAPS, allowed_sources=scope.allowed_sources)
 
     @server.tool(**_read_tool("List sources"))
     async def list_sources() -> str:  # pyright: ignore[reportUnusedFunction]
-        """List all configured documentation sources and their indexing status.
+        """List the documentation sources you can search and their indexing status.
 
         Returns source names, file counts, chunk counts, and last indexed time.
         """
-        return await _run_tool("list_sources", _list_sources_body)
+        return await _run_tool("list_sources", _list_sources_body, current_scope())
 
-    def _ingestion_status_body() -> str:
-        summary = _get_kb().get_sources_summary()
+    def _ingestion_status_body(scope: Scope) -> str:
+        _require_private(scope, "Ingestion status")
+        summary = _get_kb().get_sources_summary(allowed_sources=None)
         supervisor = _get_supervisor()
         configured = [s.name for s in config.sources]
 
@@ -1950,9 +2123,11 @@ def create_mcp(config: Config) -> MCPServer:
         success (``last_ingestion``) and failure
         (``last_ingestion_failure``). Poll this after ``reindex``.
         """
-        return await _run_tool("ingestion_status", _ingestion_status_body)
+        return await _run_tool("ingestion_status", _ingestion_status_body, current_scope())
 
-    def _reindex_body(source: str, force: bool) -> str:
+    def _reindex_body(scope: Scope, source: str, force: bool) -> str:
+        # Refused before the name check, so a public caller learns no source names.
+        _require_private(scope, "Re-indexing")
         configured = [s.name for s in config.sources]
         if source and source not in configured:
             raise tools.ToolError(
@@ -1983,10 +2158,10 @@ def create_mcp(config: Config) -> MCPServer:
                 error.
             force: Re-embed every file, even unchanged ones.
         """
-        return await _run_tool("reindex", _reindex_body, source, force)
+        return await _run_tool("reindex", _reindex_body, current_scope(), source, force)
 
-    def _get_bookmarks_body(user_id: str) -> str:
-        return tools.run_get_bookmarks(_get_kb(), MCP_CAPS, _get_bookmarks(), user_id)
+    def _get_bookmarks_body(scope: Scope, user_id: str) -> str:
+        return tools.run_get_bookmarks(_get_kb(), MCP_CAPS, _get_bookmarks(), user_id, scope=scope)
 
     @server.tool(**_read_tool("Get bookmarks"))
     async def get_bookmarks(user_id: str = "default") -> str:  # pyright: ignore[reportUnusedFunction]
@@ -1998,7 +2173,7 @@ def create_mcp(config: Config) -> MCPServer:
         Args:
             user_id: User ID (default: 'default').
         """
-        return await _run_tool("get_bookmarks", _get_bookmarks_body, user_id)
+        return await _run_tool("get_bookmarks", _get_bookmarks_body, current_scope(), user_id)
 
     return server
 

@@ -220,6 +220,7 @@ def responses(client: TestClient) -> dict[str, list[Json]]:
         "PageContext": [conversation["page_context"]],
         "BookmarkEntry": bookmarks,
         "ScanTriggerResponse": [rescan],
+        "SessionInfo": [_ok(client.get("/api/session"))],
     }
 
 
@@ -237,6 +238,7 @@ _MAPPED = (
     "PageContext",
     "BookmarkEntry",
     "ScanTriggerResponse",
+    "SessionInfo",
 )
 
 _UNMAPPED: dict[str, str] = {
@@ -253,7 +255,7 @@ _UNMAPPED: dict[str, str] = {
 
 # Contracts C1 and C2 name the exact key set, so the server may not send a
 # key the webapp does not declare either.
-_EXACT = ("TreeDocument", "SearchResult")
+_EXACT = ("TreeDocument", "SearchResult", "SessionInfo")
 
 
 # ---------------------------------------------------------------------------

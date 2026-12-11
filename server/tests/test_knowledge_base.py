@@ -27,7 +27,7 @@ def test_upsert_and_get_document(kb):
         },
     )
 
-    doc = kb.get_document("src:readme.md")
+    doc = kb.get_document("src:readme.md", allowed_sources=None)
     assert doc is not None
     assert doc["title"] == "README"
     assert doc["source"] == "src"
@@ -78,7 +78,7 @@ def test_upgrades_from_pre_stage2_schema(tmp_path):
     # finds it.
     _kb = KnowledgeBase(str(data_dir))
     try:
-        doc = _kb.get_document("src:legacy.md")
+        doc = _kb.get_document("src:legacy.md", allowed_sources=None)
         assert doc is not None
         # Existing row gets the column default.
         assert doc["type"] == "documentation"
@@ -94,7 +94,7 @@ def test_default_type_is_documentation(kb):
         {"source": "src", "file_path": "readme.md", "title": "README", "is_chunk": False},
     )
 
-    doc = kb.get_document("src:readme.md")
+    doc = kb.get_document("src:readme.md", allowed_sources=None)
     assert doc is not None
     assert doc["type"] == "documentation"
 
@@ -112,7 +112,7 @@ def test_get_source_files_includes_type(kb):
             "type": "journal",
         },
     )
-    rows = kb.get_source_files("src")
+    rows = kb.get_source_files("src", allowed_sources=None)
     assert len(rows) == 1
     assert rows[0]["type"] == "journal"
 
@@ -139,7 +139,7 @@ def test_get_source_files_includes_line_count(kb):
             "is_chunk": False,
         },
     )
-    rows = {r["file_path"]: r for r in kb.get_source_files("src")}
+    rows = {r["file_path"]: r for r in kb.get_source_files("src", allowed_sources=None)}
     assert rows["docs/three.md"]["line_count"] == 3
     assert rows["docs/empty.md"]["line_count"] == 0
 
@@ -169,12 +169,12 @@ def test_query_documents_exclude_types(kb):
         },
     )
 
-    docs = kb.query_documents(source="src", exclude_types=["journal"])
+    docs = kb.query_documents(source="src", exclude_types=["journal"], allowed_sources=None)
     titles = {d["title"] for d in docs}
     assert titles == {"README"}
 
     # Sanity: with no exclude, both are returned.
-    all_docs = kb.query_documents(source="src")
+    all_docs = kb.query_documents(source="src", allowed_sources=None)
     assert {d["title"] for d in all_docs} == {"Journal", "README"}
 
 
@@ -208,13 +208,13 @@ def test_search_exclude_types_bm25(kb):
     )
 
     # Excluding 'journal' should leave only the docs chunk.
-    results = kb._bm25_search_chunks("strava", exclude_types=["journal"])
+    results = kb._bm25_search_chunks("strava", exclude_types=["journal"], allowed_sources=None)
     doc_ids = [r["doc_id"] for r in results]
     assert "src:docs/strava.md#chunk0" in doc_ids
     assert "src:journal/note.md#chunk0" not in doc_ids
 
     # Without the filter both should appear.
-    all_results = kb._bm25_search_chunks("strava")
+    all_results = kb._bm25_search_chunks("strava", allowed_sources=None)
     all_ids = {r["doc_id"] for r in all_results}
     assert all_ids == {"src:docs/strava.md#chunk0", "src:journal/note.md#chunk0"}
 
@@ -248,7 +248,7 @@ def test_search_exclude_types_dense(kb):
         },
     )
 
-    results = kb._dense_search("laundry", exclude_types=["not-docs"])
+    results = kb._dense_search("laundry", exclude_types=["not-docs"], allowed_sources=None)
     doc_ids = {r["doc_id"] for r in results}
     assert "src:notes.md#chunk0" not in doc_ids
     assert "src:guide.md#chunk0" in doc_ids
@@ -296,8 +296,8 @@ global_rules:
     # First run: stored hash absent, so backfill fires and reclassifies the journal doc.
     updated = kb.backfill_types_if_needed(cfg, str(config_path))
     assert updated == 1
-    journal_doc = kb.get_document("src:journal/2026-05-13.md")
-    readme_doc = kb.get_document("src:README.md")
+    journal_doc = kb.get_document("src:journal/2026-05-13.md", allowed_sources=None)
+    readme_doc = kb.get_document("src:README.md", allowed_sources=None)
     assert journal_doc is not None
     assert readme_doc is not None
     assert journal_doc["type"] == "journal"
@@ -321,7 +321,7 @@ global_rules:
     cfg2 = load_doc_types_config(str(config_path))
     updated_after_edit = kb.backfill_types_if_needed(cfg2, str(config_path))
     assert updated_after_edit == 1
-    readme_doc_after = kb.get_document("src:README.md")
+    readme_doc_after = kb.get_document("src:README.md", allowed_sources=None)
     assert readme_doc_after is not None
     assert readme_doc_after["type"] == "journal"
 
@@ -375,7 +375,7 @@ global_rules:
     # legacy hash, so backfill must run.
     updated = kb.backfill_types_if_needed(cfg, str(config_path))
     assert updated == 1
-    journal_doc = kb.get_document("src:journal/2026-05-18.md")
+    journal_doc = kb.get_document("src:journal/2026-05-18.md", allowed_sources=None)
     assert journal_doc is not None
     assert journal_doc["type"] == "journal"
 
@@ -420,7 +420,7 @@ def test_backfill_reclassifies_when_no_config_after_legacy_empty_hash(kb, tmp_pa
 
     updated = kb.backfill_types_if_needed(cfg, missing_path)
     assert updated == 1
-    journal_doc = kb.get_document("src:journal/2026-05-18.md")
+    journal_doc = kb.get_document("src:journal/2026-05-18.md", allowed_sources=None)
     assert journal_doc is not None
     assert journal_doc["type"] == "journal"
 
@@ -456,7 +456,7 @@ def test_upsert_chunk_and_search(kb):
         },
     )
 
-    results = kb.search("home server network")
+    results = kb.search("home server network", allowed_sources=None)
     assert len(results) >= 1
     assert "home server" in results[0]["content"].lower()
 
@@ -468,7 +468,7 @@ def test_delete_document(kb):
         {"source": "src", "file_path": "test.md", "is_chunk": False},
     )
     kb.delete_document("src:test.md")
-    assert kb.get_document("src:test.md") is None
+    assert kb.get_document("src:test.md", allowed_sources=None) is None
 
 
 def test_get_all_doc_ids_for_source(kb):
@@ -500,7 +500,7 @@ def test_query_documents_filters_chunks(kb):
         },
     )
 
-    docs = kb.query_documents(source="src")
+    docs = kb.query_documents(source="src", allowed_sources=None)
     assert len(docs) == 1
     assert docs[0]["doc_id"] == "src:doc.md"
 
@@ -513,7 +513,7 @@ def test_get_sources_summary(kb):
         {"source": "src", "file_path": "a.md", "chunk_index": 0, "is_chunk": True},
     )
 
-    summary = kb.get_sources_summary()
+    summary = kb.get_sources_summary(allowed_sources=None)
     assert len(summary) == 1
     assert summary[0]["source"] == "src"
     assert summary[0]["file_count"] == 1
@@ -538,7 +538,7 @@ def test_get_source_files_returns_only_parents(kb):
         },
     )
 
-    files = kb.get_source_files("src")
+    files = kb.get_source_files("src", allowed_sources=None)
     assert [f["doc_id"] for f in files] == ["src:a.md"]
     assert files[0]["file_path"] == "a.md"
     assert files[0]["title"] == "A"
@@ -561,13 +561,13 @@ def test_get_source_files_filters_by_source(kb):
         {"source": "b", "file_path": "three.md", "is_chunk": False},
     )
 
-    files = kb.get_source_files("a")
+    files = kb.get_source_files("a", allowed_sources=None)
     assert [f["file_path"] for f in files] == ["one.md", "two.md"]
 
-    files_b = kb.get_source_files("b")
+    files_b = kb.get_source_files("b", allowed_sources=None)
     assert [f["file_path"] for f in files_b] == ["three.md"]
 
-    files_missing = kb.get_source_files("nonexistent")
+    files_missing = kb.get_source_files("nonexistent", allowed_sources=None)
     assert files_missing == []
 
 
@@ -589,7 +589,7 @@ def test_get_source_files_ordered_by_file_path(kb):
         {"source": "src", "file_path": "docs/nested.md", "is_chunk": False},
     )
 
-    files = kb.get_source_files("src")
+    files = kb.get_source_files("src", allowed_sources=None)
     assert [f["file_path"] for f in files] == ["alpha.md", "docs/nested.md", "zeta.md"]
 
 
@@ -617,7 +617,7 @@ def test_search_with_source_filter(kb):
         },
     )
 
-    results = kb.search("python programming", source_filter="a")
+    results = kb.search("python programming", source_filter="a", allowed_sources=None)
     assert all(r["metadata"]["source"] == "a" for r in results)
 
 
@@ -634,7 +634,7 @@ def test_query_documents_file_path_contains(kb):
         {"source": "src", "file_path": "storage/disks.md", "title": "Disks", "is_chunk": False},
     )
 
-    docs = kb.query_documents(file_path_contains="networking")
+    docs = kb.query_documents(file_path_contains="networking", allowed_sources=None)
     assert len(docs) == 1
     assert docs[0]["file_path"] == "networking/ports.md"
 
@@ -664,7 +664,7 @@ def test_query_documents_created_before(kb):
         },
     )
 
-    docs = kb.query_documents(created_before="2025-01-01")
+    docs = kb.query_documents(created_before="2025-01-01", allowed_sources=None)
     assert len(docs) == 1
     assert docs[0]["doc_id"] == "src:old.md"
 
@@ -706,7 +706,10 @@ def test_query_documents_combined_filters(kb):
     )
 
     docs = kb.query_documents(
-        source="alpha", file_path_contains="setup", created_before="2025-01-01"
+        source="alpha",
+        file_path_contains="setup",
+        created_before="2025-01-01",
+        allowed_sources=None,
     )
     assert len(docs) == 1
     assert docs[0]["doc_id"] == "alpha:docs/setup.md"
@@ -800,21 +803,21 @@ def test_rename_source(kb):
     assert count == 2
 
     # Old IDs should be gone
-    assert kb.get_document("old-name:readme.md") is None
-    assert kb.get_document("old-name:readme.md#chunk0") is None
+    assert kb.get_document("old-name:readme.md", allowed_sources=None) is None
+    assert kb.get_document("old-name:readme.md#chunk0", allowed_sources=None) is None
     assert kb.get_all_doc_ids_for_source("old-name") == set()
 
     # New IDs should exist with updated source
-    doc = kb.get_document("new-name:readme.md")
+    doc = kb.get_document("new-name:readme.md", allowed_sources=None)
     assert doc is not None
     assert doc["source"] == "new-name"
 
-    chunk = kb.get_document("new-name:readme.md#chunk0")
+    chunk = kb.get_document("new-name:readme.md#chunk0", allowed_sources=None)
     assert chunk is not None
     assert chunk["source"] == "new-name"
 
     # ChromaDB search should find the chunk under the new source
-    results = kb.search("documentation project", source_filter="new-name")
+    results = kb.search("documentation project", source_filter="new-name", allowed_sources=None)
     assert len(results) >= 1
     assert results[0]["metadata"]["source"] == "new-name"
 
@@ -854,7 +857,7 @@ def test_get_document_tree(kb):
         {"source": "alpha", "file_path": "docs/setup.md", "chunk_index": 0, "is_chunk": True},
     )
 
-    tree = kb.get_document_tree()
+    tree = kb.get_document_tree(allowed_sources=None)
     assert len(tree) == 2
     assert tree[0]["source"] == "alpha"
     assert len(tree[0]["root_docs"]) == 0
@@ -885,7 +888,7 @@ def test_get_document_tree_engineering_team(kb):
         {"source": "proj", "file_path": "docs/guide.md", "title": "Guide", "is_chunk": False},
     )
 
-    tree = kb.get_document_tree()
+    tree = kb.get_document_tree(allowed_sources=None)
     assert len(tree) == 1
     src = tree[0]
     assert len(src["engineering_team"]) == 1
@@ -917,7 +920,7 @@ def test_get_document_tree_root_docs(kb):
         },
     )
 
-    tree = kb.get_document_tree()
+    tree = kb.get_document_tree(allowed_sources=None)
     assert len(tree) == 1
     src = tree[0]
     assert src["source"] == "proj"
@@ -945,7 +948,7 @@ def test_get_document_tree_pdf_category(kb):
         {"source": "proj", "file_path": "docs/guide.md", "title": "Guide", "is_chunk": False},
     )
 
-    tree = kb.get_document_tree()
+    tree = kb.get_document_tree(allowed_sources=None)
     assert len(tree) == 1
     src = tree[0]
     assert len(src["pdf"]) == 2
@@ -983,7 +986,7 @@ def test_get_document_tree_skills_category(kb):
         {"source": "nanoclaw", "file_path": "docs/guide.md", "title": "Guide", "is_chunk": False},
     )
 
-    tree = kb.get_document_tree()
+    tree = kb.get_document_tree(allowed_sources=None)
     assert len(tree) == 1
     src = tree[0]
     assert len(src["skills"]) == 2
@@ -1028,7 +1031,7 @@ def test_get_document_tree_runbooks_category(kb):
         },
     )
 
-    tree = kb.get_document_tree()
+    tree = kb.get_document_tree(allowed_sources=None)
     assert len(tree) == 1
     src = tree[0]
     assert len(src["runbooks"]) == 2
@@ -1072,12 +1075,12 @@ def test_get_full_document_reassembles_chunks(kb):
     )
 
     # get_document returns empty content for parent
-    raw = kb.get_document("src:guide.md")
+    raw = kb.get_document("src:guide.md", allowed_sources=None)
     assert raw is not None
     assert raw["content"] == ""
 
     # get_full_document reassembles from chunks
-    full = kb.get_full_document("src:guide.md")
+    full = kb.get_full_document("src:guide.md", allowed_sources=None)
     assert full is not None
     assert "First chunk content" in full["content"]
     assert "Second chunk content" in full["content"]
@@ -1086,7 +1089,7 @@ def test_get_full_document_reassembles_chunks(kb):
 
 def test_get_full_document_not_found(kb):
     """get_full_document should return None for nonexistent doc."""
-    assert kb.get_full_document("nonexistent:doc.md") is None
+    assert kb.get_full_document("nonexistent:doc.md", allowed_sources=None) is None
 
 
 def test_search_documents_deduplicates(kb):
@@ -1121,7 +1124,7 @@ def test_search_documents_deduplicates(kb):
         },
     )
 
-    results = kb.search_documents("Python programming")
+    results = kb.search_documents("Python programming", allowed_sources=None)
     # Should only get one result (the parent doc), not two chunk hits
     parent_ids = [r["doc_id"] for r in results]
     assert parent_ids.count("src:guide.md") == 1
@@ -1153,11 +1156,11 @@ def test_delete_source_documents(kb):
 
     # Alpha should be gone
     assert kb.get_all_doc_ids_for_source("alpha") == set()
-    assert kb.get_document("alpha:one.md") is None
+    assert kb.get_document("alpha:one.md", allowed_sources=None) is None
 
     # Beta should remain
     assert kb.get_all_doc_ids_for_source("beta") == {"beta:two.md", "beta:two.md#chunk0"}
-    assert kb.get_document("beta:two.md") is not None
+    assert kb.get_document("beta:two.md", allowed_sources=None) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1210,12 +1213,12 @@ def test_upsert_documents_batch_sqlite_and_chroma(kb):
     kb.upsert_documents_batch(items)
 
     # All three should be in SQLite.
-    assert kb.get_document("src:doc.md") is not None
-    assert kb.get_document("src:doc.md#chunk0") is not None
-    assert kb.get_document("src:doc.md#chunk1") is not None
+    assert kb.get_document("src:doc.md", allowed_sources=None) is not None
+    assert kb.get_document("src:doc.md#chunk0", allowed_sources=None) is not None
+    assert kb.get_document("src:doc.md#chunk1", allowed_sources=None) is not None
 
     # Chunks should be searchable in ChromaDB.
-    results = kb.search("firewall port")
+    results = kb.search("firewall port", allowed_sources=None)
     assert len(results) >= 1
     assert any("firewall" in r["content"].lower() for r in results)
 
@@ -1223,7 +1226,7 @@ def test_upsert_documents_batch_sqlite_and_chroma(kb):
 def test_upsert_documents_batch_empty(kb):
     """Batch upsert with an empty list is a no-op."""
     kb.upsert_documents_batch([])
-    assert kb.get_sources_summary() == []
+    assert kb.get_sources_summary(allowed_sources=None) == []
 
 
 def test_upsert_documents_batch_replaces_existing(kb):
@@ -1244,7 +1247,7 @@ def test_upsert_documents_batch_replaces_existing(kb):
         ]
     )
 
-    doc = kb.get_document("src:readme.md")
+    doc = kb.get_document("src:readme.md", allowed_sources=None)
     assert doc["title"] == "New"
     assert doc["content"] == "New content"
 
@@ -1286,7 +1289,7 @@ def test_bm25_finds_rare_token(kb):
         },
     )
 
-    results = kb._bm25_search_chunks("strava")
+    results = kb._bm25_search_chunks("strava", allowed_sources=None)
     assert results, "BM25 should return at least one result for 'strava'"
     assert results[0]["doc_id"] == "src:strava.md#chunk0"
     assert "strava" in results[0]["content"].lower()
@@ -1307,7 +1310,7 @@ def test_bm25_title_match(kb):
         },
     )
 
-    results = kb._bm25_search_chunks("Kubernetes")
+    results = kb._bm25_search_chunks("Kubernetes", allowed_sources=None)
     assert len(results) == 1
     assert results[0]["doc_id"] == "src:doc.md#chunk0"
 
@@ -1327,7 +1330,7 @@ def test_bm25_source_filter(kb):
             },
         )
 
-    results = kb._bm25_search_chunks("Docker", source_filter="alpha")
+    results = kb._bm25_search_chunks("Docker", source_filter="alpha", allowed_sources=None)
     assert len(results) == 1
     assert results[0]["metadata"]["source"] == "alpha"
 
@@ -1347,11 +1350,11 @@ def test_bm25_query_sanitization_no_syntax_error(kb):
     )
 
     # None of these should raise.
-    _ = kb._bm25_search_chunks('"foo*bar"')
-    _ = kb._bm25_search_chunks("(unclosed paren")
-    _ = kb._bm25_search_chunks("-leading-minus")
-    _ = kb._bm25_search_chunks("")  # empty query
-    _ = kb._bm25_search_chunks("   ")  # whitespace-only
+    _ = kb._bm25_search_chunks('"foo*bar"', allowed_sources=None)
+    _ = kb._bm25_search_chunks("(unclosed paren", allowed_sources=None)
+    _ = kb._bm25_search_chunks("-leading-minus", allowed_sources=None)
+    _ = kb._bm25_search_chunks("", allowed_sources=None)  # empty query
+    _ = kb._bm25_search_chunks("   ", allowed_sources=None)  # whitespace-only
 
 
 def test_delete_propagates_to_fts(kb):
@@ -1367,10 +1370,14 @@ def test_delete_propagates_to_fts(kb):
             "is_chunk": True,
         },
     )
-    assert kb._bm25_search_chunks("zxqwerty"), "BM25 should find the chunk before delete"
+    assert kb._bm25_search_chunks("zxqwerty", allowed_sources=None), (
+        "BM25 should find the chunk before delete"
+    )
 
     kb.delete_document("src:doc.md#chunk0")
-    assert kb._bm25_search_chunks("zxqwerty") == [], "BM25 should not find chunk after delete"
+    assert kb._bm25_search_chunks("zxqwerty", allowed_sources=None) == [], (
+        "BM25 should not find chunk after delete"
+    )
 
 
 def test_delete_source_propagates_to_fts(kb):
@@ -1400,7 +1407,7 @@ def test_delete_source_propagates_to_fts(kb):
 
     kb.delete_source_documents("alpha")
 
-    results = kb._bm25_search_chunks("zxqwerty")
+    results = kb._bm25_search_chunks("zxqwerty", allowed_sources=None)
     sources_returned = {str(r["metadata"]["source"]) for r in results}
     assert sources_returned == {"beta"}
 
@@ -1430,7 +1437,7 @@ def test_fts_backfill_on_existing_db(tmp_path):
 
     kb2 = KnowledgeBase(str(kb_dir))
     try:
-        results = kb2._bm25_search_chunks("zxqwerty")
+        results = kb2._bm25_search_chunks("zxqwerty", allowed_sources=None)
         assert len(results) == 1
         assert results[0]["doc_id"] == "src:doc.md#chunk0"
     finally:
@@ -1520,7 +1527,7 @@ def test_search_documents_strava_reproduction(kb):
         },
     )
 
-    results = kb.search_documents("strava", source_filter="journal")
+    results = kb.search_documents("strava", source_filter="journal", allowed_sources=None)
     assert results, "search_documents should return at least one hit"
     assert results[0]["doc_id"] == "journal:journal/strava-import.md", (
         f"Top result should be the strava doc, got {results[0]['doc_id']}"
@@ -1692,10 +1699,13 @@ def test_search_documents_exclude_types(kb):
         "Strava integration documentation and setup",
     )
 
-    unfiltered = {r["doc_id"] for r in kb.search_documents("strava")}
+    unfiltered = {r["doc_id"] for r in kb.search_documents("strava", allowed_sources=None)}
     assert unfiltered == {"src:journal/ride.md", "src:docs/strava.md"}
 
-    filtered = {r["doc_id"] for r in kb.search_documents("strava", exclude_types=["journal"])}
+    filtered = {
+        r["doc_id"]
+        for r in kb.search_documents("strava", exclude_types=["journal"], allowed_sources=None)
+    }
     assert filtered == {"src:docs/strava.md"}
 
 
@@ -1709,7 +1719,7 @@ def test_search_documents_returns_type(kb):
         "journal",
         "Strava activity sync notes for today's ride",
     )
-    results = kb.search_documents("strava")
+    results = kb.search_documents("strava", allowed_sources=None)
     assert len(results) == 1
     row = results[0]
     assert row["type"] == "journal"
@@ -1737,7 +1747,7 @@ def test_search_documents_reads_parent_metadata_without_get_document(kb):
         "Strava integration documentation and setup",
     )
     with patch.object(kb, "get_document", side_effect=AssertionError("get_document called")):
-        results = kb.search_documents("strava")
+        results = kb.search_documents("strava", allowed_sources=None)
     assert [r["doc_id"] for r in results] == ["src:docs/strava.md"]
     assert results[0]["created_at"] == "2025-01-02T00:00:00+00:00"
 
@@ -1758,7 +1768,7 @@ def test_get_source_files_includes_created_at_size_source(kb):
             "type": "documentation",
         },
     )
-    rows = kb.get_source_files("src")
+    rows = kb.get_source_files("src", allowed_sources=None)
     assert len(rows) == 1
     assert rows[0] == {
         "doc_id": "src:docs/a.md",
@@ -1812,11 +1822,14 @@ def test_search_documents_excludes_chunk_with_no_chroma_type(kb):
     _strip_chroma_type(kb, "src:docs/strava.md#chunk0")
 
     # The dense leg on its own still returns the untyped chunk...
-    dense_ids = {r["doc_id"] for r in kb._dense_search("strava", exclude_types=["documentation"])}
+    dense_ids = {
+        r["doc_id"]
+        for r in kb._dense_search("strava", exclude_types=["documentation"], allowed_sources=None)
+    }
     assert "src:docs/strava.md#chunk0" in dense_ids
 
     # ...but search_documents drops it, because its SQLite type is excluded.
-    results = kb.search_documents("strava", exclude_types=["documentation"])
+    results = kb.search_documents("strava", exclude_types=["documentation"], allowed_sources=None)
     assert [r["doc_id"] for r in results] == ["src:journal/ride.md"]
     assert all(r["type"] != "documentation" for r in results)
 
@@ -1841,7 +1854,7 @@ def test_search_excludes_chunk_with_no_chroma_type(kb):
     )
     _strip_chroma_type(kb, "src:docs/strava.md#chunk0")
 
-    results = kb.search("strava", exclude_types=["documentation"])
+    results = kb.search("strava", exclude_types=["documentation"], allowed_sources=None)
     assert [r["doc_id"] for r in results] == ["src:journal/ride.md#chunk0"]
 
 
@@ -1874,7 +1887,7 @@ def test_search_detailed_reports_stage_timings(kb):
     from docserver.knowledge_base import SearchOutcome, SearchTimings
 
     _seed_telemetry_corpus(kb)
-    outcome = kb.search_detailed("prometheus scrape interval", n_results=5)
+    outcome = kb.search_detailed("prometheus scrape interval", n_results=5, allowed_sources=None)
 
     assert isinstance(outcome, SearchOutcome)
     assert isinstance(outcome.timings, SearchTimings)
@@ -1896,7 +1909,9 @@ def test_search_detailed_reports_stage_timings(kb):
 
 def test_search_documents_detailed_reports_stage_timings(kb):
     _seed_telemetry_corpus(kb)
-    outcome = kb.search_documents_detailed("prometheus scrape interval", n_results=5)
+    outcome = kb.search_documents_detailed(
+        "prometheus scrape interval", n_results=5, allowed_sources=None
+    )
 
     assert outcome.degraded == []
     assert outcome.results[0]["doc_id"] == "src:docs/prometheus.md"
@@ -1908,10 +1923,13 @@ def test_search_wrapper_unchanged(kb):
     """search() and search_documents() return exactly what the detailed calls do."""
     _seed_telemetry_corpus(kb)
 
-    assert kb.search("prometheus", n_results=5) == kb.search_detailed("prometheus", 5).results
     assert (
-        kb.search_documents("prometheus", n_results=5)
-        == kb.search_documents_detailed("prometheus", 5).results
+        kb.search("prometheus", n_results=5, allowed_sources=None)
+        == kb.search_detailed("prometheus", 5, allowed_sources=None).results
+    )
+    assert (
+        kb.search_documents("prometheus", n_results=5, allowed_sources=None)
+        == kb.search_documents_detailed("prometheus", 5, allowed_sources=None).results
     )
 
 
@@ -1920,17 +1938,17 @@ def test_search_detailed_reports_degraded_stages(kb):
     _seed_telemetry_corpus(kb)
 
     with patch.object(kb._collection, "query", side_effect=RuntimeError("chroma down")):
-        outcome = kb.search_detailed("prometheus", n_results=5)
+        outcome = kb.search_detailed("prometheus", n_results=5, allowed_sources=None)
     assert "dense" in outcome.degraded
     assert outcome.timings.dense_n == 0
     assert outcome.results, "the BM25 leg still answers"
 
     with patch.object(type(kb._embedding_fn), "__call__", side_effect=RuntimeError("onnx")):
-        outcome = kb.search_detailed("prometheus", n_results=5)
+        outcome = kb.search_detailed("prometheus", n_results=5, allowed_sources=None)
     assert "embed" in outcome.degraded
 
     with patch("docserver.reranker.OnnxCrossEncoder._rerank", side_effect=RuntimeError("x")):
-        outcome = kb.search_detailed("prometheus", n_results=5)
+        outcome = kb.search_detailed("prometheus", n_results=5, allowed_sources=None)
     assert "rerank" in outcome.degraded
     assert outcome.results
 
@@ -1951,16 +1969,20 @@ def test_search_survives_reranker_constructor_failure(kb, monkeypatch):
 
     monkeypatch.setattr(reranker_module.OnnxCrossEncoder, "__init__", _broken_init)
 
-    outcome = kb.search_detailed("prometheus scrape interval", n_results=5)
+    outcome = kb.search_detailed("prometheus scrape interval", n_results=5, allowed_sources=None)
     assert "rerank" in outcome.degraded
     assert outcome.timings.rerank_cold is True
     l1_order = [
         r["doc_id"]
-        for r in kb._l1_candidates("prometheus scrape interval", None, None, SearchTimings(), [])
+        for r in kb._l1_candidates(
+            "prometheus scrape interval", None, None, SearchTimings(), [], allowed_sources=None
+        )
     ][:5]
     assert [r["doc_id"] for r in outcome.results] == l1_order
 
-    docs = kb.search_documents_detailed("prometheus scrape interval", n_results=5)
+    docs = kb.search_documents_detailed(
+        "prometheus scrape interval", n_results=5, allowed_sources=None
+    )
     assert "rerank" in docs.degraded
     assert docs.results[0]["doc_id"] == "src:docs/prometheus.md"
 
@@ -1989,7 +2011,7 @@ def test_bm25_or_semantics(kb):
     """A chunk matching only some query words is still a BM25 candidate."""
     _seed_chunk(kb, "src:prom.md#chunk0", "Prometheus scrapes every target each 30 seconds.")
 
-    hits = kb._bm25_search_chunks("how is prometheus configured")
+    hits = kb._bm25_search_chunks("how is prometheus configured", allowed_sources=None)
     assert [h["doc_id"] for h in hits] == ["src:prom.md#chunk0"]
 
 
@@ -1997,7 +2019,7 @@ def test_bm25_or_semantics_ranks_more_matches_first(kb):
     _seed_chunk(kb, "src:a.md#chunk0", "Prometheus is the metrics server.")
     _seed_chunk(kb, "src:b.md#chunk0", "Prometheus is configured in prometheus.yml.")
 
-    hits = kb._bm25_search_chunks("how is prometheus configured")
+    hits = kb._bm25_search_chunks("how is prometheus configured", allowed_sources=None)
     assert hits[0]["doc_id"] == "src:b.md#chunk0"
 
 
@@ -2021,7 +2043,7 @@ def test_bm25_question_mark_and_punctuation(kb, caplog, query: str, expected: st
 
     degraded: list[str] = []
     with caplog.at_level("ERROR", logger="docserver.knowledge_base"):
-        hits = kb._bm25_search_chunks(query, degraded=degraded)
+        hits = kb._bm25_search_chunks(query, degraded=degraded, allowed_sources=None)
 
     assert degraded == []
     assert not [r for r in caplog.records if getattr(r, "event", None) == "bm25_search_failed"]
@@ -2034,7 +2056,9 @@ def test_bm25_stopword_only_query_falls_back(kb):
 
     assert _sanitize_fts_query("how is it") == '"how" OR "is" OR "it"'
     _seed_chunk(kb, "src:it.md#chunk0", "How it works: the scheduler is simple.")
-    assert [h["doc_id"] for h in kb._bm25_search_chunks("how is it")] == ["src:it.md#chunk0"]
+    assert [h["doc_id"] for h in kb._bm25_search_chunks("how is it", allowed_sources=None)] == [
+        "src:it.md#chunk0"
+    ]
 
 
 def test_sanitize_fts_query_shape():
@@ -2052,7 +2076,7 @@ def test_bm25_nul_byte_does_not_fail(kb):
     """A NUL byte, the last input FTS5 rejected, is treated as a separator."""
     _seed_chunk(kb, "src:nul.md#chunk0", "Grafana alerting setup.")
     degraded: list[str] = []
-    hits = kb._bm25_search_chunks("grafana\x00alerting", degraded=degraded)
+    hits = kb._bm25_search_chunks("grafana\x00alerting", degraded=degraded, allowed_sources=None)
     assert degraded == []
     assert [h["doc_id"] for h in hits] == ["src:nul.md#chunk0"]
 
@@ -2067,7 +2091,7 @@ def test_bm25_hit_metadata_has_file_path(kb):
         total_chunks=3,
         section_path="Guide > Grafana",
     )
-    hit = kb._bm25_search_chunks("grafana")[0]
+    hit = kb._bm25_search_chunks("grafana", allowed_sources=None)[0]
     assert hit["metadata"]["file_path"] == "docs/guide.md"
     assert hit["metadata"]["section_path"] == "Guide > Grafana"
     assert hit["metadata"]["chunk_index"] == 2
@@ -2095,9 +2119,9 @@ def _seed_dated(
 def test_query_documents_modified_after(kb):
     _seed_dated(kb, "src:old.md", "2026-11-01T00:00:00+00:00")
     _seed_dated(kb, "src:new.md", "2026-12-05T00:00:00+00:00")
-    docs = kb.query_documents(modified_after="2026-12-01")
+    docs = kb.query_documents(modified_after="2026-12-01", allowed_sources=None)
     assert [d["doc_id"] for d in docs] == ["src:new.md"]
-    docs = kb.query_documents(modified_before="2026-12-01")
+    docs = kb.query_documents(modified_before="2026-12-01", allowed_sources=None)
     assert [d["doc_id"] for d in docs] == ["src:old.md"]
 
 
@@ -2105,17 +2129,19 @@ def test_query_documents_order_by_modified(kb):
     _seed_dated(kb, "src:b.md", "2026-12-03T00:00:00+00:00", created_at="2022-01-01T00:00:00")
     _seed_dated(kb, "src:a.md", "2026-12-09T00:00:00+00:00", created_at="2020-01-01T00:00:00")
     _seed_dated(kb, "src:c.md", "2026-12-06T00:00:00+00:00", created_at="2021-01-01T00:00:00")
-    by_modified = kb.query_documents(order_by="modified")
+    by_modified = kb.query_documents(order_by="modified", allowed_sources=None)
     assert [d["doc_id"] for d in by_modified] == ["src:a.md", "src:c.md", "src:b.md"]
-    by_created = kb.query_documents(order_by="created")  # created: b 2022, c 2021, a 2020
+    by_created = kb.query_documents(
+        order_by="created", allowed_sources=None
+    )  # created: b 2022, c 2021, a 2020
     assert [d["doc_id"] for d in by_created] == ["src:b.md", "src:c.md", "src:a.md"]
-    by_path = kb.query_documents(order_by="path")
+    by_path = kb.query_documents(order_by="path", allowed_sources=None)
     assert [d["doc_id"] for d in by_path] == ["src:a.md", "src:b.md", "src:c.md"]
 
 
 def test_query_documents_bad_order_by(kb):
     with pytest.raises(ValueError, match="order_by"):
-        kb.query_documents(order_by="size; DROP TABLE documents")
+        kb.query_documents(order_by="size; DROP TABLE documents", allowed_sources=None)
 
 
 def test_query_documents_contains_filters_are_literal(kb):
@@ -2124,10 +2150,13 @@ def test_query_documents_contains_filters_are_literal(kb):
     _seed_dated(kb, "src:myxnotes.md", "2026-12-01T00:00:00+00:00")
     _seed_dated(kb, "src:100%.md", "2026-12-01T00:00:00+00:00")
     _seed_dated(kb, "src:1000.md", "2026-12-01T00:00:00+00:00")
-    assert [d["doc_id"] for d in kb.query_documents(file_path_contains="my_notes")] == [
-        "src:my_notes.md"
-    ]
-    assert [d["doc_id"] for d in kb.query_documents(title_contains="100%")] == ["src:100%.md"]
+    assert [
+        d["doc_id"]
+        for d in kb.query_documents(file_path_contains="my_notes", allowed_sources=None)
+    ] == ["src:my_notes.md"]
+    assert [
+        d["doc_id"] for d in kb.query_documents(title_contains="100%", allowed_sources=None)
+    ] == ["src:100%.md"]
 
 
 # ---- W9: visible search degradation ----------------------------------------
@@ -2139,7 +2168,7 @@ def test_dense_failure_marks_degraded(kb):
     assert kb.search_health()["searches"] == 0
 
     with patch.object(kb._collection, "query", side_effect=RuntimeError("chroma down")):
-        outcome = kb.search_detailed("prometheus", n_results=5)
+        outcome = kb.search_detailed("prometheus", n_results=5, allowed_sources=None)
     assert outcome.degraded == ["dense"]
     assert outcome.errors["dense"] == "RuntimeError: chroma down"
 
@@ -2153,7 +2182,7 @@ def test_dense_failure_marks_degraded(kb):
     degraded_at = health["last_degraded_at"]
     assert degraded_at is not None
 
-    kb.search_documents_detailed("prometheus", n_results=5)
+    kb.search_documents_detailed("prometheus", n_results=5, allowed_sources=None)
     health = kb.search_health()
     assert health["searches"] == 2
     assert health["degraded_searches"] == 1
@@ -2164,8 +2193,8 @@ def test_dense_failure_marks_degraded(kb):
 def test_rerank_failure_marks_degraded(kb):
     _seed_telemetry_corpus(kb)
     with patch("docserver.reranker.OnnxCrossEncoder._rerank", side_effect=RuntimeError("onnx")):
-        chunks = kb.search_detailed("prometheus", n_results=5)
-        docs = kb.search_documents_detailed("prometheus", n_results=5)
+        chunks = kb.search_detailed("prometheus", n_results=5, allowed_sources=None)
+        docs = kb.search_documents_detailed("prometheus", n_results=5, allowed_sources=None)
     for outcome in (chunks, docs):
         assert outcome.degraded == ["rerank"]
         assert outcome.errors == {"rerank": "RuntimeError: onnx"}
@@ -2224,7 +2253,9 @@ def test_backfill_does_not_record_hash_on_chroma_failure(kb, tmp_path):
     with patch.object(kb._collection, "update", side_effect=RuntimeError("chroma down")):
         kb.backfill_types_if_needed(cfg, str(config_path))
 
-    assert kb.get_document(chunk_id)["type"] == "journal", "SQLite is updated"
+    assert kb.get_document(chunk_id, allowed_sources=None)["type"] == "journal", (
+        "SQLite is updated"
+    )
     assert _chroma_type(kb, chunk_id) == "documentation", "Chroma is not"
     assert kb._read_doc_types_hash() != kb._doc_types_cache_key(str(config_path))
     assert kb._read_meta("doc_types_chroma_dirty") == "1"
@@ -2309,24 +2340,26 @@ def test_reconcile_pages_through_chroma(kb, monkeypatch):
 def test_query_documents_rejects_bad_dates(kb, arg, value):
     """A loose date would compare as a string and silently filter wrong (W8 gate N2)."""
     with pytest.raises(ValueError, match=arg):
-        kb.query_documents(**{arg: value})
+        kb.query_documents(**{arg: value}, allowed_sources=None)
 
 
 @pytest.mark.parametrize(
     "value", ["2026-12-01", "2026-12-01T08:00", "2026-12-01T08:00:00+00:00", "2026-12-01T08:00Z"]
 )
 def test_query_documents_accepts_iso_dates(kb, value):
-    kb.query_documents(modified_after=value)
+    kb.query_documents(modified_after=value, allowed_sources=None)
 
 
 def test_query_documents_bare_date_bounds(kb):
     """A bare date includes its day in *_after and excludes it in *_before (W8 gate N1)."""
     _seed_dated(kb, "src:day.md", "2026-12-01T09:30:00+00:00")
-    assert [d["doc_id"] for d in kb.query_documents(modified_after="2026-12-01")] == ["src:day.md"]
-    assert kb.query_documents(modified_before="2026-12-01") == []
-    assert [d["doc_id"] for d in kb.query_documents(modified_before="2026-12-02")] == [
-        "src:day.md"
-    ]
+    assert [
+        d["doc_id"] for d in kb.query_documents(modified_after="2026-12-01", allowed_sources=None)
+    ] == ["src:day.md"]
+    assert kb.query_documents(modified_before="2026-12-01", allowed_sources=None) == []
+    assert [
+        d["doc_id"] for d in kb.query_documents(modified_before="2026-12-02", allowed_sources=None)
+    ] == ["src:day.md"]
 
 
 def test_sync_chroma_types_batches(kb, monkeypatch):

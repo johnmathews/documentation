@@ -14,6 +14,15 @@ flags) and the stages that failed and were skipped; ``search`` and
 
 The legacy ``_keyword_search_title_path`` synthetic-score fallback was deleted —
 FTS5 with a title-weighted BM25 query subsumes it without the score-scale hack.
+
+**Source scope.** Every read method a request reaches takes ``allowed_sources`` as a
+required keyword with no default (:data:`AllowedSources`): ``None`` reads every
+source, a frozenset reads only those, and an empty frozenset reads nothing. The
+filter is on the ``source`` column and the Chroma ``source`` metadata key, never on
+the doc-ID prefix (a source name may contain ``:``), and in search it sits inside
+both L1 legs, before fusion, so private chunks that rank high cannot crowd public
+ones out of the candidate lists. Methods only ingestion calls (upserts, deletes,
+content hashes, ``get_source_statuses``) stay unscoped.
 """
 
 from __future__ import annotations
@@ -353,6 +362,39 @@ def _rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, _Scalar]]:
 def _row_to_dict(row: sqlite3.Row) -> dict[str, _Scalar]:
     """Convert a single sqlite3.Row to a typed dict."""
     return cast("dict[str, _Scalar]", dict(row))
+
+
+type AllowedSources = frozenset[str] | None
+"""The sources a read may return: ``None`` for every source, an empty set for none."""
+
+
+def _allowed_names(allowed_sources: AllowedSources) -> list[str] | None:
+    """*allowed_sources* as a sorted list (None for every source).
+
+    A bare string is refused: iterating it would scope the read to its letters.
+    """
+    if allowed_sources is None:
+        return None
+    if isinstance(allowed_sources, str) or not isinstance(allowed_sources, frozenset):
+        raise TypeError(
+            f"allowed_sources must be a frozenset of source names or None, "
+            f"got {type(allowed_sources).__name__}"
+        )
+    return sorted(allowed_sources)
+
+
+def _source_clause(column: str, allowed_sources: AllowedSources) -> tuple[str, list[str]]:
+    """A SQL condition limiting *column* to *allowed_sources*, and its parameters.
+
+    ``1 = 1`` for every source; ``1 = 0`` for an empty set, so a scope with no
+    sources reads nothing rather than everything (``IN ()`` is not valid SQL).
+    """
+    names = _allowed_names(allowed_sources)
+    if names is None:
+        return "1 = 1", []
+    if not names:
+        return "1 = 0", []
+    return f"{column} IN ({','.join('?' * len(names))})", names
 
 
 class KnowledgeBase:
@@ -804,6 +846,8 @@ class KnowledgeBase:
         timings: SearchTimings | None = None,
         degraded: list[str] | None = None,
         errors: dict[str, str] | None = None,
+        *,
+        allowed_sources: AllowedSources,
     ) -> list[SearchResult]:
         """Dense leg of L1: ChromaDB cosine over chunk embeddings.
 
@@ -815,11 +859,20 @@ class KnowledgeBase:
         ``dense_ms`` in *timings*). A failure in either is logged, named in
         *degraded* (``embed`` or ``dense``) with its error in *errors*, and
         gives an empty leg.
+
+        *allowed_sources* becomes a ``source $in`` clause in the Chroma
+        ``where``, ANDed with the other filters; an empty set returns no
+        results without querying.
         """
         timings = timings if timings is not None else SearchTimings()
         degraded = degraded if degraded is not None else []
         errors = errors if errors is not None else {}
+        allowed = _allowed_names(allowed_sources)
+        if allowed is not None and not allowed:
+            return []
         clauses: list[Where] = []
+        if allowed is not None:
+            clauses.append({"source": {"$in": allowed}})
         if source_filter:
             clauses.append({"source": source_filter})
         if exclude_types:
@@ -897,6 +950,8 @@ class KnowledgeBase:
         timings: SearchTimings | None = None,
         degraded: list[str] | None = None,
         errors: dict[str, str] | None = None,
+        *,
+        allowed_sources: AllowedSources,
     ) -> list[SearchResult]:
         """Lexical leg of L1: SQLite FTS5 BM25 over chunk content + title.
 
@@ -912,6 +967,9 @@ class KnowledgeBase:
 
         Time spent goes to ``bm25_ms`` in *timings*; a query error is logged
         and named in *degraded* as ``bm25``, with its error in *errors*.
+
+        *allowed_sources* adds ``chunks_fts.source IN (...)`` to the query,
+        so the ``LIMIT`` counts allowed chunks only.
         """
         timings = timings if timings is not None else SearchTimings()
         degraded = degraded if degraded is not None else []
@@ -919,6 +977,7 @@ class KnowledgeBase:
         match_expr = _sanitize_fts_query(query)
         if match_expr == '""':
             return []
+        scope_sql, scope_params = _source_clause("chunks_fts.source", allowed_sources)
 
         # Always JOIN ``documents`` so result metadata can carry ``type``
         # (W2.5). The JOIN cost on the small documents table is negligible
@@ -931,9 +990,10 @@ class KnowledgeBase:
             "bm25(chunks_fts, ?, ?) AS score "
             "FROM chunks_fts "
             "JOIN documents ON documents.doc_id = chunks_fts.doc_id "
-            "WHERE chunks_fts MATCH ?"
+            f"WHERE chunks_fts MATCH ? AND {scope_sql}"
         )
         params: list[object] = [_BM25_TITLE_WEIGHT, _BM25_CONTENT_WEIGHT, match_expr]
+        params.extend(scope_params)
         if source_filter:
             sql += " AND chunks_fts.source = ?"
             params.append(source_filter)
@@ -1011,12 +1071,16 @@ class KnowledgeBase:
         timings: SearchTimings,
         degraded: list[str],
         errors: dict[str, str] | None = None,
+        *,
+        allowed_sources: AllowedSources,
     ) -> list[SearchResult]:
         """L1: both legs, fused with RRF; the top ``_L1_OUTPUT_SIZE`` chunks.
 
-        ``exclude_types`` is applied to both legs, so the dense and BM25
-        candidate sets are filtered the same way before fusion. Each chunk
-        keeps its content and metadata, with the RRF score as ``score``.
+        ``exclude_types`` and ``allowed_sources`` are applied inside both legs,
+        so the dense and BM25 candidate sets are filtered the same way before
+        fusion: never filter the fused list instead, or high-ranking chunks of
+        other sources would use up the candidate slots. Each chunk keeps its
+        content and metadata, with the RRF score as ``score``.
         """
         dense = self._dense_search(
             query,
@@ -1026,6 +1090,7 @@ class KnowledgeBase:
             timings=timings,
             degraded=degraded,
             errors=errors,
+            allowed_sources=allowed_sources,
         )
         bm25 = self._bm25_search_chunks(
             query,
@@ -1035,9 +1100,10 @@ class KnowledgeBase:
             timings=timings,
             degraded=degraded,
             errors=errors,
+            allowed_sources=allowed_sources,
         )
         if exclude_types and dense:
-            dense = self._drop_excluded_by_sqlite_type(dense, exclude_types)
+            dense = self._drop_excluded_by_sqlite_type(dense, exclude_types, allowed_sources)
         timings.dense_n = len(dense)
         timings.bm25_n = len(bm25)
 
@@ -1065,7 +1131,7 @@ class KnowledgeBase:
         return l1_top
 
     def _drop_excluded_by_sqlite_type(
-        self, hits: list[SearchResult], exclude_types: list[str]
+        self, hits: list[SearchResult], exclude_types: list[str], allowed_sources: AllowedSources
     ) -> list[SearchResult]:
         """Drop dense hits whose parent's SQLite ``type`` is excluded.
 
@@ -1073,7 +1139,9 @@ class KnowledgeBase:
         embedded before type sync have none, so SQLite decides. The BM25 leg
         already filters on ``documents.type`` in its SQL.
         """
-        parents = self._get_parent_metadata({parent_doc_id(h["doc_id"]) for h in hits})
+        parents = self._get_parent_metadata(
+            {parent_doc_id(h["doc_id"]) for h in hits}, allowed_sources=allowed_sources
+        )
         excluded = set(exclude_types)
         kept: list[SearchResult] = []
         for hit in hits:
@@ -1139,9 +1207,13 @@ class KnowledgeBase:
         n_results: int = 10,
         source_filter: str | None = None,
         exclude_types: list[str] | None = None,
+        *,
+        allowed_sources: AllowedSources,
     ) -> list[SearchResult]:
         """Hybrid chunk-level search; see :meth:`search_detailed`."""
-        return self.search_detailed(query, n_results, source_filter, exclude_types).results
+        return self.search_detailed(
+            query, n_results, source_filter, exclude_types, allowed_sources=allowed_sources
+        ).results
 
     def search_detailed(
         self,
@@ -1149,6 +1221,8 @@ class KnowledgeBase:
         n_results: int = 10,
         source_filter: str | None = None,
         exclude_types: list[str] | None = None,
+        *,
+        allowed_sources: AllowedSources,
     ) -> SearchOutcome[SearchResult]:
         """Hybrid chunk-level search: BM25 + dense, fused with RRF, then L2 rerank.
 
@@ -1157,14 +1231,21 @@ class KnowledgeBase:
         = better). If the reranker fails, the L1-fused order is returned with
         RRF scores and ``rerank`` is listed in ``degraded``.
 
-        ``exclude_types`` removes chunks whose parent doc's ``type`` matches.
+        ``exclude_types`` removes chunks whose parent doc's ``type`` matches;
+        ``allowed_sources`` limits both L1 legs (module docstring).
         """
         started = time.perf_counter()
         timings = SearchTimings()
         degraded: list[str] = []
         errors: dict[str, str] = {}
         l1_top = self._l1_candidates(
-            query, source_filter, exclude_types, timings, degraded, errors
+            query,
+            source_filter,
+            exclude_types,
+            timings,
+            degraded,
+            errors,
+            allowed_sources=allowed_sources,
         )
         results = self._rerank_stage(query, l1_top, n_results, timings, degraded, errors)
         timings.total_ms = _ms_since(started)
@@ -1183,6 +1264,8 @@ class KnowledgeBase:
         modified_after: str | None = None,
         modified_before: str | None = None,
         order_by: str = "indexed",
+        *,
+        allowed_sources: AllowedSources,
     ) -> list[dict[str, _Scalar]]:
         """Structured SQL query returning parent docs only (no chunks).
 
@@ -1221,8 +1304,9 @@ class KnowledgeBase:
         created_before = _utc_bound(created_before) if created_before else created_before
         modified_after = _utc_bound(modified_after) if modified_after else modified_after
         modified_before = _utc_bound(modified_before) if modified_before else modified_before
-        conditions: list[str] = ["(is_chunk = FALSE OR chunk_index IS NULL)"]
-        params: list[str | int] = []
+        scope_sql, scope_params = _source_clause("source", allowed_sources)
+        conditions: list[str] = ["(is_chunk = FALSE OR chunk_index IS NULL)", scope_sql]
+        params: list[str | int] = [*scope_params]
 
         if source:
             conditions.append("source = ?")
@@ -1271,23 +1355,36 @@ class KnowledgeBase:
         rows = self._fetchall(sql, tuple(params))
         return _rows_to_dicts(rows)
 
-    def get_document(self, doc_id: str) -> dict[str, _Scalar] | None:
-        """Fetch a single document by ID, including content."""
+    def get_document(
+        self, doc_id: str, *, allowed_sources: AllowedSources
+    ) -> dict[str, _Scalar] | None:
+        """Fetch a single document (parent or chunk row) by ID, including content.
+
+        None when the ID is unknown or its source is not in *allowed_sources*:
+        the caller cannot tell the two apart.
+        """
+        scope_sql, scope_params = _source_clause("source", allowed_sources)
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+            row = conn.execute(
+                f"SELECT * FROM documents WHERE doc_id = ? AND {scope_sql}",
+                (doc_id, *scope_params),
+            ).fetchone()
 
         if row is None:
             return None
         return _row_to_dict(cast("sqlite3.Row", row))
 
-    def get_full_document(self, doc_id: str) -> dict[str, _Scalar] | None:
+    def get_full_document(
+        self, doc_id: str, *, allowed_sources: AllowedSources
+    ) -> dict[str, _Scalar] | None:
         """Fetch a document with full content reassembled from chunks.
 
         Parent documents are stored with empty content — the actual text lives
         in chunk rows.  This method fetches the parent metadata and joins the
         chunk content back together in order so the UI can render the full doc.
+        Both the parent and its chunks are read within *allowed_sources*.
         """
-        doc = self.get_document(doc_id)
+        doc = self.get_document(doc_id, allowed_sources=allowed_sources)
         if doc is None:
             return None
 
@@ -1299,11 +1396,12 @@ class KnowledgeBase:
         # "<doc_id>#chunk" prefix: with LIKE, "_" and "%" in a path would be
         # wildcards and ASCII case would be ignored.
         prefix = f"{doc_id}#chunk"
+        scope_sql, scope_params = _source_clause("source", allowed_sources)
         rows = self._fetchall(
             "SELECT content FROM documents "
-            + "WHERE is_chunk = TRUE AND substr(doc_id, 1, ?) = ? "
+            + f"WHERE is_chunk = TRUE AND substr(doc_id, 1, ?) = ? AND {scope_sql} "
             + "ORDER BY chunk_index",
-            (len(prefix), prefix),
+            (len(prefix), prefix, *scope_params),
         )
 
         if rows:
@@ -1416,19 +1514,22 @@ class KnowledgeBase:
         rows = self._fetchall("SELECT DISTINCT source FROM documents")
         return {str(row["source"]) for row in rows}
 
-    def get_document_tree(self) -> list[dict[str, _Scalar | list[dict[str, _Scalar]]]]:
+    def get_document_tree(
+        self, *, allowed_sources: AllowedSources
+    ) -> list[dict[str, _Scalar | list[dict[str, _Scalar]]]]:
         """Return documents organized as a tree: source → category → documents.
 
         Categories are 'root_docs', 'docs', 'journal', 'engineering_team', 'pdf', 'learning_journal', 'research', 'skills', and 'runbooks', determined by file_path patterns.
-        Returns parent documents only (no chunks).
+        Returns parent documents only (no chunks), of *allowed_sources* only.
         """
-        sql = """
+        scope_sql, scope_params = _source_clause("source", allowed_sources)
+        sql = f"""
             SELECT doc_id, source, file_path, title, created_at, modified_at, size_bytes
             FROM documents
-            WHERE is_chunk = FALSE OR chunk_index IS NULL
+            WHERE (is_chunk = FALSE OR chunk_index IS NULL) AND {scope_sql}
             ORDER BY source, file_path
         """
-        rows = self._fetchall(sql)
+        rows = self._fetchall(sql, tuple(scope_params))
 
         sources: dict[str, dict[str, list[dict[str, _Scalar]]]] = {}
         for row in rows:
@@ -1504,10 +1605,12 @@ class KnowledgeBase:
         n_results: int = 20,
         source_filter: str | None = None,
         exclude_types: list[str] | None = None,
+        *,
+        allowed_sources: AllowedSources,
     ) -> list[dict[str, _Scalar]]:
         """Hybrid parent-doc search; see :meth:`search_documents_detailed`."""
         return self.search_documents_detailed(
-            query, n_results, source_filter, exclude_types
+            query, n_results, source_filter, exclude_types, allowed_sources=allowed_sources
         ).results
 
     def search_documents_detailed(
@@ -1516,6 +1619,8 @@ class KnowledgeBase:
         n_results: int = 20,
         source_filter: str | None = None,
         exclude_types: list[str] | None = None,
+        *,
+        allowed_sources: AllowedSources,
     ) -> SearchOutcome[dict[str, _Scalar]]:
         """Hybrid parent-doc search: BM25 + dense + RRF + rerank, deduplicated to parents.
 
@@ -1533,18 +1638,27 @@ class KnowledgeBase:
         (contract C1):
         ``doc_id, source, file_path, title, created_at, modified_at, score,
         snippet, type``. Parent metadata comes from one metadata-only SELECT,
-        so a parent's content is never loaded.
+        so a parent's content is never loaded. ``allowed_sources`` limits both
+        L1 legs and the parent lookup.
         """
         started = time.perf_counter()
         timings = SearchTimings()
         degraded: list[str] = []
         errors: dict[str, str] = {}
         l1_top = self._l1_candidates(
-            query, source_filter, exclude_types, timings, degraded, errors
+            query,
+            source_filter,
+            exclude_types,
+            timings,
+            degraded,
+            errors,
+            allowed_sources=allowed_sources,
         )
         reranked = self._rerank_stage(query, l1_top, len(l1_top), timings, degraded, errors)
 
-        parents = self._get_parent_metadata({parent_doc_id(c["doc_id"]) for c in reranked})
+        parents = self._get_parent_metadata(
+            {parent_doc_id(c["doc_id"]) for c in reranked}, allowed_sources=allowed_sources
+        )
         excluded = set(exclude_types or ())
 
         seen_parents: set[str] = set()
@@ -1581,39 +1695,48 @@ class KnowledgeBase:
         self._record_search(degraded, errors)
         return SearchOutcome(parent_docs, timings, degraded, errors)
 
-    def _get_parent_metadata(self, parent_ids: set[str]) -> dict[str, dict[str, _Scalar]]:
+    def _get_parent_metadata(
+        self, parent_ids: set[str], *, allowed_sources: AllowedSources
+    ) -> dict[str, dict[str, _Scalar]]:
         """Return search-result metadata for *parent_ids*, keyed by doc_id.
 
-        Selects only the columns a search row needs, never ``content``.
+        Selects only the columns a search row needs, never ``content``. A
+        parent outside *allowed_sources* is left out.
         """
         if not parent_ids:
             return {}
         ids = sorted(parent_ids)
+        scope_sql, scope_params = _source_clause("source", allowed_sources)
         # Only "?" placeholders are interpolated; the ids are bound parameters.
         placeholders = ",".join("?" * len(ids))
         rows = self._fetchall(
             f"""
             SELECT doc_id, source, file_path, title, created_at, modified_at, type
             FROM documents
-            WHERE doc_id IN ({placeholders})
+            WHERE doc_id IN ({placeholders}) AND {scope_sql}
             """,
-            tuple(ids),
+            (*ids, *scope_params),
         )
         return {str(row["doc_id"]): _row_to_dict(row) for row in rows}
 
-    def get_sources_summary(self) -> list[SourceSummary]:
-        """Return per-source summary: source, file_count, chunk_count, last_indexed."""
-        sql = """
+    def get_sources_summary(self, *, allowed_sources: AllowedSources) -> list[SourceSummary]:
+        """Return per-source summary: source, file_count, chunk_count, last_indexed.
+
+        Only sources in *allowed_sources* that have rows appear.
+        """
+        scope_sql, scope_params = _source_clause("source", allowed_sources)
+        sql = f"""
             SELECT
                 source,
                 SUM(CASE WHEN is_chunk = FALSE OR chunk_index IS NULL THEN 1 ELSE 0 END) AS file_count,
                 SUM(CASE WHEN is_chunk = TRUE THEN 1 ELSE 0 END) AS chunk_count,
                 MAX(indexed_at) AS last_indexed
             FROM documents
+            WHERE {scope_sql}
             GROUP BY source
             ORDER BY source
         """
-        rows = self._fetchall(sql)
+        rows = self._fetchall(sql, tuple(scope_params))
 
         return [
             SourceSummary(
@@ -1625,7 +1748,9 @@ class KnowledgeBase:
             for row in rows
         ]
 
-    def get_source_files(self, source: str) -> list[dict[str, _Scalar]]:
+    def get_source_files(
+        self, source: str, *, allowed_sources: AllowedSources
+    ) -> list[dict[str, _Scalar]]:
         """Return parent-doc rows for *source*, ordered by file_path.
 
         Powers the webapp's folder-tree view: callers build the nested
@@ -1635,13 +1760,15 @@ class KnowledgeBase:
         type-filter inline without a second roundtrip.
 
         Contract C2: each row is ``doc_id, source, file_path, title,
-        created_at, modified_at, size_bytes, type, line_count``.
+        created_at, modified_at, size_bytes, type, line_count``. A source
+        outside *allowed_sources* gives an empty list.
         """
+        scope_sql, scope_params = _source_clause("source", allowed_sources)
         # line_count is derived from the stored parent-doc content so the
         # webapp's per-source table can show it without a second roundtrip.
         # Newlines + 1; NULL/empty content (e.g. PDFs) → 0.
         rows = self._fetchall(
-            """
+            f"""
             SELECT doc_id, source, file_path, title, created_at, modified_at,
                    size_bytes, type,
                    CASE
@@ -1653,9 +1780,10 @@ class KnowledgeBase:
             FROM documents
             WHERE source = ?
               AND (is_chunk = FALSE OR chunk_index IS NULL)
+              AND {scope_sql}
             ORDER BY file_path
             """,
-            (source,),
+            (source, *scope_params),
         )
         return _rows_to_dicts(rows)
 

@@ -1321,7 +1321,8 @@ class Ingester:
         ``#chunk`` suffix keeps ``a.md`` from claiming ``a.mdx``'s IDs.
         """
         ids = {base_doc_id} & existing_ids
-        parent = self.kb.get_document(base_doc_id)
+        # Ingestion is not a request: it reads every source.
+        parent = self.kb.get_document(base_doc_id, allowed_sources=None)
         total = parent.get("total_chunks") if parent is not None else None
         if isinstance(total, int):
             ids |= {f"{base_doc_id}#chunk{i}" for i in range(total)} & existing_ids

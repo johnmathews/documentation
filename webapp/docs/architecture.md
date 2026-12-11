@@ -239,8 +239,11 @@ is what the browser enforces even if a sanitiser bypass shipped.
 The first-pass policy (round 4) is deliberately permissive:
 
 - `default-src 'self'` — no cross-origin loads by default.
-- `script-src 'self' 'unsafe-inline'` — SvelteKit hydration uses inline
-  bootstrap scripts; nonce-based tightening is a follow-up.
+- `script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com` — SvelteKit
+  hydration uses inline bootstrap scripts; nonce-based tightening is a follow-up. Cloudflare's
+  Web Analytics beacon, injected into every itsa-pizza.com page, loads from
+  `static.cloudflareinsights.com` (2026-12-11; before that the CSP blocked it and the site counted
+  nothing). It reports to the site's own `/cdn-cgi/rum`, so `connect-src` stays `'self'`.
 - `style-src 'self' 'unsafe-inline'` — Svelte component scoped styles
   render as inline `<style>`.
 - `img-src 'self' data:` — markdown can embed `data:` image URIs.

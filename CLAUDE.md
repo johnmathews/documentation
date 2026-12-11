@@ -65,6 +65,11 @@ All three live in `DOCSERVER_DATA_DIR` (`/data` in Docker). Migrations and backu
   - Docker: `http://docserver:8080` (compose service name)
 - JSON: `proxyGet` / `proxyPost`. `proxyGet` drops upstream headers except those a route lists (`/api/search` passes
   `X-Search-Degraded`). Binary (`/api/files/`): `proxyGetRaw` — preserves `Content-Type` / `Content-Length`.
+- **Identity:** every proxy call forwards the browser's `Cf-Access-Jwt-Assertion` unchanged, plus
+  `X-Docs-Proxy-Secret` and `X-Docs-Client-IP` (`upstreamHeaders` in `webapp/src/lib/server/api.ts`). The server
+  alone decides the scope (`server/src/docserver/access.py`, ADR 0005): a verified JWT, a listed bearer token or
+  loopback is private, anything else is the read-only public demo, which sees only sources marked `public: true`. The
+  webapp reads the scope from `GET /api/session` and hides write controls when it is `public`.
 - **No shared schema or codegen.** TS types in `webapp/src/lib/api.ts` are hand-written to match backend response
   shapes. `server/tests/test_web_contract.py` checks them against real server responses: it catches a field one side
   drops, adds or renames, not a changed type. When changing one side, grep the other side for the field name.
@@ -77,9 +82,9 @@ Run from the relevant subfolder.
 
 ```bash
 uv sync --group dev                              # install
-uv run python -m docserver                       # run server (re-ingests on boot + every poll)
+DOCSERVER_ACCESS_MODE=off uv run python -m docserver   # run server (re-ingests on boot + every poll)
 DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml \
-  DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 \
+  DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 DOCSERVER_ACCESS_MODE=off \
   uv run python -m docserver                     # fast local dev: serve persisted corpus, no ingestion
 uv run pytest tests/ -v                          # full test suite
 uv run pytest --cov --cov-report=term-missing    # with coverage (as CI runs it; off by default)
@@ -133,12 +138,14 @@ when the corpus is already built:
 
 ```bash
 DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml \
-  DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 \
+  DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 DOCSERVER_ACCESS_MODE=off \
   uv run python -m docserver
 ```
 
-This serves the persisted corpus and never auto-ingests; POST `/rescan` (or drop the two flags for one run) when you
-actually need fresh docs. Full rationale in `server/docs/operations.md` → *Fast local development*. The webapp has no
+This serves the persisted corpus and never auto-ingests. POST `/rescan` (or drop the two ingestion flags for one run)
+when you actually need fresh docs. Keep `DOCSERVER_ACCESS_MODE=off` on every local run: the default, `enforce`,
+refuses to start without Cloudflare Access settings. To see the public demo locally, see
+`server/docs/operations.md` → *Trying public scope locally*. Full rationale in `server/docs/operations.md` → *Fast local development*. The webapp has no
 mock data layer; every route proxies to the docserver, and without it pages render empty / error states that don't
 reflect real UI behaviour. This applies to every form of frontend-only check, including ones that "feel" purely visual.
 
@@ -162,11 +169,12 @@ reflect real UI behaviour. This applies to every form of frontend-only check, in
   - images: each push to `main` that changes `server/` or `webapp/` code (or `webapp/src/lib/api.ts`, which also runs
     `server.yml`) runs that part's workflow, which tests, then pushes `:latest` and a `sha-*` tag. Check:
     `gh run list -R johnmathews/documentation --workflow server.yml --branch main --limit 1` (or `webapp.yml`).
-  - production (infra VM): manual. Both services run `:latest`, but nothing on infra pulls on its own (the
-    home-server Ansible compose handlers never pull), so a new image changes nothing until someone runs
-    `docker compose pull` and `up -d` there. Check: `mcp__sre-agent__container_status` for the containers
-    `documentation-server` and `documentation-webapp`, and compare the running image digest with the latest `main`
-    CI run.
+  - production (infra VM): both services run `:latest`. Once home-server PR #601 is live, What's Up Docker deploys
+    each new green `:latest` within minutes, so a merge to `main` that changes a part's code deploys that part. Until
+    then it is manual: nothing on infra pulls on its own, so run `docker compose pull` and `up -d` there. Pinning a
+    `sha-*` tag: `server/docs/operations.md` → *Production deploy*. Check: `mcp__sre-agent__container_status` for the
+    containers `documentation-server` and `documentation-webapp`, and compare the running image digest with the
+    latest `main` CI run.
 
 ## Conventions (from global CLAUDE.md)
 

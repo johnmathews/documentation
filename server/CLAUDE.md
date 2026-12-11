@@ -33,12 +33,13 @@ how the server and webapp connect, the three databases, and how changes ship.
   `with closing(sqlite3.connect(p)) as conn, conn:`
 - `uv run ruff check src tests && uv run ruff format --check src tests` - Lint and format, as CI
 - `git config blame.ignoreRevsFile .git-blame-ignore-revs` - Once per clone, so blame skips the ruff-format baseline
-- `uv run python -m docserver` - Run server locally
+- `DOCSERVER_ACCESS_MODE=off uv run python -m docserver` - Run server locally (without an access mode the server
+  defaults to `enforce`, which refuses to start with no Cloudflare team domain and AUD; fast path: root `CLAUDE.md`)
 - `docker compose up -d` - Run containerized
 
 ## Backend must run whenever a frontend does
 
-If you start a local webapp instance — for Playwright, UI change checks, screenshots, or manual verification — you **must** also start this backend (`uv run python -m docserver`, or `docker compose up -d` for the full stack). The webapp has no mock data layer and proxies every route to the docserver; without it the UI shows empty / error states that don't reflect real behaviour.
+If you start a local webapp instance — for Playwright, UI change checks, screenshots, or manual verification — you **must** also start this backend (`DOCSERVER_ACCESS_MODE=off uv run python -m docserver`, or the fast path in the root `CLAUDE.md`, or `docker compose up -d` for the full stack). The webapp has no mock data layer and proxies every route to the docserver; without it the UI shows empty / error states that don't reflect real behaviour.
 
 ## Architecture Decisions
 

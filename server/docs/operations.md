@@ -4,8 +4,17 @@
 
 ### Health Endpoint
 
-`GET http://localhost:8085/health` from the host (`/health` on port `8080` inside the docserver container)
-returns JSON with the overall status, a per-source breakdown and the state of the ingestion cycle. Abridged:
+`GET /health` on port `8080` inside the docserver container returns JSON with the overall status, a per-source
+breakdown and the state of the ingestion cycle. Read it from inside the container, where the request comes from
+loopback and so gets private scope (see *Access*):
+
+```bash
+docker exec documentation-server curl -s localhost:8080/health          # production, on the infra VM
+docker exec unified-documentation-server curl -s localhost:8080/health  # the local compose stack
+```
+
+A request from anywhere else without a credential gets the public form: `status`, `chat_available` and `sources`
+with each public source's `source`, `repo_url` and `branch` only. Abridged, the private form:
 
 ```json
 {
@@ -96,18 +105,19 @@ The `ingestion_status` MCP tool reports the same ingestion fields (`ingestion_ru
 
 ### Rescan Endpoint
 
-`POST http://localhost:8085/rescan` (port `8080` inside the docserver container) starts an ingestion cycle in the
-background without waiting for the next poll interval, and returns at once. Optional query parameters:
+`POST /rescan` (port `8080` inside the docserver container) starts an ingestion cycle in the background without
+waiting for the next poll interval, and returns at once. It needs private scope, so run it from inside the container.
+Optional query parameters:
 
 - `?source=name` -- rescan one source.
 - `?force=true` -- re-embed every file, even unchanged ones.
 
 ```bash
-# Rescan all sources
-curl -X POST http://localhost:8085/rescan
+# Rescan all sources (production container name. Locally: unified-documentation-server)
+docker exec documentation-server curl -s -X POST localhost:8080/rescan
 
 # Rescan a single source, re-embedding every file
-curl -X POST "http://localhost:8085/rescan?source=SRE%20documentation&force=true"
+docker exec documentation-server curl -s -X POST "localhost:8080/rescan?source=SRE%20documentation&force=true"
 ```
 
 Responses:
@@ -116,6 +126,7 @@ Responses:
   `/rescan` does not check the name: an unknown `?source` starts a cycle that indexes nothing. The `reindex` tool
   rejects an unknown name.
 - **409** `{"status": "already_running"}` when a cycle is already in flight, whoever started it.
+- **403** `{"error": "Rescanning sources is not available in the public demo: ..."}` in public scope.
 - **500** `{"status": "error"}` when the cycle could not be started.
 
 The cycle's result lands in `/health` (`last_ingestion`, `last_ingestion_failure`, `last_stats`), and the `rescan` log
@@ -214,6 +225,14 @@ Key log events (filter with `grep '"event":'`):
 | `chat_rate_limit` | -- | Anthropic rate limit hit during chat |
 | `chat_rejected_misconfigured` | -- | A chat request got 503 because the startup probe turned chat off |
 | `conversation_create` | `conversation_id` | New conversation persisted |
+| `config_invalid` | -- | A setting cannot work, for example `enforce` without a team domain. The server exits. The message names the setting and the fix |
+| `access_config` | `access_mode` | At startup: the mode, the team domain, the number of AUDs, the service-token names, whether the proxy secret is set and the number of public sources |
+| `access_decision` | `mode`, `kind`, `label`, `reason`, `would_be_scope`, `granted_scope`, `path`, `method`, `peer`, `client_ip` | One per request. `kind` is `user_jwt`, `service_jwt`, `bearer`, `loopback`, `anonymous`, `invalid_jwt`, `invalid_bearer` or `unchecked` (`off` mode). `label` is `user`, `service`, a service-token name, `loopback`, `anonymous` or `off`. INFO, but DEBUG for `/health` and in `off` mode. Never holds a token, an email or the proxy secret |
+| `access_jwks_failed` | `reason` | The Access signing keys could not be fetched. JWTs fail (public scope under `enforce`) until a fetch succeeds, retried at most once a minute |
+| `access_verify_error` | -- | JWT verification raised an unexpected error. The request counts as unverified |
+| `public_chat_limited` | `reason`, `client_ip`, `retry_after_seconds` | A public chat got 429: `visitor_hourly` or `daily_total` |
+| `public_search_busy` | `where` | A public search got 429 (REST) or an error result (MCP) because the public search gate was full |
+| `public_chat_model_probe_ok` / `_skipped` / `_failed` / `_error` | `model` | The startup probe of `DOCSERVER_PUBLIC_CHAT_MODEL`, run when it differs from `DOCSERVER_CHAT_MODEL`. A failure is a warning: private chat stays on, public chats fail until the model is fixed |
 
 Credentials in source URLs are redacted in all log output (`https://<redacted>@...`).
 
@@ -565,6 +584,17 @@ Set in `docker-compose.yml` under `environment`, or in a `.env` file alongside `
 | `DOCSERVER_MAX_CONVERSATIONS` | `1000` | Chat conversations kept in `conversations.db`; the oldest beyond this are pruned. Invalid values log `conversations_max_invalid` and use the default. |
 | `DOCSERVER_MODEL_DIR` | `/data/models/all-mpnet-base-v2` in Docker | Where the query/ingestion embedding model (all-mpnet-base-v2, ONNX) lives. Seeded from the image (`/app/models-cache`) on first start. Local dev falls back to `~/.cache/docserver/onnx_models/all-mpnet-base-v2`. |
 | `DOCSERVER_RERANKER_MODEL_DIR` | `/data/models/ms-marco-MiniLM-L6-v2` in Docker | Where the reranker model lives. Seeded from the image (`/app/reranker-cache`) when empty. Local dev falls back to `~/.cache/docserver/onnx_models/ms-marco-MiniLM-L6-v2`. |
+| `DOCSERVER_ACCESS_MODE` | `enforce` (`off` in this repo's `docker-compose.yml`) | `off`, `log` or `enforce`. See *Access*. YAML `access_mode`. |
+| `DOCSERVER_ACCESS_TEAM_DOMAIN` | unset | The Cloudflare Access team domain, a bare host ending in `.cloudflareaccess.com`. Required by `log` and `enforce`. YAML `access_team_domain`. |
+| `DOCSERVER_ACCESS_AUDS` | unset | Comma-separated AUD tags of the Access applications in front of the server. At least one is required by `log` and `enforce`. YAML `access_auds` (a list). |
+| `DOCSERVER_SERVICE_TOKENS` | unset | `name:sha256hex,...`: one entry per bearer-token caller, the SHA-256 of its token. YAML `service_tokens` (a name → hash map). |
+| `DOCSERVER_PROXY_SECRET` | unset | Shared with the webapp's `DOCS_PROXY_SECRET`. A request carrying it in `X-Docs-Proxy-Secret` has its `X-Docs-Client-IP` used as the client IP. YAML `proxy_secret`. |
+| `DOCSERVER_PUBLIC_CHAT_PER_HOUR` | `10` | Public chats one client IP may send in any rolling hour. A whole number of 1 or more. YAML `public_chat_per_hour`. |
+| `DOCSERVER_PUBLIC_CHAT_PER_DAY` | `200` | Public chats all visitors together may send per UTC day. A whole number of 1 or more. YAML `public_chat_per_day`. |
+| `DOCSERVER_PUBLIC_CHAT_MODEL` | `claude-haiku-5-5` | Anthropic model for public chat. Probed at startup when it differs from `DOCSERVER_CHAT_MODEL`. YAML `public_chat_model`. |
+
+For each access and public-chat variable the env var wins over the YAML key, and an empty value counts as unset. A
+value that cannot work stops the server at startup with `config_invalid`.
 
 Changes to environment variables require a container restart to take effect.
 
@@ -586,6 +616,7 @@ DOCSERVER_DATA_DIR=./local-data \
 DOCSERVER_CONFIG=./config/sources.local.yaml \
 DOCSERVER_POLL_INTERVAL=0 \
 DOCSERVER_INGEST_ON_START=0 \
+DOCSERVER_ACCESS_MODE=off \
 uv run python -m docserver
 ```
 
@@ -594,6 +625,140 @@ docs, POST `/rescan` (see *Rescan Endpoint*) — it runs a one-off cycle
 regardless of these settings. The mode the supervisor chose is logged at
 startup (`supervisor_disabled` / `supervisor_start`), and the active
 `DOCSERVER_INGEST_ON_START` value appears in the startup environment log.
+
+`DOCSERVER_ACCESS_MODE=off` is needed for any local run without Cloudflare Access, the first ingesting run included.
+The default, `enforce`, refuses to start without a team domain and an AUD (`config_invalid`). To see the public demo
+locally, see *Access* → *Trying public scope locally*.
+
+## Access
+
+Every request, REST and `/mcp` alike, gets one scope, decided by `AccessMiddleware` (`src/docserver/access.py`). Why
+it works this way: [ADR 0005](adr/0005-access-model-and-public-scope.md).
+
+### How a request gets its scope
+
+The first identity that checks out wins:
+
+1. **Cloudflare Access JWT** in `Cf-Access-Jwt-Assertion`. RS256 only, signed by a key from
+   `https://<team domain>/cdn-cgi/access/certs` (cached an hour, refetched at most once a minute on an unknown key),
+   `iss` exactly `https://<team domain>`, `aud` one of `DOCSERVER_ACCESS_AUDS`, and `exp`, `iat`, `nbf` within 60 s.
+   A user's token (`email`) logs as `user`, a Cloudflare service token's (`common_name`) as `service`.
+2. **Bearer token** in `Authorization: Bearer <token>`, whose SHA-256 matches an entry of `DOCSERVER_SERVICE_TOKENS`.
+   Logs as the entry's name.
+3. **Loopback peer**, `127.0.0.0/8` or `::1`. Only the socket peer counts (uvicorn runs with `proxy_headers=False`),
+   so this is `docker exec ... curl localhost:8080` inside the container. Behind the webapp or cloudflared the peer is
+   another host.
+4. **Anything else** is `anonymous`. So is a JWT or bearer token that fails, logged with the reason.
+
+The first three get **private** scope: every source, and every write. Anonymous gets **public** scope: only the
+sources marked `public: true` in `sources.yaml`, read-only (*Public demo* below). The webapp reads the result from
+`GET /api/session`, which returns `{"scope": "private"}` or `{"scope": "public"}`.
+
+### Modes
+
+| `DOCSERVER_ACCESS_MODE` | Checks | Grants | Use |
+| --- | --- | --- | --- |
+| `off` | nothing | private to everyone | local development. This repo's `docker-compose.yml` defaults to it |
+| `log` | every request | private to everyone, and logs the scope each request would get (`would_be_scope`) | the rollout, and rollback |
+| `enforce` (default) | every request | what the check says | production |
+
+`log` and `enforce` refuse to start unless `DOCSERVER_ACCESS_TEAM_DOMAIN` and at least one AUD are set. The team
+domain is shown in Cloudflare Zero Trust under Settings, and each Access application's AUD tag on its overview page.
+List the AUD of every Access application in front of the server: the one for the MCP host and the one for the
+webapp's host, whose JWT the webapp forwards.
+
+### Service tokens
+
+LAN callers that cannot get a Cloudflare JWT send a bearer token. The server stores only its SHA-256.
+
+1. Create a token: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+2. Hash it: `printf %s "$TOKEN" | sha256sum` (`shasum -a 256` on macOS).
+3. Add `name:hash` to `DOCSERVER_SERVICE_TOKENS`, comma-separated from the other entries, and restart the server.
+   A name is 1 to 64 letters, digits, `.`, `_` or `-`, and labels the caller in `access_decision`.
+4. Give the caller the raw token, sent as `Authorization: Bearer <token>`.
+
+**Rotating a token:** replace the hash and restart, then give the caller the new token. Under `enforce` the caller
+is public in between. To avoid the gap, add the new hash under a second name, move the caller over, then remove the
+old entry.
+
+**Rotating the proxy secret:** change `DOCSERVER_PROXY_SECRET` and the webapp's `DOCS_PROXY_SECRET` together. While
+they differ, scope is unaffected, but the server keys public chat limits on the webapp container's address, so every
+demo visitor shares one hourly allowance.
+
+In production these values come from the home-server repo (`proxmox-setup`, `documentation/docserver.md` →
+*Access*), which also lists each caller and its credential.
+
+### Finding unidentified callers
+
+Every request logs `access_decision`. In `log` mode, a known caller whose line has `"would_be_scope": "public"` would
+lose its private sources under `enforce`. On the infra VM:
+
+```bash
+docker logs --since 1h documentation-server 2>&1 \
+  | grep '"event": "access_decision"' | grep '"would_be_scope": "public"'
+```
+
+`peer` names the socket address and `path` the route. `/health` decisions are logged at DEBUG, so they don't show.
+
+### Rollout and rollback
+
+Roll out in this order. Nothing public exists before step 3 is done.
+
+1. Set the server's access settings with `DOCSERVER_ACCESS_MODE=log`, plus the webapp's `DOCS_PROXY_SECRET`, before
+   the new image arrives. An image from before this change ignores them. The new one refuses to start without them.
+2. Deploy the new image. Watch `access_decision` until every real caller shows `would_be_scope: private` under its
+   own label.
+3. Switch to `enforce` and firewall the docs ports, so only the tunnel and the listed hosts reach them.
+4. Add the public demo route last.
+
+**Rollback:** set `DOCSERVER_ACCESS_MODE=log` and restart the server. Every request is private again, and the log
+keeps showing what `enforce` would do.
+
+### Trying public scope locally
+
+A webapp and server on one machine talk over loopback, which is private. To see public scope, run the server in
+`enforce` with placeholder Access settings, then call it on the machine's LAN address:
+
+```bash
+DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml \
+  DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0 \
+  DOCSERVER_ACCESS_MODE=enforce DOCSERVER_ACCESS_TEAM_DOMAIN=placeholder.cloudflareaccess.com \
+  DOCSERVER_ACCESS_AUDS=placeholder \
+  uv run python -m docserver
+```
+
+`curl -s http://<LAN address>:8080/api/session` then returns `{"scope":"public"}`, and `localhost` still returns
+`{"scope":"private"}`. Mark a source `public: true` in `sources.local.yaml` to see it in public scope. For the webapp,
+set `API_URL=http://<LAN address>:8080` in `webapp/.env`.
+
+### Public demo
+
+Public scope is the demo. With no source marked `public: true` it sees nothing. What it gets:
+
+| Route or tool | In public scope |
+| --- | --- |
+| `/api/sources/tree`, `/api/sources/{name}/tree`, `/api/tree`, `/api/search`, `/api/documents/…`, `/api/files/…` | public sources only. A private source or doc ID gets the same 404 as one that does not exist |
+| MCP `search_docs`, `query_docs`, `get_document`, `list_sources` | the same filter. The MCP `instructions` name no source |
+| `/health` | `status`, `chat_available` and each public source's `source`, `repo_url`, `branch` |
+| `/rescan`, `/api/bookmarks…`, `/api/conversations…` | 403, "… is not available in the public demo: the demo is read-only and shows only public documentation." |
+| MCP `ingestion_status`, `reindex`, `get_bookmarks` | an error result with the same message |
+| `/api/chat`, `/api/chat/stream` | the demo chat, below |
+
+The demo chat:
+
+- reads and writes no conversation, and ignores a `conversation_id`
+- uses `DOCSERVER_PUBLIC_CHAT_MODEL`, at most 3 tool rounds, no `get_bookmarks` tool, and sends `x-llm-user: demo`
+- refuses with 400 a message over 2,000 characters or history over 20,000 characters of text
+- allows `DOCSERVER_PUBLIC_CHAT_PER_HOUR` chats per client IP in any rolling hour and `DOCSERVER_PUBLIC_CHAT_PER_DAY`
+  across all visitors per UTC day, then answers 429 with `Retry-After` and "The demo chat has reached its limit for
+  now: …". The counters live in memory and reset on restart.
+
+Public searches, from any route, tool or the chat, pass a gate before the models: one runs and two wait. A fourth
+gets 429 with `Retry-After: 5` on `/api/search`, and an error result from MCP. Private searches skip the gate, so
+they queue behind one public search at most.
+
+The client IP is `X-Docs-Client-IP` when the request carries the right `X-Docs-Proxy-Secret`, else the socket peer.
+The webapp sets both from `CF-Connecting-IP` (`webapp/docs/architecture.md` → *Identity forwarding*).
 
 ## CI/CD
 
@@ -621,23 +786,33 @@ Production runs on the infra VM from a compose file that Ansible renders in the 
   or add them there, not by hand on the VM. It does not set `DOCSERVER_INGEST_TIMEOUT` or
   `DOCSERVER_INGEST_STALL_TIMEOUT`, so production runs on the defaults (3600 s and 300 s); add them to the template to
   change either.
-- **Services:** `documentation-server` (`unified-documentation-server:latest`), `documentation-webapp`
-  (`unified-documentation-webapp`, tag `infra_vm_documentation_ui_version`, default `latest`) and
-  `documentation-chroma`. Neither image sets a `pull_policy`.
+- **Services:** `documentation-server` (`unified-documentation-server`), `documentation-webapp`
+  (`unified-documentation-webapp`) and `documentation-chroma`. Both docs images run `latest` by default. Neither sets
+  a `pull_policy`.
+- **Access settings:** home-server PR #602 (draft on 2026-12-11) puts the server's access variables in
+  `/srv/infra/docserver-access.env`, read only by `documentation-server`, and the webapp's `DOCS_PROXY_SECRET` in
+  `/srv/infra/docs-webapp.env`. Its `documentation/docserver.md` → *Access* lists the values' sources and callers.
 - **Chroma's network:** Chroma 1.x has no auth, so `documentation-chroma` sits only on the internal
   `documentation-chroma` network, which only `documentation-server` shares. The server is also on `infra_default`,
   where the webapp, cloudflared and the SRE tools reach it (#24). Compose prefixes the project name, so on the VM the
   network is `infra_documentation-chroma`, and `docker network inspect` shows it `Internal: true`. The local
   `docker-compose.yml` does the same with a network named `chroma`.
-- **Nothing pulls on its own.** The Ansible compose handlers run with `pull: never`, so a new image on GHCR changes
-  nothing until someone pulls it.
+- **Pulls:** the Ansible compose handlers run with `pull: never`. What's Up Docker (WUD) pulls new docs images
+  once home-server PR #601 is merged and deployed (*Deploying* below).
 - **Memory:** production `documentation-server` has `mem_limit: 2048m` and `mem_reservation: 512m` (raised from 1024m
   on 2026-12-10, home-server PR #593, issue #23). The local `docker-compose.yml` keeps 1024m.
 - **Sources:** production indexes this repo as two sources, split by folder: `unified-documentation-server` reads
   `server/**/*.md`, root `*.md`, `docs/` and `journal/`; `unified-documentation-web-app` reads `webapp/**/*.md`. The
   document-types file is mounted at `/config/document-types.yml`.
 
-To deploy a new build of one service, on the infra VM:
+### Deploying
+
+**With WUD (home-server PR #601 live):** a merge to `main` deploys. CI publishes `latest` for a part only after its
+tests pass and only when its code changed. WUD on infra sees the new digest, pulls it, recreates that one service and
+sends a Pushover notice. `documentation-chroma` is never auto-updated. Each server redeploy runs an ingestion cycle on
+boot and loads the models cold, so the first searches after a merge are slow.
+
+**Before #601 is live, or to force a deploy:** on the infra VM,
 
 ```bash
 cd /srv/infra
@@ -645,6 +820,13 @@ docker compose pull documentation-server      # or documentation-webapp
 docker compose up -d documentation-server
 ```
 
-Then check that the container runs the new image: compare the running image digest with the `sha-*` tag of the
-latest green `main` run of `server.yml` (or `webapp.yml`), and read `/health`. The `docserver-data` and Chroma volumes
-survive the recreate, so no re-ingest is needed.
+**Pin a version** (roll back, or hold a release): each publish also pushes `sha-<short>`. With #601, set
+`infra_vm_documentation_server_version` or `infra_vm_documentation_webapp_version` (default `latest`) in
+`roles/infra_vm/defaults/main.yml` to that tag, pull it on infra, then converge the role. A `sha-*` digest never moves,
+so WUD leaves a pinned service alone. The steps are in the home-server repo's `documentation/docserver.md` →
+*Deploying*. Before #601 the server's tag is a literal `latest` in the template, and the webapp's variable is
+`infra_vm_documentation_ui_version`.
+
+After a deploy, check that the container runs the new image: compare the running image digest with the `sha-*` tag of
+the latest green `main` run of `server.yml` (or `webapp.yml`), and read `/health` with `docker exec` (*Health
+Endpoint*). The `docserver-data` and Chroma volumes survive the recreate, so no re-ingest is needed.

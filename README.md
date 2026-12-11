@@ -31,7 +31,7 @@ because its defaults (`/data`, `/config/sources.yaml`) exist only inside the con
 cd server
 cp config/sources.example.yaml config/sources.local.yaml   # first time: list the repos to index
 uv sync --group dev
-DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml \
+DOCSERVER_DATA_DIR=./local-data DOCSERVER_CONFIG=./config/sources.local.yaml DOCSERVER_ACCESS_MODE=off \
   uv run python -m docserver                               # first run ingests the sources
 ```
 
@@ -41,6 +41,11 @@ cd webapp && npm install && npm run dev
 
 Once `local-data/` holds a corpus, add `DOCSERVER_POLL_INTERVAL=0 DOCSERVER_INGEST_ON_START=0` to serve it without
 re-ingesting. `CLAUDE.md` describes this fast path and how the two halves connect.
+
+`DOCSERVER_ACCESS_MODE=off` lets every local request see every source. Without it the server checks Cloudflare
+Access logins, its default, and refuses to start with no Access settings. Under that check a login or a service
+token sees every source, and anyone else gets a read-only public demo of the public repos' docs
+(`server/docs/operations.md` → *Access*).
 
 ## Documentation
 

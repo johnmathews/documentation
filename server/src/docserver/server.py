@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import mimetypes
@@ -39,7 +40,7 @@ from docserver.config import Config, RepoSource, load_config, load_doc_types_con
 from docserver.conversations import ConversationStore
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     from starlette.applications import Starlette
     from starlette.requests import Request
@@ -56,10 +57,12 @@ from docserver.knowledge_base import (
     QUERY_ORDERS,
     KnowledgeBase,
     SearchHealth,
+    SearchOutcome,
     SourceStatus,
     SourceSummary,
 )
 from docserver.logging_config import setup_logging
+from docserver.public_limits import PublicChatLimiter, SearchBusy, SearchGate
 from docserver.tools import CHAT_CAPS, MCP_CAPS
 
 # Scalar type alias matching knowledge_base.Scalar
@@ -146,6 +149,57 @@ def _probe_chat_model(chat_model: str) -> None:
             chat_model,
             extra={"event": "chat_model_probe_ok", "model": chat_model},
         )
+
+
+def _probe_public_chat_model(public_model: str) -> None:
+    """Check at startup that ``DOCSERVER_PUBLIC_CHAT_MODEL`` resolves on the Anthropic API.
+
+    Only logs: a wrong public model is a warning naming the setting, and leaves
+    ``_chat_model_valid`` alone, so private chat stays available (public chats then
+    fail with the API's error until the setting is fixed). Skipped without
+    ``ANTHROPIC_API_KEY``; network and other API errors are treated as transient,
+    and a rejected key is already reported by :func:`_probe_chat_model`.
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        logger.info(
+            "Public chat model probe skipped: ANTHROPIC_API_KEY not set.",
+            extra={"event": "public_chat_model_probe_skipped", "model": public_model},
+        )
+        return
+    try:
+        anthropic.Anthropic().models.retrieve(public_model)
+    except anthropic.NotFoundError as exc:
+        logger.warning(
+            "Public chat model probe failed: '%s' is not a valid Anthropic model — "
+            "public (demo) chat will fail until the configuration is corrected. "
+            "Set DOCSERVER_PUBLIC_CHAT_MODEL to a valid model ID and restart.",
+            public_model,
+            extra={
+                "event": "public_chat_model_probe_failed",
+                "model": public_model,
+                "error": exc.message,
+            },
+        )
+    except anthropic.APIError as exc:
+        logger.warning(
+            "Public chat model probe could not check '%s': %s — assuming valid.",
+            public_model,
+            exc,
+            extra={"event": "public_chat_model_probe_error", "model": public_model},
+        )
+    else:
+        logger.info(
+            "Public chat model probe ok: %s",
+            public_model,
+            extra={"event": "public_chat_model_probe_ok", "model": public_model},
+        )
+
+
+def _probe_chat_models(chat_model: str, public_model: str) -> None:
+    """The startup probes: the private chat model, then the public one when it differs."""
+    _probe_chat_model(chat_model)
+    if public_model != chat_model:
+        _probe_public_chat_model(public_model)
 
 
 # ---- Chat prompt building (pure functions, testable) -------------------------
@@ -303,6 +357,38 @@ CHAT_TOOLS: list[dict[str, Any]] = [
 ]
 
 CHAT_MAX_TOOL_ITERATIONS = 10
+# The history a chat request may carry: its last messages, whatever the scope.
+CHAT_HISTORY_MESSAGES = 10
+
+# The public demo's chat: fewer tool rounds, a cap on the visitor's message, and an
+# ``x-llm-user`` header so llm-gateway books the call to ``demo``, never to the
+# docs app's default user. The model is ``Config.public_chat_model``.
+PUBLIC_CHAT_MAX_TOOL_ITERATIONS = 3
+PUBLIC_CHAT_MAX_INPUT_CHARS = 2000
+# The text of the history a public chat carries (its last CHAT_HISTORY_MESSAGES
+# messages), summed. Bounds what one demo request can send to the model.
+PUBLIC_CHAT_MAX_HISTORY_CHARS = 20_000
+PUBLIC_CHAT_EXTRA_HEADERS: dict[str, str] = {"x-llm-user": "demo"}
+
+
+def _history_text_chars(history: list[dict[str, Any]]) -> int:  # pyright: ignore[reportExplicitAny]
+    """The characters of text in the history messages a chat request sends to the
+    model: its last :data:`CHAT_HISTORY_MESSAGES` user and assistant messages. A
+    message's ``content`` is a string, or a list of blocks whose ``text`` counts."""
+    total = 0
+    for item in history[-CHAT_HISTORY_MESSAGES:]:
+        if item.get("role") not in ("user", "assistant"):
+            continue
+        content: object = item.get("content")
+        if isinstance(content, str):
+            total += len(content)
+        elif isinstance(content, list):
+            for block in cast("list[object]", content):
+                if isinstance(block, dict):
+                    text = cast("dict[str, object]", block).get("text")
+                    if isinstance(text, str):
+                        total += len(text)
+    return total
 
 
 def chat_tools_for(scope: Scope) -> list[dict[str, Any]]:  # pyright: ignore[reportExplicitAny]
@@ -480,23 +566,26 @@ def _execute_chat_tool(
     allowed = scope.allowed_sources
     try:
         if tool_name == "search_docs":
-            return tools.run_search_docs(
-                kb,
-                CHAT_CAPS,
-                _str_arg(tool_input, "query"),
-                num_results=_safe_int(
-                    tool_input.get("num_results"),
-                    default=CHAT_CAPS.search_default,
-                    lo=1,
-                    hi=CHAT_CAPS.search_max,
-                ),
-                source=_str_arg(tool_input, "source") or None,
-                exclude_types=_merge_exclude_types(
-                    tool_input.get("exclude_types"), request_exclude_types
-                ),
-                allowed_sources=allowed,
-                ingestion_running=_ingestion_running(),
-            )
+            # A public search queues at the public search gate; when it is full the
+            # model reads the busy message as the result.
+            with _search_slot(scope):
+                return tools.run_search_docs(
+                    kb,
+                    CHAT_CAPS,
+                    _str_arg(tool_input, "query"),
+                    num_results=_safe_int(
+                        tool_input.get("num_results"),
+                        default=CHAT_CAPS.search_default,
+                        lo=1,
+                        hi=CHAT_CAPS.search_max,
+                    ),
+                    source=_str_arg(tool_input, "source") or None,
+                    exclude_types=_merge_exclude_types(
+                        tool_input.get("exclude_types"), request_exclude_types
+                    ),
+                    allowed_sources=allowed,
+                    ingestion_running=_ingestion_running(),
+                )
         if tool_name == "query_docs":
             return tools.run_query_docs(
                 kb,
@@ -533,7 +622,7 @@ def _execute_chat_tool(
                 _str_arg(tool_input, "user_id", "default") or "default",
                 scope=scope,
             )
-    except tools.ToolError as exc:
+    except (tools.ToolError, SearchBusy) as exc:
         return str(exc)
     return f"Unknown tool: {tool_name}"
 
@@ -561,6 +650,25 @@ _supervisor: IngesterSupervisor | None = None
 _config: Config | None = None
 _conversations: ConversationStore | None = None
 _bookmarks: BookmarkStore | None = None
+# Public chat allowances, built from the config in init_app().
+_public_chat_limiter: PublicChatLimiter | None = None
+# Public searches (REST, MCP, chat tool) queue here, one running and two waiting,
+# before they reach INFERENCE_SLOT. Private searches skip it.
+_public_search_gate = SearchGate(in_flight=1, waiting=2)
+
+
+@contextlib.contextmanager
+def _search_slot(scope: Scope) -> Iterator[None]:
+    """Hold the public search gate for a public *scope*; nothing for a private one.
+
+    Raises :class:`~docserver.public_limits.SearchBusy` when the gate is full.
+    """
+    if scope.is_private:
+        yield
+        return
+    with _public_search_gate.admit():
+        yield
+
 
 # Cache for the chat system prompt's inventory context. Each chat request
 # would otherwise scan the documents table and re-render the tree; under
@@ -650,6 +758,11 @@ def _get_supervisor() -> IngesterSupervisor:
     return _supervisor
 
 
+def _get_config() -> Config:
+    assert _config is not None, "Server not initialized — call init_app() first"
+    return _config
+
+
 def _get_conversations() -> ConversationStore:
     assert _conversations is not None, "Server not initialized — call init_app() first"
     return _conversations
@@ -702,24 +815,97 @@ class _ChatRequest:
     # instructions and tool list are the ones for it.
     scope: Scope
     tools: list[dict[str, Any]]  # pyright: ignore[reportExplicitAny]
+    # Tool rounds allowed after the first model call (fewer in public scope).
+    max_tool_iterations: int = CHAT_MAX_TOOL_ITERATIONS
+    # Sent with every model call; public chat names its user for llm-gateway.
+    extra_headers: dict[str, str] | None = None
+
+    def model_call_kwargs(self) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny]
+        """The arguments of each ``messages.create`` call for this request.
+
+        ``extra_headers`` is passed only when set, so a private call is exactly
+        what it was before public chat existed.
+        """
+        kwargs: dict[str, Any] = {  # pyright: ignore[reportExplicitAny]
+            "model": self.model,
+            "max_tokens": CHAT_MAX_TOKENS,
+            "system": self.system_blocks,
+            "messages": self.messages,
+            "tools": self.tools,
+        }
+        if self.extra_headers:
+            kwargs["extra_headers"] = self.extra_headers
+        return kwargs
+
+
+def _public_chat_refusal(access_ip: str) -> JSONResponse | None:
+    """Count one public chat from *access_ip*, or the 429 that refuses it."""
+    limiter = _public_chat_limiter
+    assert limiter is not None, "Server not initialized — call init_app() first"
+    refusal = limiter.try_acquire(access_ip)
+    if refusal is None:
+        return None
+    logger.warning(
+        "Public chat refused: %s.",
+        refusal.reason,
+        extra={
+            "event": "public_chat_limited",
+            "reason": refusal.reason,
+            "client_ip": access_ip,
+            "retry_after_seconds": refusal.retry_after_seconds,
+        },
+    )
+    return _json(
+        {"error": refusal.message},
+        429,
+        headers={"Retry-After": str(refusal.retry_after_seconds)},
+    )
 
 
 async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse:
     """Parse and validate a chat request body, build system blocks and messages.
 
     Returns a _ChatRequest on success, or a JSONResponse error to return directly.
+
+    In public scope the chat is the demo's: a stored conversation is neither read
+    nor written (a ``conversation_id`` in the body is ignored; the history comes
+    only from the body), the message may be at most
+    :data:`PUBLIC_CHAT_MAX_INPUT_CHARS` long and the history's text at most
+    :data:`PUBLIC_CHAT_MAX_HISTORY_CHARS` (400 otherwise), the visitor's allowance is
+    counted last, once the request is otherwise good (429 when used up), and the
+    model, tool rounds and ``x-llm-user`` header are the public ones.
     """
     kb = _get_kb()
-    scope = access_from_request(request).scope
+    access = access_from_request(request)
+    scope = access.scope
+    public = not scope.is_private
     body: dict[str, Any] = await request.json()  # pyright: ignore[reportExplicitAny, reportAny]
     message: str = body.get("message", "")  # pyright: ignore[reportAny]
     if not message:
         return _json({"error": "Missing 'message'"}, 400)
+    if public and len(message) > PUBLIC_CHAT_MAX_INPUT_CHARS:
+        return _json(
+            {
+                "error": f"Your message is {len(message):,} characters long; the demo chat "
+                f"accepts at most {PUBLIC_CHAT_MAX_INPUT_CHARS:,}. Shorten it and send it again."
+            },
+            400,
+        )
 
     current_doc_id: str | None = body.get("doc_id")  # pyright: ignore[reportAny]
     page_context: dict[str, str] | None = body.get("page_context")  # pyright: ignore[reportAny]
     history: list[dict[str, str]] = body.get("history", [])  # pyright: ignore[reportAny]
-    conversation_id: str | None = body.get("conversation_id")  # pyright: ignore[reportAny]
+    if public and _history_text_chars(history) > PUBLIC_CHAT_MAX_HISTORY_CHARS:
+        return _json(
+            {
+                "error": "This conversation is too long for the demo chat (limit: "
+                f"{PUBLIC_CHAT_MAX_HISTORY_CHARS:,} characters of history). Start a new chat."
+            },
+            400,
+        )
+    conversation_id: str | None = (
+        body.get("conversation_id") if scope.persist_chat else None  # pyright: ignore[reportAny]
+    )
     raw_excludes: object = body.get("exclude_types", [])  # pyright: ignore[reportAny]
     exclude_types: list[str] = (
         [str(x) for x in cast("list[Any]", raw_excludes) if x]
@@ -759,7 +945,7 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
     system_blocks.append({"type": "text", "text": "\n\n".join(dynamic_parts)})
 
     messages: list[MessageParam] = []
-    for h in history[-10:]:
+    for h in history[-CHAT_HISTORY_MESSAGES:]:
         role = h["role"]
         if role in ("user", "assistant"):
             messages.append({"role": role, "content": h["content"]})
@@ -769,7 +955,13 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
     if not api_key:
         return _json({"error": "ANTHROPIC_API_KEY not configured on server"}, 503)
 
-    model = os.environ.get("DOCSERVER_CHAT_MODEL", CHAT_MODEL)
+    if public:
+        refused = _public_chat_refusal(access.client_ip)
+        if refused is not None:
+            return refused
+        model = _get_config().public_chat_model
+    else:
+        model = os.environ.get("DOCSERVER_CHAT_MODEL", CHAT_MODEL)
     client = _get_anthropic_client(api_key)
 
     return _ChatRequest(
@@ -784,7 +976,27 @@ async def _prepare_chat_request(request: Request) -> _ChatRequest | JSONResponse
         exclude_types=exclude_types,
         scope=scope,
         tools=chat_tools_for(scope),
+        max_tool_iterations=(
+            PUBLIC_CHAT_MAX_TOOL_ITERATIONS if public else CHAT_MAX_TOOL_ITERATIONS
+        ),
+        extra_headers=dict(PUBLIC_CHAT_EXTRA_HEADERS) if public else None,
     )
+
+
+async def _persist_conversation(req: _ChatRequest, reply: str) -> str:
+    """Store the exchange in ``conversations.db`` (private scope only) and return its ID:
+    the request's ``conversation_id`` updated, or a new conversation."""
+    assert req.scope.persist_chat, "a public chat must never reach conversations.db"
+    conversations = _get_conversations()
+    chat_messages = [h for h in req.history if h.get("role") in ("user", "assistant")]
+    chat_messages.append({"role": "user", "content": req.user_message})
+    chat_messages.append({"role": "assistant", "content": reply})
+    if req.conversation_id:
+        await asyncio.to_thread(
+            conversations.update, req.conversation_id, chat_messages, req.page_context
+        )
+        return req.conversation_id
+    return await asyncio.to_thread(conversations.create, chat_messages, req.page_context)
 
 
 # The first line of each search_docs result: "[n] title — source:path".
@@ -1329,10 +1541,13 @@ def create_mcp(config: Config) -> MCPServer:
         ``doc_id, source, file_path, title, created_at, modified_at, score,
         snippet, type``. Only the scope's sources are searched, inside both L1
         legs; a ``source`` outside the scope gives no rows, like an unknown one.
+        A public search queues at the public search gate; when that is full it
+        gets 429 at once.
         """
         try:
             kb = _get_kb()
-            allowed = access_from_request(request).scope.allowed_sources
+            scope = access_from_request(request).scope
+            allowed = scope.allowed_sources
             params = request.query_params
             query = params.get("q", "")
             if not query:
@@ -1346,15 +1561,26 @@ def create_mcp(config: Config) -> MCPServer:
             exclude_types = _parse_exclude_types(
                 params.getlist("exclude_types"), params.getlist("exclude_type")
             )
+
+            def _search() -> SearchOutcome[dict[str, Scalar]]:
+                with _search_slot(scope):
+                    return kb.search_documents_detailed(
+                        query,
+                        n_results=limit,
+                        source_filter=source,
+                        exclude_types=exclude_types,
+                        allowed_sources=allowed,
+                    )
+
             t0 = time.monotonic()
-            outcome = await asyncio.to_thread(
-                kb.search_documents_detailed,
-                query,
-                n_results=limit,
-                source_filter=source,
-                exclude_types=exclude_types,
-                allowed_sources=allowed,
-            )
+            try:
+                outcome = await asyncio.to_thread(_search)
+            except SearchBusy as exc:
+                logger.warning(
+                    "Public search refused: the gate is full.",
+                    extra={"event": "public_search_busy", "where": "api_search"},
+                )
+                return _json({"error": str(exc)}, 429, headers={"Retry-After": "5"})
             duration_ms = int((time.monotonic() - t0) * 1000)
             logger.info(
                 "api_search query=%r results=%d duration_ms=%d",
@@ -1413,19 +1639,14 @@ def create_mcp(config: Config) -> MCPServer:
 
             kb = _get_kb()
             response = await asyncio.to_thread(
-                req.client.messages.create,
-                model=req.model,
-                max_tokens=CHAT_MAX_TOKENS,
-                system=req.system_blocks,  # type: ignore[arg-type]
-                messages=req.messages,
-                tools=req.tools,  # type: ignore[arg-type]
+                req.client.messages.create, **req.model_call_kwargs()
             )
             _log_token_usage(response, iteration=0)
 
             # Agentic loop: keep going while the model wants to use tools
             iterations = 0
             tool_call_count = 0
-            while response.stop_reason == "tool_use" and iterations < CHAT_MAX_TOOL_ITERATIONS:
+            while response.stop_reason == "tool_use" and iterations < req.max_tool_iterations:
                 iterations += 1
                 req.messages.append({"role": "assistant", "content": response.content})  # type: ignore[arg-type]
 
@@ -1472,12 +1693,7 @@ def create_mcp(config: Config) -> MCPServer:
                 _compact_old_tool_results(req.messages)
 
                 response = await asyncio.to_thread(
-                    req.client.messages.create,
-                    model=req.model,
-                    max_tokens=CHAT_MAX_TOKENS,
-                    system=req.system_blocks,  # type: ignore[arg-type]
-                    messages=req.messages,
-                    tools=req.tools,  # type: ignore[arg-type]
+                    req.client.messages.create, **req.model_call_kwargs()
                 )
                 _log_token_usage(response, iteration=iterations)
 
@@ -1486,20 +1702,9 @@ def create_mcp(config: Config) -> MCPServer:
                 block.text for block in response.content if isinstance(block, TextBlock)
             )
 
-            # Persist conversation
-            conversations = _get_conversations()
-            chat_messages = [h for h in req.history if h.get("role") in ("user", "assistant")]
-            chat_messages.append({"role": "user", "content": req.user_message})
-            chat_messages.append({"role": "assistant", "content": reply})
-
-            if req.conversation_id:
-                await asyncio.to_thread(
-                    conversations.update, req.conversation_id, chat_messages, req.page_context
-                )
-            else:
-                req.conversation_id = await asyncio.to_thread(
-                    conversations.create, chat_messages, req.page_context
-                )
+            # Persist the conversation (never in public scope: conversation_id stays None)
+            if req.scope.persist_chat:
+                req.conversation_id = await _persist_conversation(req, reply)
 
             duration_ms = int((time.monotonic() - t0) * 1000)
             logger.info(
@@ -1590,17 +1795,12 @@ def create_mcp(config: Config) -> MCPServer:
                 )
 
                 response = await asyncio.to_thread(
-                    req.client.messages.create,
-                    model=req.model,
-                    max_tokens=CHAT_MAX_TOKENS,
-                    system=req.system_blocks,  # type: ignore[arg-type]
-                    messages=req.messages,
-                    tools=req.tools,  # type: ignore[arg-type]
+                    req.client.messages.create, **req.model_call_kwargs()
                 )
                 _log_token_usage(response, iteration=0)
 
                 iterations = 0
-                while response.stop_reason == "tool_use" and iterations < CHAT_MAX_TOOL_ITERATIONS:
+                while response.stop_reason == "tool_use" and iterations < req.max_tool_iterations:
                     iterations += 1
                     req.messages.append({"role": "assistant", "content": response.content})  # type: ignore[arg-type]
 
@@ -1669,12 +1869,7 @@ def create_mcp(config: Config) -> MCPServer:
                     )
 
                     response = await asyncio.to_thread(
-                        req.client.messages.create,
-                        model=req.model,
-                        max_tokens=CHAT_MAX_TOKENS,
-                        system=req.system_blocks,  # type: ignore[arg-type]
-                        messages=req.messages,
-                        tools=req.tools,  # type: ignore[arg-type]
+                        req.client.messages.create, **req.model_call_kwargs()
                     )
                     _log_token_usage(response, iteration=iterations)
 
@@ -1683,20 +1878,9 @@ def create_mcp(config: Config) -> MCPServer:
                     block.text for block in response.content if isinstance(block, TextBlock)
                 )
 
-                # Persist conversation
-                conversations = _get_conversations()
-                chat_messages = [h for h in req.history if h.get("role") in ("user", "assistant")]
-                chat_messages.append({"role": "user", "content": req.user_message})
-                chat_messages.append({"role": "assistant", "content": reply})
-
-                if req.conversation_id:
-                    await asyncio.to_thread(
-                        conversations.update, req.conversation_id, chat_messages, req.page_context
-                    )
-                else:
-                    req.conversation_id = await asyncio.to_thread(
-                        conversations.create, chat_messages, req.page_context
-                    )
+                # Persist the conversation (never in public scope: conversation_id stays None)
+                if req.scope.persist_chat:
+                    req.conversation_id = await _persist_conversation(req, reply)
 
                 duration_ms = int((time.monotonic() - t0) * 1000)
                 logger.info(
@@ -1909,16 +2093,24 @@ def create_mcp(config: Config) -> MCPServer:
     def _search_docs_body(
         scope: Scope, query: str, num_results: int, source: str, exclude_types: str
     ) -> str:
-        return tools.run_search_docs(
-            _get_kb(),
-            MCP_CAPS,
-            query,
-            num_results=num_results,
-            source=source or None,
-            exclude_types=exclude_types,
-            allowed_sources=scope.allowed_sources,
-            ingestion_running=_ingestion_running(),
-        )
+        try:
+            with _search_slot(scope):
+                return tools.run_search_docs(
+                    _get_kb(),
+                    MCP_CAPS,
+                    query,
+                    num_results=num_results,
+                    source=source or None,
+                    exclude_types=exclude_types,
+                    allowed_sources=scope.allowed_sources,
+                    ingestion_running=_ingestion_running(),
+                )
+        except SearchBusy as exc:
+            logger.warning(
+                "Public search refused: the gate is full.",
+                extra={"event": "public_search_busy", "where": "mcp"},
+            )
+            raise tools.ToolError(str(exc)) from exc
 
     @server.tool(**_read_tool("Search documentation"))
     async def search_docs(  # pyright: ignore[reportUnusedFunction]
@@ -2184,10 +2376,14 @@ def init_app(config: Config | None = None) -> MCPServer:
     Useful for testing — pass a custom Config to avoid touching real state.
     """
     global _kb, _ingester, _supervisor, _config, _conversations, _bookmarks
+    global _public_chat_limiter
 
     if config is None:
         config = load_config()
     _config = config
+    _public_chat_limiter = PublicChatLimiter(
+        per_hour=config.public_chat_per_hour, per_day=config.public_chat_per_day
+    )
 
     _kb = KnowledgeBase(
         config.data_dir,
@@ -2311,7 +2507,7 @@ def run_server() -> None:
         has_api_key,
         extra={"event": "startup", "provider": "anthropic", "model": chat_model},
     )
-    _probe_chat_model(chat_model)
+    _probe_chat_models(chat_model, cfg.public_chat_model)
     logger.info(
         "Embedding model: sentence-transformers/all-mpnet-base-v2 (ONNX Runtime, local inference)",
         extra={"event": "startup"},
@@ -2328,6 +2524,9 @@ def run_server() -> None:
         "DOCSERVER_LOG_LEVEL": os.environ.get("DOCSERVER_LOG_LEVEL", "INFO"),
         "DOCSERVER_MODEL_DIR": os.environ.get("DOCSERVER_MODEL_DIR", "(default)"),
         "DOCSERVER_CHAT_MODEL": chat_model,
+        "DOCSERVER_PUBLIC_CHAT_MODEL": cfg.public_chat_model,
+        "DOCSERVER_PUBLIC_CHAT_PER_HOUR": str(cfg.public_chat_per_hour),
+        "DOCSERVER_PUBLIC_CHAT_PER_DAY": str(cfg.public_chat_per_day),
     }
     logger.info(
         "Environment: %s",

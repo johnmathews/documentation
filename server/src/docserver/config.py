@@ -132,6 +132,13 @@ class Config:
     access_auds: list[str] = field(default_factory=list)
     service_tokens: dict[str, str] = field(default_factory=dict)
     proxy_secret: str = field(default="", repr=False)
+    # The public demo's chat (``docserver.public_limits``): each visitor may send
+    # ``public_chat_per_hour`` chats in any rolling hour and all visitors together
+    # ``public_chat_per_day`` per UTC day, on ``public_chat_model``. Private chat is
+    # unlimited and uses ``DOCSERVER_CHAT_MODEL``.
+    public_chat_per_hour: int = 10
+    public_chat_per_day: int = 200
+    public_chat_model: str = "claude-haiku-5-5"
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +327,34 @@ def _ingest_limit(env_var: str, yaml_key: str, raw: dict[str, object], default: 
     return seconds
 
 
+def _positive_int(env_var: str, yaml_key: str, raw: dict[str, object], default: int) -> int:
+    """Read a positive whole number: env var, then YAML, then default."""
+    env_value = os.environ.get(env_var)
+    # An empty value (compose's ``${VAR:-}``) means "not set".
+    if env_value is not None and env_value.strip():
+        source, value = env_var, env_value.strip()
+    else:
+        source, value = f"{yaml_key} (YAML)", str(raw.get(yaml_key, default)).strip()
+    try:
+        number = int(value)
+    except ValueError:
+        raise ValueError(f"{source} must be a whole number of 1 or more, got {value!r}") from None
+    if number < 1:
+        raise ValueError(f"{source} must be a whole number of 1 or more, got {value!r}")
+    return number
+
+
+def _parse_public_chat_model(raw: dict[str, object]) -> str:
+    """``DOCSERVER_PUBLIC_CHAT_MODEL``, then YAML ``public_chat_model``, then the default."""
+    env_value = os.environ.get("DOCSERVER_PUBLIC_CHAT_MODEL", "").strip()
+    if env_value:
+        return env_value
+    yaml_value = raw.get("public_chat_model")
+    if isinstance(yaml_value, str) and yaml_value.strip():
+        return yaml_value.strip()
+    return Config.public_chat_model
+
+
 def _parse_sources(raw: list[dict[str, object]]) -> list[RepoSource]:
     sources: list[RepoSource] = []
     for item in raw:
@@ -413,6 +448,9 @@ def load_config(path: str | None = None) -> Config:
       - DOCSERVER_ACCESS_AUDS, comma-separated (YAML ``access_auds``, a list)
       - DOCSERVER_SERVICE_TOKENS, ``name:sha256hex,...`` (YAML ``service_tokens``, a map)
       - DOCSERVER_PROXY_SECRET (YAML ``proxy_secret``)
+      - DOCSERVER_PUBLIC_CHAT_PER_HOUR (YAML ``public_chat_per_hour``; default 10)
+      - DOCSERVER_PUBLIC_CHAT_PER_DAY (YAML ``public_chat_per_day``; default 200)
+      - DOCSERVER_PUBLIC_CHAT_MODEL (YAML ``public_chat_model``; default ``claude-haiku-5-5``)
 
     Raises ``ValueError`` for a setting that cannot work, including ``log`` or
     ``enforce`` without the team domain and an AUD (``check_access_settings``).
@@ -505,6 +543,17 @@ def load_config(path: str | None = None) -> Config:
     proxy_secret = _parse_proxy_secret(raw)
     check_access_settings(access_mode, access_team_domain, access_auds)
 
+    public_chat_per_hour = _positive_int(
+        "DOCSERVER_PUBLIC_CHAT_PER_HOUR",
+        "public_chat_per_hour",
+        raw,
+        Config.public_chat_per_hour,
+    )
+    public_chat_per_day = _positive_int(
+        "DOCSERVER_PUBLIC_CHAT_PER_DAY", "public_chat_per_day", raw, Config.public_chat_per_day
+    )
+    public_chat_model = _parse_public_chat_model(raw)
+
     return Config(
         sources=sources,
         data_dir=data_dir,
@@ -521,6 +570,9 @@ def load_config(path: str | None = None) -> Config:
         access_auds=access_auds,
         service_tokens=service_tokens,
         proxy_secret=proxy_secret,
+        public_chat_per_hour=public_chat_per_hour,
+        public_chat_per_day=public_chat_per_day,
+        public_chat_model=public_chat_model,
     )
 
 

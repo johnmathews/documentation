@@ -2050,3 +2050,49 @@ def test_probe_other_api_error_is_transient(monkeypatch):
     monkeypatch.setattr(server_module.anthropic, "Anthropic", lambda *a, **k: fake_client)
     server_module._probe_chat_model("claude-x")
     assert server_module._chat_model_valid is True
+
+
+def _not_found_error() -> Exception:
+    import anthropic
+
+    request = httpx.Request("GET", "https://api.anthropic.com/v1/models/x")
+    response = httpx.Response(404, request=request)
+    return anthropic.NotFoundError("model: no-such-model", response=response, body=None)
+
+
+def test_public_chat_model_is_probed_when_it_differs(monkeypatch, caplog):
+    """A wrong DOCSERVER_PUBLIC_CHAT_MODEL is reported at startup, as a warning,
+    and leaves private chat available."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key")
+    monkeypatch.setattr(server_module, "_chat_model_valid", True)
+    monkeypatch.setattr(server_module, "_chat_model_error", None)
+    fake_client = MagicMock()
+
+    def retrieve(model: str) -> object:
+        if model == "no-such-model":
+            raise _not_found_error()
+        return MagicMock()
+
+    fake_client.models.retrieve.side_effect = retrieve
+    monkeypatch.setattr(server_module.anthropic, "Anthropic", lambda *a, **k: fake_client)
+
+    with caplog.at_level("INFO", logger="docserver.server"):
+        server_module._probe_chat_models("claude-x", "no-such-model")  # as run_server() does
+    probed = [c.args[0] for c in fake_client.models.retrieve.call_args_list]
+    assert probed == ["claude-x", "no-such-model"]
+    failed = [r for r in caplog.records if r.event == "public_chat_model_probe_failed"]
+    assert len(failed) == 1
+    assert failed[0].levelname == "WARNING"
+    assert "DOCSERVER_PUBLIC_CHAT_MODEL" in failed[0].getMessage()
+    assert "no-such-model" in failed[0].getMessage()
+    assert server_module._chat_model_valid is True
+    assert server_module._chat_model_error is None
+
+
+def test_public_chat_model_is_not_probed_twice(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key")
+    monkeypatch.setattr(server_module, "_chat_model_valid", True)
+    fake_client = MagicMock()
+    monkeypatch.setattr(server_module.anthropic, "Anthropic", lambda *a, **k: fake_client)
+    server_module._probe_chat_models("claude-x", "claude-x")
+    assert [c.args[0] for c in fake_client.models.retrieve.call_args_list] == ["claude-x"]

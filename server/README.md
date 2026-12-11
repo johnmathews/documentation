@@ -365,6 +365,9 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_ACCESS_AUDS`           | unset                  | Comma-separated Access application AUD tags a `Cf-Access-Jwt-Assertion` may carry. YAML `access_auds` (a list). |
 | `DOCSERVER_SERVICE_TOKENS`        | unset                  | LAN callers' bearer tokens, `name:sha256hex,...` (SHA-256 of the token, 64 hex characters). `Authorization: Bearer <token>` with a match is private, logged as `name`. YAML `service_tokens` (a name → hash map). |
 | `DOCSERVER_PROXY_SECRET`          | unset                  | Shared secret with the webapp. Only a request whose `X-Docs-Proxy-Secret` matches has its `X-Docs-Client-IP` trusted as the client IP (for rate limits); otherwise the socket peer is used. YAML `proxy_secret`. |
+| `DOCSERVER_PUBLIC_CHAT_PER_HOUR`  | `10`                   | Public-scope chats one visitor (client IP) may send in any rolling hour; more get 429. In memory, reset on restart. Private chat is never limited. YAML `public_chat_per_hour`. |
+| `DOCSERVER_PUBLIC_CHAT_PER_DAY`   | `200`                  | Public-scope chats all visitors together may send per UTC day; more get 429 until midnight UTC. YAML `public_chat_per_day`. |
+| `DOCSERVER_PUBLIC_CHAT_MODEL`     | `claude-haiku-5-5`     | Anthropic model ID for public-scope chat (at most 3 tool rounds, 2,000-character messages, sent with `x-llm-user: demo`). Private chat uses `DOCSERVER_CHAT_MODEL`. YAML `public_chat_model`. |
 
 See `docs/operations.md` for the full table, and *Ingestion limits* there for how the two timeouts behave.
 

@@ -378,7 +378,8 @@ export interface PageContext {
 
 export interface ChatResponse {
  reply: string;
- conversation_id: string;
+ /** `null` in the public demo, which stores no chats. */
+ conversation_id: string | null;
 }
 
 // ---- Streaming chat (SSE) ----

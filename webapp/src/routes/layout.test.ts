@@ -45,6 +45,15 @@ describe("layout in the public scope", () => {
 		);
 	});
 
+	it("puts the public demo banner at the very top, above the header (John, 2026-12-11)", () => {
+		const { container } = renderLayout("public");
+		const layout = container.querySelector(".app-layout");
+		expect(layout?.firstElementChild).toHaveAttribute("id", "public-demo-banner");
+		const banner = container.querySelector("#public-demo-banner")!;
+		const header = container.querySelector(".govuk-header")!;
+		expect(banner.compareDocumentPosition(header) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	});
+
 	it("renders no scan button, no bookmarks link and no server status link", () => {
 		const { container } = renderLayout("public");
 		expect(container.querySelector("#scan-now-button")).toBeNull();

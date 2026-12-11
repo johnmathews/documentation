@@ -1,8 +1,9 @@
 <!--
 	GOV.UK notification banner (neutral, blue) shown on every page in the public demo.
-	It is a full-width band under the service navigation, not a block before each page's h1 as GOV.UK places it,
-	because /chat is a fixed-height full-bleed page: a banner inside the scrolling content would push its input
-	below the fold. The layout counts its height in --header-height.
+	It is the first full-width band of the page, above the header (John, 2026-12-11: the notice right at the top),
+	not a block before each page's h1 as GOV.UK places it, because /chat is a fixed-height full-bleed page: a banner
+	inside the scrolling content would push its input below the fold. The layout counts its height in
+	--header-height.
 -->
 <div
 	id="public-demo-banner"

@@ -40,6 +40,9 @@ describe("layout in the public scope", () => {
 		expect(banner).not.toBeNull();
 		expect(banner).toHaveClass("govuk-notification-banner");
 		expect(banner).toHaveAttribute("role", "region");
+		// No "Important" title row (John, 2026-12-11); the region is named by aria-label.
+		expect(banner).toHaveAttribute("aria-label", "Public demo notice");
+		expect(banner).not.toHaveTextContent("Important");
 		expect(banner).toHaveTextContent(
 			"This is a public demo. It shows documentation from public GitHub repositories only.",
 		);

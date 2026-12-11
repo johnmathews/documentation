@@ -789,16 +789,19 @@ Production runs on the infra VM from a compose file that Ansible renders in the 
 - **Services:** `documentation-server` (`unified-documentation-server`), `documentation-webapp`
   (`unified-documentation-webapp`) and `documentation-chroma`. Both docs images run `latest` by default. Neither sets
   a `pull_policy`.
-- **Access settings:** home-server PR #602 (draft on 2026-12-11) puts the server's access variables in
+- **Access settings:** since home-server PR #602 (2026-12-11) the server's access variables live in
   `/srv/infra/docserver-access.env`, read only by `documentation-server`, and the webapp's `DOCS_PROXY_SECRET` in
   `/srv/infra/docs-webapp.env`. Its `documentation/docserver.md` → *Access* lists the values' sources and callers.
+  Production runs `enforce` since 2026-12-11 (home-server #603), with `:8085` and `:3003` admitting only cloudflared,
+  Gatus and Traefik. The public demo is `docs-demo.itsa-pizza.com` (home-server #605): Traefik strips the identity
+  headers there, so every demo request is anonymous.
 - **Chroma's network:** Chroma 1.x has no auth, so `documentation-chroma` sits only on the internal
   `documentation-chroma` network, which only `documentation-server` shares. The server is also on `infra_default`,
   where the webapp, cloudflared and the SRE tools reach it (#24). Compose prefixes the project name, so on the VM the
   network is `infra_documentation-chroma`, and `docker network inspect` shows it `Internal: true`. The local
   `docker-compose.yml` does the same with a network named `chroma`.
 - **Pulls:** the Ansible compose handlers run with `pull: never`. What's Up Docker (WUD) pulls new docs images
-  once home-server PR #601 is merged and deployed (*Deploying* below).
+  (home-server PR #601, live since 2026-12-11; *Deploying* below).
 - **Memory:** production `documentation-server` has `mem_limit: 2048m` and `mem_reservation: 512m` (raised from 1024m
   on 2026-12-10, home-server PR #593, issue #23). The local `docker-compose.yml` keeps 1024m.
 - **Sources:** production indexes this repo as two sources, split by folder: `unified-documentation-server` reads
@@ -807,12 +810,12 @@ Production runs on the infra VM from a compose file that Ansible renders in the 
 
 ### Deploying
 
-**With WUD (home-server PR #601 live):** a merge to `main` deploys. CI publishes `latest` for a part only after its
+**With WUD (home-server PR #601, live since 2026-12-11):** a merge to `main` deploys. CI publishes `latest` for a part only after its
 tests pass and only when its code changed. WUD on infra sees the new digest, pulls it, recreates that one service and
 sends a Pushover notice. `documentation-chroma` is never auto-updated. Each server redeploy runs an ingestion cycle on
 boot and loads the models cold, so the first searches after a merge are slow.
 
-**Before #601 is live, or to force a deploy:** on the infra VM,
+**To force a deploy** (WUD paused or slow): on the infra VM,
 
 ```bash
 cd /srv/infra
@@ -820,12 +823,11 @@ docker compose pull documentation-server      # or documentation-webapp
 docker compose up -d documentation-server
 ```
 
-**Pin a version** (roll back, or hold a release): each publish also pushes `sha-<short>`. With #601, set
+**Pin a version** (roll back, or hold a release): each publish also pushes `sha-<short>`. Set
 `infra_vm_documentation_server_version` or `infra_vm_documentation_webapp_version` (default `latest`) in
 `roles/infra_vm/defaults/main.yml` to that tag, pull it on infra, then converge the role. A `sha-*` digest never moves,
 so WUD leaves a pinned service alone. The steps are in the home-server repo's `documentation/docserver.md` →
-*Deploying*. Before #601 the server's tag is a literal `latest` in the template, and the webapp's variable is
-`infra_vm_documentation_ui_version`.
+*Deploying*.
 
 After a deploy, check that the container runs the new image: compare the running image digest with the `sha-*` tag of
 the latest green `main` run of `server.yml` (or `webapp.yml`), and read `/health` with `docker exec` (*Health

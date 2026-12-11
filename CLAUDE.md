@@ -169,9 +169,9 @@ reflect real UI behaviour. This applies to every form of frontend-only check, in
   - images: each push to `main` that changes `server/` or `webapp/` code (or `webapp/src/lib/api.ts`, which also runs
     `server.yml`) runs that part's workflow, which tests, then pushes `:latest` and a `sha-*` tag. Check:
     `gh run list -R johnmathews/documentation --workflow server.yml --branch main --limit 1` (or `webapp.yml`).
-  - production (infra VM): both services run `:latest`. Once home-server PR #601 is live, What's Up Docker deploys
-    each new green `:latest` within minutes, so a merge to `main` that changes a part's code deploys that part. Until
-    then it is manual: nothing on infra pulls on its own, so run `docker compose pull` and `up -d` there. Pinning a
+  - production (infra VM): both services run `:latest`. What's Up Docker (home-server #601, live since
+    2026-12-11) deploys each new green `:latest` within minutes, so a merge to `main` that changes a part's code
+    deploys that part; a by-hand `docker compose pull` and `up -d` on infra is the manual override. Pinning a
     `sha-*` tag: `server/docs/operations.md` → *Production deploy*. Check: `mcp__sre-agent__container_status` for the
     containers `documentation-server` and `documentation-webapp`, and compare the running image digest with the
     latest `main` CI run.

@@ -314,7 +314,7 @@ docker compose up -d             # recreates containers using the new images
 The persistent volumes (`docserver-data`, `chroma-data`) are preserved across this — no re-ingestion is needed unless
 the sidecar's storage format has changed in a major Chroma upgrade. Roll back with `docker compose pull --policy never`
 plus an explicit older tag if a release is broken. Production on the infra VM deploys each green build through
-What's Up Docker once home-server PR #601 is live, and by hand until then: see `docs/operations.md` → *Production
+What's Up Docker (home-server PR #601, live since 2026-12-11): see `docs/operations.md` → *Production
 deploy*.
 
 ### Persistent volumes

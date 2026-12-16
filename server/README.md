@@ -364,6 +364,7 @@ data_dir: "/data" # Persistent storage path
 | `DOCSERVER_INGEST_NICE`           | `10` (set by supervisor) | Nice offset applied to each ingestion worker subprocess. Lower priority than the docserver process. |
 | `DOCSERVER_EMBEDDING_BATCH_SIZE`  | `8`                    | Chunks per ONNX inference call. Per-call activation memory scales with this — larger batches peak higher. Raise to 16/32 on hosts with more headroom. |
 | `DOCSERVER_RERANK_CANDIDATES`     | `40`                   | Chunks the cross-encoder reranks per search (the top of the RRF list). Fewer is faster but drops good matches that L1 ranked low; it also caps `search_docs` `num_results` and `/api/search` `limit`. `50` restores the pre-2026-12-11 behaviour. YAML `rerank_candidates`. |
+| `DOCSERVER_CHAT_RERANK_CANDIDATES` | `30`                   | Chunks the cross-encoder reranks for the chat agent's own searches. Never fewer than the results asked for, never more than `DOCSERVER_RERANK_CANDIDATES`; MCP and `/api/search` keep that. `40` restores the old behaviour. YAML `chat_rerank_candidates`. |
 | `DOCSERVER_RERANK_MAX_TOKENS`     | `256`                  | Tokens per (query, chunk) pair the cross-encoder reads; longer chunks are cut. 1 to 512. `512` restores the old behaviour. YAML `rerank_max_tokens`. |
 | `DOCSERVER_QUERY_PAD_TOKENS`      | `128`                  | Length a search query is padded to before it is embedded. 1 to 384. Below 128 the int8 model returns a slightly different vector (ADR 0004); `384` restores the old behaviour. Chunk embedding at ingestion is unchanged (384). YAML `query_pad_tokens`. |
 | `DOCSERVER_ORT_THREADS`           | unset                  | ONNX Runtime intra-op threads for the server's query embedder and reranker. Unset keeps ONNX Runtime's default (one per physical core). The ingestion worker ignores it. YAML `ort_threads`. |
@@ -417,7 +418,8 @@ uv run ruff check src tests && uv run ruff format --check src tests
 
 5. **Search.** Two-stage hybrid pipeline. **L1**: SQLite FTS5 BM25 and ChromaDB cosine each return their top-100
    candidates; results are merged with Reciprocal Rank Fusion (k=60) and the top 40 chunks
-   (`DOCSERVER_RERANK_CANDIDATES`) pass to L2. **L2**: a cross-encoder (`ms-marco-MiniLM-L6-v2`, ONNX int8) reranks
+   (`DOCSERVER_RERANK_CANDIDATES`) pass to L2, or 30 for the chat agent's own searches
+   (`DOCSERVER_CHAT_RERANK_CANDIDATES`). **L2**: a cross-encoder (`ms-marco-MiniLM-L6-v2`, ONNX int8) reranks
    the candidates with full query–passage attention, each pair cut to 256 tokens and batched in order of length,
    then dedup-to-parent picks the best chunk per parent. The query is padded to 128 tokens before it is embedded. Both models are pre-baked into the Docker image so cold
    start avoids any network download.

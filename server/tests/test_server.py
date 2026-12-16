@@ -1340,6 +1340,18 @@ class TestInputValidation:
         assert isinstance(result, str)
         assert search.call_args.kwargs["n_results"] == kb.rerank_candidates == 40
 
+    def test_chat_search_reranks_the_chat_count_and_mcp_does_not(self, app, monkeypatch) -> None:
+        """W2 (#48): the chat passes DOCSERVER_CHAT_RERANK_CANDIDATES, MCP passes nothing."""
+        kb = server_module._get_kb()
+        with patch.object(kb, "search_detailed", wraps=kb.search_detailed) as search:
+            server_module._execute_chat_tool(kb, "search_docs", {"query": "port"}, scope=PRIVATE)
+            assert search.call_args.kwargs["rerank_candidates"] == 30
+            monkeypatch.setattr(server_module._get_config(), "chat_rerank_candidates", 12)
+            server_module._execute_chat_tool(kb, "search_docs", {"query": "port"}, scope=PRIVATE)
+            assert search.call_args.kwargs["rerank_candidates"] == 12
+            _call_tool(app, "search_docs", query="port", num_results=5)
+            assert search.call_args.kwargs.get("rerank_candidates") is None
+
     def test_query_clamps_limit_low(self, app) -> None:
         """limit=0 should be clamped to 1."""
         result = _call_tool(app, "query_docs", limit=0)
@@ -1881,6 +1893,14 @@ class TestApiSearchEndpoint:
             assert search.call_args.kwargs["n_results"] == 40
             client.get("/api/search", params={"q": "port", "limit": "25"})
             assert search.call_args.kwargs["n_results"] == 25
+
+    def test_api_search_keeps_the_knowledge_base_count(self, client) -> None:
+        """W2 (#48): /api/search passes no per-call count, so it reranks 40."""
+        empty = SearchOutcome(results=[], timings=SearchTimings())
+        kb = server_module._get_kb()
+        with patch.object(kb, "search_documents_detailed", return_value=empty) as search:
+            client.get("/api/search", params={"q": "port"})
+        assert search.call_args.kwargs.get("rerank_candidates") is None
 
     def test_limit_above_100_is_capped(self, client) -> None:
         empty = SearchOutcome(results=[], timings=SearchTimings())

@@ -5,7 +5,9 @@ Search is a two-stage hybrid pipeline:
 * **L1**: SQLite FTS5 BM25 over chunk content/title and ChromaDB cosine over chunk
   embeddings, fused with Reciprocal Rank Fusion (k=60). The top
   ``rerank_candidates`` chunks (default 40, ``DOCSERVER_RERANK_CANDIDATES``) pass
-  to L2.
+  to L2. ``search_detailed`` and ``search_documents_detailed`` take a keyword
+  ``rerank_candidates`` that lowers it for one call: the chat agent passes
+  ``DOCSERVER_CHAT_RERANK_CANDIDATES`` (ADR 0004, note of 2026-12-16).
 * **L2**: cross-encoder rerank (see :mod:`docserver.reranker`).
 
 ``search_detailed`` and ``search_documents_detailed`` also return a
@@ -531,9 +533,21 @@ class KnowledgeBase:
         """Fused L1 chunks the cross-encoder reranks per search.
 
         No search returns more chunks than this, nor more parents, so callers
-        cap what they ask for at it.
+        cap what they ask for at it. A call may rerank fewer
+        (:meth:`_candidate_count`), never more.
         """
         return self._rerank_candidates
+
+    def _candidate_count(self, per_call: int | None) -> int:
+        """The L1 chunks one search reranks: *per_call*, cut to :attr:`rerank_candidates`.
+
+        None keeps :attr:`rerank_candidates`. Raises ``ValueError`` below 1.
+        """
+        if per_call is None:
+            return self._rerank_candidates
+        if per_call < 1:
+            raise ValueError(f"rerank_candidates must be 1 or more, got {per_call}")
+        return min(per_call, self._rerank_candidates)
 
     def unload_embedding_model(self) -> bool:
         """Unload the embedding model to reclaim memory.
@@ -1134,8 +1148,12 @@ class KnowledgeBase:
         *,
         allowed_sources: AllowedSources,
         slot: SlotWait | None = None,
+        candidates: int | None = None,
     ) -> list[SearchResult]:
-        """L1: both legs, fused with RRF; the top :attr:`rerank_candidates` chunks.
+        """L1: both legs, fused with RRF; the top *candidates* chunks.
+
+        *candidates* defaults to :attr:`rerank_candidates`; callers pass
+        :meth:`_candidate_count`'s result.
 
         ``exclude_types`` and ``allowed_sources`` are applied inside both legs,
         so the dense and BM25 candidate sets are filtered the same way before
@@ -1176,7 +1194,8 @@ class KnowledgeBase:
         by_id.update({r["doc_id"]: r for r in dense})
 
         l1_top: list[SearchResult] = []
-        for doc_id, rrf_score in self._rrf_fuse([dense, bm25])[: self._rerank_candidates]:
+        limit = self._rerank_candidates if candidates is None else candidates
+        for doc_id, rrf_score in self._rrf_fuse([dense, bm25])[:limit]:
             base = by_id.get(doc_id)
             if base is None:
                 continue
@@ -1292,6 +1311,7 @@ class KnowledgeBase:
         exclude_types: list[str] | None = None,
         *,
         allowed_sources: AllowedSources,
+        rerank_candidates: int | None = None,
     ) -> SearchOutcome[SearchResult]:
         """Hybrid chunk-level search: BM25 + dense, fused with RRF, then L2 rerank.
 
@@ -1302,7 +1322,10 @@ class KnowledgeBase:
 
         ``exclude_types`` removes chunks whose parent doc's ``type`` matches;
         ``allowed_sources`` limits both L1 legs (module docstring).
+        *rerank_candidates* reranks that many L1 chunks for this call instead
+        of :attr:`rerank_candidates` (never more; ``ValueError`` below 1).
         """
+        candidates = self._candidate_count(rerank_candidates)
         started = time.perf_counter()
         timings = SearchTimings()
         degraded: list[str] = []
@@ -1317,6 +1340,7 @@ class KnowledgeBase:
             errors,
             allowed_sources=allowed_sources,
             slot=slot,
+            candidates=candidates,
         )
         results = self._rerank_stage(query, l1_top, n_results, timings, degraded, errors, slot)
         timings.slot_wait_ms = round(slot.ms, 2)
@@ -1694,11 +1718,12 @@ class KnowledgeBase:
         *,
         allowed_sources: AllowedSources,
         abandoned: threading.Event | None = None,
+        rerank_candidates: int | None = None,
     ) -> SearchOutcome[dict[str, _Scalar]]:
         """Hybrid parent-doc search: BM25 + dense + RRF + rerank, deduplicated to parents.
 
         L1 fuses dense and BM25 candidates with RRF; L2 reranks all
-        :attr:`rerank_candidates` of them, so the cross-encoder sees every chunk
+        :attr:`rerank_candidates` of them (or *rerank_candidates*), so the cross-encoder sees every chunk
         rather than the first per parent. Chunks are then deduped to their
         parent docs (best-scoring chunk wins) and the top ``n_results``
         parents are returned. ``score`` is the rerank logit (higher = better).
@@ -1716,7 +1741,9 @@ class KnowledgeBase:
 
         *abandoned* is the caller's "I have gone" event (module docstring,
         *Abandoned searches*); None, the default, never stops the search.
+        *rerank_candidates* is as in :meth:`search_detailed`.
         """
+        candidates = self._candidate_count(rerank_candidates)
         started = time.perf_counter()
         timings = SearchTimings()
         degraded: list[str] = []
@@ -1732,6 +1759,7 @@ class KnowledgeBase:
                 errors,
                 allowed_sources=allowed_sources,
                 slot=slot,
+                candidates=candidates,
             )
             reranked = self._rerank_stage(
                 query, l1_top, len(l1_top), timings, degraded, errors, slot

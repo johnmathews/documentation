@@ -2608,6 +2608,55 @@ def test_rerank_candidates_caps_the_l1_list(tmp_path):
         kb.close()
 
 
+def test_per_call_rerank_candidates_limit_l1_n(tmp_path):
+    """W2 (#48): a per-call count reranks fewer chunks than the knowledge base's own."""
+    kb = KnowledgeBase(str(tmp_path / "data"), rerank_candidates=5)
+    try:
+        _seed_chunks(kb, 6)
+        query = "lighthouse keeper rota"
+        chunks = kb.search_detailed(query, n_results=10, allowed_sources=None, rerank_candidates=2)
+        assert chunks.timings.l1_n == 2
+        assert len(chunks.results) == 2
+        parents = kb.search_documents_detailed(
+            query, n_results=10, allowed_sources=None, rerank_candidates=2
+        )
+        assert parents.timings.l1_n == 2
+        assert len(parents.results) == 2
+    finally:
+        kb.close()
+
+
+def test_per_call_rerank_candidates_default_and_ceiling(tmp_path):
+    """None keeps the knowledge base's count, and a larger count is cut to it."""
+    kb = KnowledgeBase(str(tmp_path / "data"), rerank_candidates=5)
+    try:
+        _seed_chunks(kb, 6)
+        query = "lighthouse keeper rota"
+        assert kb.search_detailed(query, allowed_sources=None).timings.l1_n == 5
+        assert (
+            kb.search_detailed(query, allowed_sources=None, rerank_candidates=None).timings.l1_n
+            == 5
+        )
+        assert (
+            kb.search_detailed(query, allowed_sources=None, rerank_candidates=9).timings.l1_n == 5
+        )
+        assert (
+            kb.search_documents_detailed(
+                query, allowed_sources=None, rerank_candidates=9
+            ).timings.l1_n
+            == 5
+        )
+    finally:
+        kb.close()
+
+
+def test_per_call_rerank_candidates_must_be_positive(kb):
+    with pytest.raises(ValueError, match="rerank_candidates"):
+        kb.search_detailed("anything", allowed_sources=None, rerank_candidates=0)
+    with pytest.raises(ValueError, match="rerank_candidates"):
+        kb.search_documents_detailed("anything", allowed_sources=None, rerank_candidates=0)
+
+
 def test_rerank_candidates_default_is_40(kb):
     assert kb.rerank_candidates == 40
 

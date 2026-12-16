@@ -221,22 +221,30 @@ def run_search_docs(
     *,
     allowed_sources: AllowedSources,
     ingestion_running: bool | None = None,
+    rerank_candidates: int | None = None,
 ) -> str:
     """Hybrid search; one numbered result per block, blank-line separated.
 
     When a stage failed, a "Note: search degraded" line comes first.
 
+    *rerank_candidates* is how many L1 chunks this search reranks, raised to the
+    results asked for so it never reranks fewer chunks than it returns. The chat
+    passes ``DOCSERVER_CHAT_RERANK_CANDIDATES``; None (MCP) keeps the knowledge
+    base's own count.
+
     Logs the ``search`` event with stage timings and ``caps.caller``.
     """
+    n_results = _clamp(
+        num_results, caps.search_default, min(caps.search_max, kb.rerank_candidates)
+    )
     t0 = time.monotonic()
     outcome = kb.search_detailed(
         query=query,
-        n_results=_clamp(
-            num_results, caps.search_default, min(caps.search_max, kb.rerank_candidates)
-        ),
+        n_results=n_results,
         source_filter=source or None,
         exclude_types=_exclude_list(exclude_types),
         allowed_sources=allowed_sources,
+        rerank_candidates=None if rerank_candidates is None else max(rerank_candidates, n_results),
     )
     duration_ms = int((time.monotonic() - t0) * 1000)
     logger.info(

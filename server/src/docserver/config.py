@@ -97,6 +97,9 @@ type AccessMode = Literal["off", "log", "enforce"]
 # Search speed defaults (issue 23; the measurements are in ADR 0004). Setting
 # 50 / 512 / 384 restores the pipeline as it was before 2026-12-11.
 DEFAULT_RERANK_CANDIDATES = 40
+# The chat agent's own searches return 3 to 10 chunks and rerank fewer candidates
+# (issue 48; ADR 0004's note of 2026-12-16). 40 restores the old behaviour.
+DEFAULT_CHAT_RERANK_CANDIDATES = 30
 DEFAULT_RERANK_MAX_TOKENS = 256
 DEFAULT_QUERY_PAD_TOKENS = 128
 # The models' own limits: ms-marco-MiniLM-L6-v2 has 512 positions, and the
@@ -155,6 +158,9 @@ class Config:
     # server's two models (None keeps ONNX Runtime's default). init_app hands them to
     # the knowledge base and the reranker.
     rerank_candidates: int = DEFAULT_RERANK_CANDIDATES
+    # The chat agent's search_docs reranks this many instead (never fewer than it
+    # returns, never more than rerank_candidates); MCP and /api/search do not.
+    chat_rerank_candidates: int = DEFAULT_CHAT_RERANK_CANDIDATES
     rerank_max_tokens: int = DEFAULT_RERANK_MAX_TOKENS
     query_pad_tokens: int = DEFAULT_QUERY_PAD_TOKENS
     ort_threads: int | None = None
@@ -490,6 +496,7 @@ def load_config(path: str | None = None) -> Config:
       - DOCSERVER_PUBLIC_CHAT_PER_DAY (YAML ``public_chat_per_day``; default 200)
       - DOCSERVER_PUBLIC_CHAT_MODEL (YAML ``public_chat_model``; default ``claude-haiku-5-5``)
       - DOCSERVER_RERANK_CANDIDATES (YAML ``rerank_candidates``; default 40)
+      - DOCSERVER_CHAT_RERANK_CANDIDATES (YAML ``chat_rerank_candidates``; default 30)
       - DOCSERVER_RERANK_MAX_TOKENS (YAML ``rerank_max_tokens``; default 256, at most 512)
       - DOCSERVER_QUERY_PAD_TOKENS (YAML ``query_pad_tokens``; default 128, at most 384)
       - DOCSERVER_ORT_THREADS (YAML ``ort_threads``; unset = ONNX Runtime's default)
@@ -599,6 +606,12 @@ def load_config(path: str | None = None) -> Config:
     rerank_candidates = _positive_int(
         "DOCSERVER_RERANK_CANDIDATES", "rerank_candidates", raw, DEFAULT_RERANK_CANDIDATES
     )
+    chat_rerank_candidates = _positive_int(
+        "DOCSERVER_CHAT_RERANK_CANDIDATES",
+        "chat_rerank_candidates",
+        raw,
+        DEFAULT_CHAT_RERANK_CANDIDATES,
+    )
     rerank_max_tokens = _bounded_int(
         "DOCSERVER_RERANK_MAX_TOKENS",
         "rerank_max_tokens",
@@ -635,6 +648,7 @@ def load_config(path: str | None = None) -> Config:
         public_chat_per_day=public_chat_per_day,
         public_chat_model=public_chat_model,
         rerank_candidates=rerank_candidates,
+        chat_rerank_candidates=chat_rerank_candidates,
         rerank_max_tokens=rerank_max_tokens,
         query_pad_tokens=query_pad_tokens,
         ort_threads=ort_threads,

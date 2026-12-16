@@ -48,7 +48,8 @@ If you start a local webapp instance — for Playwright, UI change checks, scree
   - L1 retrieval: SQLite FTS5 BM25 (over chunk content + title, title-weighted 2x;
     the query becomes quoted tokens joined by OR, stop-words dropped)
     + ChromaDB cosine (all-mpnet-base-v2, 768 dims), fused with Reciprocal Rank
-    Fusion (k=60). Top 40 chunks (`DOCSERVER_RERANK_CANDIDATES`) pass to L2; the
+    Fusion (k=60). Top 40 chunks (`DOCSERVER_RERANK_CANDIDATES`) pass to L2, 30
+    for the chat agent's own searches (`DOCSERVER_CHAT_RERANK_CANDIDATES`); the
     query pads to 128 tokens, pairs are cut to 256 and batched by length (ADR 0004
     note of 2026-12-11). A failed stage is reported in
     `SearchOutcome.degraded`, not raised.

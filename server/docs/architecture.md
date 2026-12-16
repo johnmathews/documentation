@@ -282,6 +282,7 @@ Settings (env vars, in `config.py`; `50`, `512` and `384` restore the pipeline a
 | Env var | Default | Effect |
 |---|---|---|
 | `DOCSERVER_RERANK_CANDIDATES` | 40 | Fused L1 chunks the cross-encoder reranks. Also caps `search_docs` `num_results` and `/api/search` `limit`: no search returns more |
+| `DOCSERVER_CHAT_RERANK_CANDIDATES` | 30 | Fused L1 chunks the chat agent's `search_docs` reranks, passed per call to `search_detailed`. Never fewer than the results asked for, never more than `DOCSERVER_RERANK_CANDIDATES`. MCP and `/api/search` pass nothing and rerank `DOCSERVER_RERANK_CANDIDATES` |
 | `DOCSERVER_RERANK_MAX_TOKENS` | 256 | Tokens of each (query, chunk) pair the cross-encoder reads. Pairs are batched shortest first, each batch padded to its own longest pair, and the scores put back in candidate order |
 | `DOCSERVER_QUERY_PAD_TOKENS` | 128 | Length the query pads to before it is embedded. Chunks still pad to 384 at ingestion. With the int8 model 128 and 384 give the same vector; below 128 it moves |
 | `DOCSERVER_ORT_THREADS` | unset | ONNX Runtime intra-op threads for the server's two sessions; unset keeps ONNX Runtime's default |

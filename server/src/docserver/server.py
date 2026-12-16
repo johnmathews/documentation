@@ -542,6 +542,15 @@ def _merge_exclude_types(
     return merged or None
 
 
+def _chat_rerank_candidates() -> int:
+    """``DOCSERVER_CHAT_RERANK_CANDIDATES``: the chunks a chat search reranks.
+
+    Falls back to the default before :func:`init_app` has run, as in tests that
+    call :func:`_execute_chat_tool` directly.
+    """
+    return (_config or Config(sources=[])).chat_rerank_candidates
+
+
 def _execute_chat_tool(
     kb: KnowledgeBase,
     tool_name: str,
@@ -587,6 +596,7 @@ def _execute_chat_tool(
                     ),
                     allowed_sources=allowed,
                     ingestion_running=_ingestion_running(),
+                    rerank_candidates=_chat_rerank_candidates(),
                 )
         if tool_name == "query_docs":
             return tools.run_query_docs(

@@ -359,6 +359,13 @@ CHAT_TOOLS: list[dict[str, Any]] = [
 ]
 
 CHAT_MAX_TOOL_ITERATIONS = 10
+# Added after the tool results on the call that follows the last allowed tool round.
+# With tool use off and a last turn of tool results only, the model may end its turn
+# with no text (production, 2026-12-16), so the turn also asks for the answer.
+CHAT_FINAL_ANSWER_PROMPT = (
+    "No more tool calls are available. Answer the question now from the results "
+    "above. If they do not hold the answer, say what they do show and what is missing."
+)
 # The history a chat request may carry: its last messages, whatever the scope.
 CHAT_HISTORY_MESSAGES = 10
 
@@ -927,6 +934,16 @@ class _ChatRequest:
         if self.extra_headers:
             kwargs["extra_headers"] = self.extra_headers
         return kwargs
+
+    def ask_for_answer(self) -> None:
+        """Ask for the answer in the last user turn, after its tool results.
+
+        Called once, before the final call: ``tool_choice`` ``none`` stops tool use,
+        but alone it does not make the model write (``CHAT_FINAL_ANSWER_PROMPT``).
+        """
+        content = self.messages[-1]["content"]
+        if isinstance(content, list):
+            content.append({"type": "text", "text": CHAT_FINAL_ANSWER_PROMPT})  # type: ignore[arg-type]
 
     def log_round_cap(self, iterations: int, *, stream: bool) -> None:
         """Log that the next model call is the final one, made with tool use off."""
@@ -1830,6 +1847,7 @@ def create_mcp(config: Config) -> MCPServer:
                 at_cap = iterations >= req.max_tool_iterations
                 if at_cap:
                     req.log_round_cap(iterations, stream=False)
+                    req.ask_for_answer()
                 response = await asyncio.to_thread(
                     req.client.messages.create, **req.model_call_kwargs(final=at_cap)
                 )
@@ -1858,6 +1876,7 @@ def create_mcp(config: Config) -> MCPServer:
                     "iterations": iterations,
                     "tool_call_count": tool_call_count,
                     "reply_len": len(reply),
+                    "stop_reason": response.stop_reason,
                     "duration_ms": duration_ms,
                 },
             )
@@ -2009,6 +2028,7 @@ def create_mcp(config: Config) -> MCPServer:
                     at_cap = iterations >= req.max_tool_iterations
                     if at_cap:
                         req.log_round_cap(iterations, stream=True)
+                        req.ask_for_answer()
                     response = await asyncio.to_thread(
                         req.client.messages.create, **req.model_call_kwargs(final=at_cap)
                     )
@@ -2037,6 +2057,7 @@ def create_mcp(config: Config) -> MCPServer:
                         "iterations": iterations,
                         "tool_call_count": call_index,
                         "reply_len": len(reply),
+                        "stop_reason": response.stop_reason,
                         "duration_ms": duration_ms,
                     },
                 )

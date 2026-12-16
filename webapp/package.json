@@ -22,7 +22,7 @@
 		"@playwright/test": "^1.65.2",
 		"@sveltejs/kit": "^3.5.2",
 		"@sveltejs/vite-plugin-svelte": "^7.3.3",
-		"@testing-library/jest-dom": "^6.9.1",
+		"@testing-library/jest-dom": "^8.0.0",
 		"@testing-library/svelte": "^5.4.2",
 		"@types/node": "^22.20.8",
 		"@vitest/coverage-v8": "^5.1.2",

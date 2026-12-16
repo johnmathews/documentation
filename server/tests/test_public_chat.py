@@ -387,6 +387,47 @@ def test_chat_answers_in_text_at_the_round_cap(
     assert model.calls[-1]["tools"]
 
 
+class MuteAtCapModel(FakeModel):
+    """Like production on 2026-12-16: with ``tool_choice`` ``none`` and a last user
+    turn of tool results only, the model ends its turn with no text. It answers only
+    when that turn also asks it, in text, to answer now."""
+
+    def create(self, **kwargs: Any) -> _FakeResponse:
+        with self._lock:
+            self.calls.append(kwargs)
+            n = len(self.calls)
+        if kwargs.get("tool_choice") != {"type": "none"}:
+            return _FakeResponse("tool_use", [_tool(n)])
+        last = kwargs["messages"][-1]["content"]
+        asked = isinstance(last, list) and any(
+            isinstance(b, dict) and b.get("type") == "text" for b in last
+        )
+        return _FakeResponse("end_turn", [_text()] if asked else [])
+
+
+@pytest.mark.parametrize("path", CHAT_PATHS)
+def test_chat_final_call_asks_the_model_to_answer_after_the_tool_results(
+    app: App, path: str
+) -> None:
+    """At the cap the last user turn holds the tool results, then one text block that
+    asks for the answer: without it the model may end its turn with no text."""
+    model = MuteAtCapModel(loop=True)
+    with model.patch():
+        reply = _reply(_chat(app.client, path, visitor("203.0.113.1")))
+    assert reply["reply"] == "The answer."
+    last = model.calls[-1]["messages"][-1]["content"]
+    assert [b["type"] for b in last[:-1]] and all(b["type"] == "tool_result" for b in last[:-1])
+    assert last[-1] == {"type": "text", "text": server_module.CHAT_FINAL_ANSWER_PROMPT}
+    asks = [
+        b
+        for m in model.calls[-1]["messages"]
+        if m["role"] == "user" and isinstance(m["content"], list)
+        for b in m["content"]
+        if isinstance(b, dict) and b.get("type") == "text"
+    ]
+    assert len(asks) == 1  # only the final call's turn asks
+
+
 @pytest.mark.parametrize("path", CHAT_PATHS)
 def test_chat_round_cap_is_logged_only_when_it_applies(
     app: App, path: str, caplog: pytest.LogCaptureFixture

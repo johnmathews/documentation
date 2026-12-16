@@ -219,11 +219,11 @@ Key log events (filter with `grep '"event":'`):
 | `ingestion_cycle_metrics` | -- | The worker's per-cycle duration, RSS and flush timings, copied into `/health` → `last_ingestion` |
 | `supervisor_timeout` | -- | The watchdog killed a worker at the total limit. With `cycle_completed: true` the cycle had already finished and counts as a success |
 | `chat_request` | `conversation_id`, `model`, `history_len` | Chat endpoint called (includes user message preview) |
-| `chat_complete` | `conversation_id`, `iterations`, `tool_call_count`, `reply_len`, `duration_ms` | Chat request finished |
+| `chat_complete` | `conversation_id`, `iterations`, `tool_call_count`, `reply_len`, `stop_reason`, `duration_ms` | Chat request finished |
 | `chat_stream_request` | `conversation_id`, `model`, `history_len` | SSE streaming chat started |
-| `chat_stream_complete` | `conversation_id`, `iterations`, `tool_call_count`, `reply_len`, `duration_ms` | SSE streaming chat finished |
+| `chat_stream_complete` | `conversation_id`, `iterations`, `tool_call_count`, `reply_len`, `stop_reason`, `duration_ms` | SSE streaming chat finished |
 | `chat_tool_call` | `tool`, `duration_ms`, `result_len` | Individual tool execution during chat (includes timing) |
-| `chat_round_cap` | `iterations`, `max_tool_iterations`, `stream` | The model's last allowed tool round ran, so the next call was made with `tool_choice` `none` to force a text answer |
+| `chat_round_cap` | `iterations`, `max_tool_iterations`, `stream` | The model's last allowed tool round ran, so the next call was made with `tool_choice` `none` and a text block asking for the answer |
 | `chat_token_usage` | `iteration` | Token counts per Anthropic API call (input, output, cache) |
 | `chat_rate_limit` | -- | Anthropic rate limit hit during chat |
 | `chat_rejected_misconfigured` | -- | A chat request got 503 because the startup probe turned chat off |

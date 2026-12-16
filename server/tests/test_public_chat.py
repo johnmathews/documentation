@@ -161,7 +161,8 @@ def _tool(index: int) -> MagicMock:
 
 class FakeModel:
     """Records every ``messages.create`` call. With ``loop=True`` it asks for a tool
-    every time, so only the server's iteration cap ends the chat."""
+    every time, so only the server's iteration cap ends the chat, unless the call
+    sets ``tool_choice`` to ``none``: then it answers in text, as the API does."""
 
     def __init__(self, *, loop: bool = False) -> None:
         self.loop = loop
@@ -172,7 +173,7 @@ class FakeModel:
         with self._lock:
             self.calls.append(kwargs)
             n = len(self.calls)
-        if self.loop:
+        if self.loop and kwargs.get("tool_choice") != {"type": "none"}:
             return _FakeResponse("tool_use", [_tool(n)])
         return _FakeResponse("end_turn", [_text()])
 
@@ -366,6 +367,40 @@ def test_public_chat_stops_after_three_tool_rounds(app: App, path: str) -> None:
     with private.patch():
         _chat(app.client, path, OWNER)
     assert len(private.calls) == 1 + server_module.CHAT_MAX_TOOL_ITERATIONS
+
+
+@pytest.mark.parametrize("path", CHAT_PATHS)
+@pytest.mark.parametrize(("headers", "rounds"), [(visitor("203.0.113.1"), 3), (OWNER, None)])
+def test_chat_answers_in_text_at_the_round_cap(
+    app: App, path: str, headers: dict[str, str], rounds: int | None
+) -> None:
+    """A model that keeps asking for tools still gets one text answer: only the
+    call after the last allowed round carries ``tool_choice`` ``none``."""
+    rounds = rounds or server_module.CHAT_MAX_TOOL_ITERATIONS
+    model = FakeModel(loop=True)
+    with model.patch():
+        reply = _reply(_chat(app.client, path, headers))
+    assert reply["reply"] == "The answer."
+    assert len(model.calls) == rounds + 1
+    assert [c.get("tool_choice") for c in model.calls[:-1]] == [None] * rounds
+    assert model.calls[-1]["tool_choice"] == {"type": "none"}
+    assert model.calls[-1]["tools"]
+
+
+@pytest.mark.parametrize("path", CHAT_PATHS)
+def test_chat_round_cap_is_logged_only_when_it_applies(
+    app: App, path: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="docserver.server")
+    with FakeModel().patch():
+        _reply(_chat(app.client, path, visitor("203.0.113.1")))
+    assert not [r for r in caplog.records if getattr(r, "event", "") == "chat_round_cap"]
+
+    with FakeModel(loop=True).patch():
+        _reply(_chat(app.client, path, visitor("203.0.113.1")))
+    capped = [r for r in caplog.records if getattr(r, "event", "") == "chat_round_cap"]
+    assert len(capped) == 1
+    assert capped[0].iterations == 3  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("path", CHAT_PATHS)

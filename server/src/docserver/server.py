@@ -867,11 +867,14 @@ class _ChatRequest:
     # Sent with every model call; public chat names its user for llm-gateway.
     extra_headers: dict[str, str] | None = None
 
-    def model_call_kwargs(self) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny]
+    def model_call_kwargs(self, final: bool = False) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny]
         """The arguments of each ``messages.create`` call for this request.
 
         ``extra_headers`` is passed only when set, so a private call is exactly
-        what it was before public chat existed.
+        what it was before public chat existed. With *final* the call also sets
+        ``tool_choice`` to ``none``, so the model must answer in text: the call
+        after the last allowed tool round. ``tools`` stays, because the history
+        holds ``tool_use`` blocks.
         """
         kwargs: dict[str, Any] = {  # pyright: ignore[reportExplicitAny]
             "model": self.model,
@@ -880,9 +883,24 @@ class _ChatRequest:
             "messages": self.messages,
             "tools": self.tools,
         }
+        if final:
+            kwargs["tool_choice"] = {"type": "none"}
         if self.extra_headers:
             kwargs["extra_headers"] = self.extra_headers
         return kwargs
+
+    def log_round_cap(self, iterations: int, *, stream: bool) -> None:
+        """Log that the next model call is the final one, made with tool use off."""
+        logger.info(
+            "Chat round cap: %d tool rounds done, final call without tools.",
+            iterations,
+            extra={
+                "event": "chat_round_cap",
+                "iterations": iterations,
+                "max_tool_iterations": self.max_tool_iterations,
+                "stream": stream,
+            },
+        )
 
 
 def _public_chat_refusal(access_ip: str) -> JSONResponse | None:
@@ -1740,8 +1758,11 @@ def create_mcp(config: Config) -> MCPServer:
                 req.messages.append({"role": "user", "content": tool_results})  # type: ignore[arg-type]
                 _compact_old_tool_results(req.messages)
 
+                at_cap = iterations >= req.max_tool_iterations
+                if at_cap:
+                    req.log_round_cap(iterations, stream=False)
                 response = await asyncio.to_thread(
-                    req.client.messages.create, **req.model_call_kwargs()
+                    req.client.messages.create, **req.model_call_kwargs(final=at_cap)
                 )
                 _log_token_usage(response, iteration=iterations)
 
@@ -1916,8 +1937,11 @@ def create_mcp(config: Config) -> MCPServer:
                         event="status",
                     )
 
+                    at_cap = iterations >= req.max_tool_iterations
+                    if at_cap:
+                        req.log_round_cap(iterations, stream=True)
                     response = await asyncio.to_thread(
-                        req.client.messages.create, **req.model_call_kwargs()
+                        req.client.messages.create, **req.model_call_kwargs(final=at_cap)
                     )
                     _log_token_usage(response, iteration=iterations)
 

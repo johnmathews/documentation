@@ -33,7 +33,7 @@ import numpy as np
 import numpy.typing as npt
 
 from docserver.config import DEFAULT_RERANK_MAX_TOKENS
-from docserver.embedding import INFERENCE_SLOT
+from docserver.embedding import INFERENCE_SLOT, SearchAbandoned, SlotWait, inference_slot
 
 if TYPE_CHECKING:
     from docserver.knowledge_base import SearchResult
@@ -303,11 +303,12 @@ class OnnxCrossEncoder:
         query: str,
         candidates: list[SearchResult],
         top_k: int,
+        slot: SlotWait | None = None,
     ) -> list[SearchResult]:
         if not candidates:
             return []
         passages = [c["content"] for c in candidates]
-        with INFERENCE_SLOT:
+        with inference_slot(slot, stage="rerank_slot"):
             self._load()
             scores = self._score_pairs(query, passages)
 
@@ -371,6 +372,8 @@ def rerank_detailed(
     query: str,
     candidates: list[SearchResult],
     top_k: int = 10,
+    *,
+    slot: SlotWait | None = None,
 ) -> tuple[list[SearchResult], str | None]:
     """Rerank L1 candidates; return ``(top_k results, error)``.
 
@@ -379,9 +382,15 @@ def rerank_detailed(
     error, ONNX inference error, tokenizer error), logs at ERROR and returns
     ``(candidates[:top_k], "<ExceptionType>: <message>")`` so the caller
     still gets a usable list and can report the stage as degraded.
+
+    *slot* collects the wait for ``INFERENCE_SLOT``; a search whose caller has
+    gone raises :class:`~docserver.embedding.SearchAbandoned` (stage
+    ``rerank_slot``), which is a stop, not a failure, and is not caught here.
     """
     try:
-        return get_reranker()._rerank(query, candidates, top_k), None
+        return get_reranker()._rerank(query, candidates, top_k, slot=slot), None
+    except SearchAbandoned:
+        raise
     except Exception as exc:
         logger.exception(
             "Reranker failed; returning L1 results unchanged.",

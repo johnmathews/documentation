@@ -418,6 +418,7 @@ class TestExecuteChatTool:
             source_filter: str | None = None,
             exclude_types: list[str] | None = None,
             allowed_sources: frozenset[str] | None = None,
+            rerank_candidates: int | None = None,
         ) -> SearchOutcome:
             return SearchOutcome(results=self._results(query), timings=SearchTimings())
 

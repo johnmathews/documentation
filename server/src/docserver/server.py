@@ -58,6 +58,7 @@ from docserver.knowledge_base import (
     KnowledgeBase,
     SearchHealth,
     SearchOutcome,
+    SearchTimings,
     SourceStatus,
     SourceSummary,
 )
@@ -541,6 +542,15 @@ def _merge_exclude_types(
     return merged or None
 
 
+def _chat_rerank_candidates() -> int:
+    """``DOCSERVER_CHAT_RERANK_CANDIDATES``: the chunks a chat search reranks.
+
+    Falls back to the default before :func:`init_app` has run, as in tests that
+    call :func:`_execute_chat_tool` directly.
+    """
+    return (_config or Config(sources=[])).chat_rerank_candidates
+
+
 def _execute_chat_tool(
     kb: KnowledgeBase,
     tool_name: str,
@@ -586,6 +596,7 @@ def _execute_chat_tool(
                     ),
                     allowed_sources=allowed,
                     ingestion_running=_ingestion_running(),
+                    rerank_candidates=_chat_rerank_candidates(),
                 )
         if tool_name == "query_docs":
             return tools.run_query_docs(
@@ -656,6 +667,34 @@ _public_chat_limiter: PublicChatLimiter | None = None
 # Public searches (REST, MCP, chat tool) queue here, one running and two waiting,
 # before they reach INFERENCE_SLOT. Private searches skip it.
 _public_search_gate = SearchGate(in_flight=1, waiting=2)
+
+
+# How often /api/search asks whether its client is still connected.
+_DISCONNECT_POLL_S = 0.1
+# The status /api/search answers when its client has gone (nginx's "client closed
+# request"). Nobody reads it; uvicorn's access log shows it.
+_CLIENT_GONE_STATUS = 499
+
+
+async def _flag_when_disconnected(request: Request, gone: threading.Event) -> None:
+    """Set *gone* once *request*'s client has disconnected, asking every 100 ms.
+
+    Runs as a task beside a search thread, which checks *gone* between stages. Under
+    uvicorn ``is_disconnected()`` sees the ``http.disconnect`` that a closed connection
+    queues; its first call takes the GET's empty request body. If asking fails, the
+    watch stops and the search runs to the end.
+    """
+    try:
+        while not await request.is_disconnected():
+            await asyncio.sleep(_DISCONNECT_POLL_S)
+    except Exception:
+        logger.warning(
+            "Could not watch for a disconnected client; the search runs to the end.",
+            exc_info=True,
+            extra={"event": "disconnect_watch_failed"},
+        )
+        return
+    gone.set()
 
 
 @contextlib.contextmanager
@@ -867,11 +906,14 @@ class _ChatRequest:
     # Sent with every model call; public chat names its user for llm-gateway.
     extra_headers: dict[str, str] | None = None
 
-    def model_call_kwargs(self) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny]
+    def model_call_kwargs(self, final: bool = False) -> dict[str, Any]:  # pyright: ignore[reportExplicitAny]
         """The arguments of each ``messages.create`` call for this request.
 
         ``extra_headers`` is passed only when set, so a private call is exactly
-        what it was before public chat existed.
+        what it was before public chat existed. With *final* the call also sets
+        ``tool_choice`` to ``none``, so the model must answer in text: the call
+        after the last allowed tool round. ``tools`` stays, because the history
+        holds ``tool_use`` blocks.
         """
         kwargs: dict[str, Any] = {  # pyright: ignore[reportExplicitAny]
             "model": self.model,
@@ -880,9 +922,24 @@ class _ChatRequest:
             "messages": self.messages,
             "tools": self.tools,
         }
+        if final:
+            kwargs["tool_choice"] = {"type": "none"}
         if self.extra_headers:
             kwargs["extra_headers"] = self.extra_headers
         return kwargs
+
+    def log_round_cap(self, iterations: int, *, stream: bool) -> None:
+        """Log that the next model call is the final one, made with tool use off."""
+        logger.info(
+            "Chat round cap: %d tool rounds done, final call without tools.",
+            iterations,
+            extra={
+                "event": "chat_round_cap",
+                "iterations": iterations,
+                "max_tool_iterations": self.max_tool_iterations,
+                "stream": stream,
+            },
+        )
 
 
 def _public_chat_refusal(access_ip: str) -> JSONResponse | None:
@@ -1591,6 +1648,12 @@ def create_mcp(config: Config) -> MCPServer:
         legs; a ``source`` outside the scope gives no rows, like an unknown one.
         A public search queues at the public search gate; when that is full it
         gets 429 at once.
+
+        A watcher task polls whether the client is still connected while the search
+        runs. A search whose client has gone stops at its next check (after the
+        gate admits it, before the query embedding, on getting ``INFERENCE_SLOT``,
+        before the rerank), runs no more model work, logs ``search_abandoned`` and
+        answers 499.
         """
         try:
             kb = _get_kb()
@@ -1610,17 +1673,23 @@ def create_mcp(config: Config) -> MCPServer:
                 params.getlist("exclude_types"), params.getlist("exclude_type")
             )
 
+            gone = threading.Event()
+
             def _search() -> SearchOutcome[dict[str, Scalar]]:
                 with _search_slot(scope):
+                    if gone.is_set():
+                        return SearchOutcome([], SearchTimings(), abandoned="gate")
                     return kb.search_documents_detailed(
                         query,
                         n_results=limit,
                         source_filter=source,
                         exclude_types=exclude_types,
                         allowed_sources=allowed,
+                        abandoned=gone,
                     )
 
             t0 = time.monotonic()
+            watcher = asyncio.create_task(_flag_when_disconnected(request, gone))
             try:
                 outcome = await asyncio.to_thread(_search)
             except SearchBusy as exc:
@@ -1629,7 +1698,25 @@ def create_mcp(config: Config) -> MCPServer:
                     extra={"event": "public_search_busy", "where": "api_search"},
                 )
                 return _json({"error": str(exc)}, 429, headers={"Retry-After": "5"})
+            finally:
+                watcher.cancel()
+                _ = await asyncio.wait({watcher})
             duration_ms = int((time.monotonic() - t0) * 1000)
+            if outcome.abandoned is not None:
+                logger.info(
+                    "api_search abandoned query=%r stage=%s duration_ms=%d",
+                    query,
+                    outcome.abandoned,
+                    duration_ms,
+                    extra={
+                        "event": "search_abandoned",
+                        "stage": outcome.abandoned,
+                        "where": "api_search",
+                        "duration_ms": duration_ms,
+                        "slot_wait_ms": outcome.timings.slot_wait_ms,
+                    },
+                )
+                return _json([], _CLIENT_GONE_STATUS)
             logger.info(
                 "api_search query=%r results=%d duration_ms=%d",
                 query,
@@ -1740,8 +1827,11 @@ def create_mcp(config: Config) -> MCPServer:
                 req.messages.append({"role": "user", "content": tool_results})  # type: ignore[arg-type]
                 _compact_old_tool_results(req.messages)
 
+                at_cap = iterations >= req.max_tool_iterations
+                if at_cap:
+                    req.log_round_cap(iterations, stream=False)
                 response = await asyncio.to_thread(
-                    req.client.messages.create, **req.model_call_kwargs()
+                    req.client.messages.create, **req.model_call_kwargs(final=at_cap)
                 )
                 _log_token_usage(response, iteration=iterations)
 
@@ -1916,8 +2006,11 @@ def create_mcp(config: Config) -> MCPServer:
                         event="status",
                     )
 
+                    at_cap = iterations >= req.max_tool_iterations
+                    if at_cap:
+                        req.log_round_cap(iterations, stream=True)
                     response = await asyncio.to_thread(
-                        req.client.messages.create, **req.model_call_kwargs()
+                        req.client.messages.create, **req.model_call_kwargs(final=at_cap)
                     )
                     _log_token_usage(response, iteration=iterations)
 

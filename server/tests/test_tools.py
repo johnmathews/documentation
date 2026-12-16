@@ -216,6 +216,27 @@ class TestSearchFormat:
         assert wide.calls[0]["n_results"] == MCP_CAPS.search_max == 50
         assert [c["n_results"] for c in narrow.calls] == [5, 5]
 
+    def test_rerank_candidates_passed_per_call(self) -> None:
+        """W2 (#48): the caller's count reaches the knowledge base; MCP passes none."""
+        fake = _FakeSearchKB([])
+        run_search_docs(fake, CHAT_CAPS, "q", rerank_candidates=30, allowed_sources=None)  # type: ignore[arg-type]
+        run_search_docs(fake, MCP_CAPS, "q", allowed_sources=None)  # type: ignore[arg-type]
+        assert fake.calls[0]["rerank_candidates"] == 30
+        assert fake.calls[1]["rerank_candidates"] is None
+
+    def test_rerank_candidates_never_below_the_results_asked_for(self) -> None:
+        fake = _FakeSearchKB([])
+        run_search_docs(
+            fake,  # type: ignore[arg-type]
+            CHAT_CAPS,
+            "q",
+            num_results=10,
+            rerank_candidates=4,
+            allowed_sources=None,
+        )
+        assert fake.calls[0]["n_results"] == 10
+        assert fake.calls[0]["rerank_candidates"] == 10
+
     def test_empty(self) -> None:
         out = run_search_docs(_FakeSearchKB([]), MCP_CAPS, "q", allowed_sources=None)  # type: ignore[arg-type]
         assert out == "No matching documents found."

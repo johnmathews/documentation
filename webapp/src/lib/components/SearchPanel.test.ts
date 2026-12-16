@@ -38,6 +38,7 @@ describe("SearchPanel exclude-help", () => {
 describe("SearchPanel stale responses", () => {
 	type Pending = {
 		query: string;
+		signal: AbortSignal | undefined;
 		resolve: (results: unknown[], headers?: Record<string, string>) => void;
 	};
 
@@ -58,12 +59,13 @@ describe("SearchPanel stale responses", () => {
 	// Routes /api/search to deferred promises the test resolves by hand.
 	function mockSearchFetch(): Pending[] {
 		const pending: Pending[] = [];
-		global.fetch = vi.fn((url: string) => {
+		global.fetch = vi.fn((url: string, init?: RequestInit) => {
 			if (String(url).startsWith("/api/search")) {
 				const query = new URL(String(url), "http://x").searchParams.get("q") ?? "";
 				return new Promise((resolve) => {
 					pending.push({
 						query,
+						signal: init?.signal ?? undefined,
 						resolve: (results, headers = {}) =>
 							resolve({
 								ok: true,
@@ -155,6 +157,32 @@ describe("SearchPanel stale responses", () => {
 		expect(queryByText("late-hit.md")).toBeNull();
 		expect(queryByText("Searching...")).toBeNull();
 		expect(queryByText("No results found")).toBeNull();
+	});
+
+	it("aborts the search in flight when a newer query supersedes it", async () => {
+		const pending = mockSearchFetch();
+		const { getByLabelText } = render(SearchPanel);
+		const input = getByLabelText("Search documentation");
+
+		await typeQuery(input, "first");
+		expect(pending[0].signal?.aborted).toBe(false);
+		// A keystroke supersedes it at once, before the debounce sends "second".
+		await fireEvent.input(input, { target: { value: "second" } });
+		expect(pending[0].signal?.aborted).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(300);
+		expect(pending.map((p) => p.query)).toEqual(["first", "second"]);
+		expect(pending[1].signal?.aborted).toBe(false);
+	});
+
+	it("aborts the search in flight when the box is cleared", async () => {
+		const pending = mockSearchFetch();
+		const { getByLabelText } = render(SearchPanel);
+		const input = getByLabelText("Search documentation");
+
+		await typeQuery(input, "first");
+		await fireEvent.input(input, { target: { value: "" } });
+		expect(pending[0].signal?.aborted).toBe(true);
 	});
 
 	const DEGRADED = { "X-Search-Degraded": "dense" };

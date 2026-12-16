@@ -269,6 +269,45 @@ describe("proxyGet", () => {
 		const res = await proxyGet(EV, "/api/search?q=x");
 		expect(res.headers.has("X-Search-Degraded")).toBe(false);
 	});
+
+	it("aborts the upstream fetch when the browser aborts, and logs it as abandoned", async () => {
+		const browser = new AbortController();
+		const event: IncomingRequest = {
+			request: new Request("http://webapp.test/api/search?q=x", { signal: browser.signal }),
+			getClientAddress: () => "192.0.2.10",
+		};
+		let upstreamSignal: AbortSignal | undefined;
+		mockFetch(
+			(_url, init) =>
+				new Promise((resolve, reject) => {
+					upstreamSignal = init?.signal ?? undefined;
+					upstreamSignal?.addEventListener("abort", () =>
+						reject(new DOMException("This operation was aborted", "AbortError")),
+					);
+					setTimeout(() => resolve(upstream("[]")), 50);
+				}),
+		);
+
+		const pending = proxyGet(event, "/api/search?q=x");
+		browser.abort();
+		const res = await pending;
+
+		expect(upstreamSignal?.aborted).toBe(true);
+		expect(res.status).toBe(499);
+		expect(logger.error).not.toHaveBeenCalled();
+		expect(logger.info).toHaveBeenCalledWith(
+			"Upstream call abandoned: the browser went away",
+			expect.objectContaining({ event: "upstream_abandoned", method: "GET", upstream_path: "/api/search?q=x" }),
+		);
+	});
+
+	it("leaves the upstream fetch alone while the browser stays", async () => {
+		const fetchMock = mockFetch(async () => upstream("[]"));
+		const res = await proxyGet(EV, "/api/search?q=x");
+		const init = fetchMock.mock.calls[0][1] as RequestInit;
+		expect(init.signal?.aborted).toBe(false);
+		expect(res.status).toBe(200);
+	});
 });
 
 describe("proxyGetRaw", () => {

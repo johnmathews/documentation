@@ -491,6 +491,7 @@ def test_ingest_timeouts_empty_env_means_unset(monkeypatch):
 
 _SEARCH_VARS = (
     "DOCSERVER_RERANK_CANDIDATES",
+    "DOCSERVER_CHAT_RERANK_CANDIDATES",
     "DOCSERVER_RERANK_MAX_TOKENS",
     "DOCSERVER_QUERY_PAD_TOKENS",
     "DOCSERVER_ORT_THREADS",
@@ -553,6 +554,19 @@ def test_search_settings_env_and_yaml(no_search_env, monkeypatch, tmp_path):
     ) == (50, 512, 384, 4)
 
 
+def test_chat_rerank_candidates_default_yaml_and_env(no_search_env, monkeypatch, tmp_path):
+    """W2 (#48): the chat's own rerank count, 30 unless set."""
+    assert load_config("/nonexistent/path.yaml").chat_rerank_candidates == 30
+    assert Config(sources=[]).chat_rerank_candidates == 30
+    path = tmp_path / "sources.yaml"
+    path.write_text(yaml.safe_dump({"chat_rerank_candidates": 25}))
+    assert load_config(str(path)).chat_rerank_candidates == 25
+    monkeypatch.setenv("DOCSERVER_CHAT_RERANK_CANDIDATES", "40")
+    assert load_config(str(path)).chat_rerank_candidates == 40
+    monkeypatch.setenv("DOCSERVER_CHAT_RERANK_CANDIDATES", "")
+    assert load_config(str(path)).chat_rerank_candidates == 25
+
+
 def test_empty_ort_threads_means_unset(no_search_env, monkeypatch):
     monkeypatch.setenv("DOCSERVER_ORT_THREADS", "")
     assert load_config("/nonexistent/path.yaml").ort_threads is None
@@ -563,6 +577,8 @@ def test_empty_ort_threads_means_unset(no_search_env, monkeypatch):
     [
         ("DOCSERVER_RERANK_CANDIDATES", "0", "1 or more"),
         ("DOCSERVER_RERANK_CANDIDATES", "forty", "whole number"),
+        ("DOCSERVER_CHAT_RERANK_CANDIDATES", "0", "1 or more"),
+        ("DOCSERVER_CHAT_RERANK_CANDIDATES", "thirty", "whole number"),
         ("DOCSERVER_RERANK_MAX_TOKENS", "-1", "1 or more"),
         ("DOCSERVER_RERANK_MAX_TOKENS", "513", "at most 512"),
         ("DOCSERVER_QUERY_PAD_TOKENS", "385", "at most 384"),

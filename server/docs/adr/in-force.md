@@ -45,6 +45,9 @@
 - Rerank is the cost of search, not 80–150 ms as 0004 first said: 6.1 s of a 6.9 s production p50 before 2026-12-11.
   Pairs are cut to 256 tokens and batched by length, and the query pads to 128 tokens; every setting restores the old
   value by env var. (0004, note of 2026-12-11)
+- The chat's own searches rerank 30 candidates (`DOCSERVER_CHAT_RERANK_CANDIDATES`), never fewer than the results
+  they ask for and never more than `DOCSERVER_RERANK_CANDIDATES`. MCP and `/api/search` keep 40. (0004, note of
+  2026-12-16)
 - `score` is the rerank logit: higher is better. A failed rerank returns the L1 order instead of an error. (0004)
 
 - **In force:** 0004

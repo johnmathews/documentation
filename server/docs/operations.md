@@ -201,8 +201,10 @@ Key log events (filter with `grep '"event":'`):
 | `orphan_cleanup` | `source`, `deleted` | Orphaned source removed from KB (source removed from config) |
 | `orphan_cleanup_dir` | `path` | Orphaned clone directory removed |
 | `ingestion_done` | `stats` | Full cycle completion |
-| `search` | `duration_ms`, `embed_ms`, `dense_ms`, `bm25_ms`, `fuse_ms`, `rerank_ms`, `total_ms`, `dense_n`, `bm25_n`, `l1_n`, `embed_cold`, `rerank_cold`, `degraded`, `ingestion_running`, `rss_mb`, `swap_mb`, `caller` | One search from the `search_docs` MCP tool (`caller="mcp"`) or the chat agent's tool (`caller="chat"`). Count MCP searches with `caller="mcp"`. `*_ms` time each stage, `*_n` count each leg's candidates, `*_cold` mark a model loaded by this search, and `degraded` lists stages that failed. `rss_mb` and `swap_mb` come from `/proc/self/status` and are null off Linux |
+| `search` | `duration_ms`, `embed_ms`, `dense_ms`, `bm25_ms`, `fuse_ms`, `rerank_ms`, `slot_wait_ms`, `total_ms`, `dense_n`, `bm25_n`, `l1_n`, `embed_cold`, `rerank_cold`, `degraded`, `ingestion_running`, `rss_mb`, `swap_mb`, `caller` | One search from the `search_docs` MCP tool (`caller="mcp"`) or the chat agent's tool (`caller="chat"`). Count MCP searches with `caller="mcp"`. `*_ms` time each stage, `*_n` count each leg's candidates, `*_cold` mark a model loaded by this search, and `degraded` lists stages that failed. `slot_wait_ms` is the time the query embedding and the rerank waited for `INFERENCE_SLOT`, summed, without the work itself. `embed_ms` and `rerank_ms` still include that wait, so their compute is `embed_ms + rerank_ms - slot_wait_ms`. `l1_n` is the chunks reranked: 30 for `caller="chat"` by default (`DOCSERVER_CHAT_RERANK_CANDIDATES`), 40 for MCP. `rss_mb` and `swap_mb` come from `/proc/self/status` and are null off Linux |
 | `api_search` | same as `search` | One `/api/search` request (the webapp's search box), with `caller="api"` |
+| `search_abandoned` | `stage`, `where`, `duration_ms`, `slot_wait_ms` | An `/api/search` whose client disconnected stopped at `stage`, before any more model work: `gate` (just admitted by the public search gate), `embed` (before the query embedding), `embed_slot` (on getting `INFERENCE_SLOT` for it), `rerank` (before the rerank) or `rerank_slot` (on getting the slot for it). It returns no results, logs no `api_search` line and is not counted in `/health` → `search`. `duration_ms` runs from the request to the stop |
+| `disconnect_watch_failed` | -- | `/api/search` could not ask the server whether its client is still connected (traceback attached). That search runs to the end |
 | `embed_failed` / `dense_search_failed` / `bm25_search_failed` / `reranker_failed` | -- | One search stage failed; the search continues without it and lists the stage in `degraded` |
 | `mcp_tool_call` | `tool`, `duration_ms`, `ok`, `error_type` | One MCP tool call. INFO on success, WARNING on failure. A call the client cancels logs `ok=false`, `error_type=CancelledError` |
 | `reindex` / `rescan` | `duration_ms`, `stats` | A cycle started by the `reindex` MCP tool or `POST /rescan` finished. Logged when the background cycle ends, not when the call returns |
@@ -221,6 +223,7 @@ Key log events (filter with `grep '"event":'`):
 | `chat_stream_request` | `conversation_id`, `model`, `history_len` | SSE streaming chat started |
 | `chat_stream_complete` | `conversation_id`, `iterations`, `tool_call_count`, `reply_len`, `duration_ms` | SSE streaming chat finished |
 | `chat_tool_call` | `tool`, `duration_ms`, `result_len` | Individual tool execution during chat (includes timing) |
+| `chat_round_cap` | `iterations`, `max_tool_iterations`, `stream` | The model's last allowed tool round ran, so the next call was made with `tool_choice` `none` to force a text answer |
 | `chat_token_usage` | `iteration` | Token counts per Anthropic API call (input, output, cache) |
 | `chat_rate_limit` | -- | Anthropic rate limit hit during chat |
 | `chat_rejected_misconfigured` | -- | A chat request got 503 because the startup probe turned chat off |
@@ -496,6 +499,11 @@ Log rotation: 3 files of 10 MB max for the docserver, 3 × 5 MB for chroma + web
   (`asyncio.to_thread`), so one slow search does not stall other requests or `/health`.
 - `INFERENCE_SLOT` (`embedding.py`) lets one ONNX forward pass run at a time across both models, the query embedder and
   the reranker. Concurrent searches queue for it, so activation memory never stacks up.
+- `/api/search` asks about every 100 ms whether its client is still connected. A search whose client has gone (a
+  superseded type-ahead search the webapp aborted, or a caller that timed out) stops at its next check and runs no more
+  model work, so it gives up its place at the public gate and in the `INFERENCE_SLOT` queue. The checks sit after the
+  public gate admits the search, before the query embedding, on getting the slot for it, before the rerank and on
+  getting the slot for it. It logs `search_abandoned`. MCP and chat searches have no such check.
 - Each model has its own load lock, so two first searches load a model once.
 - A client that drops a slow MCP call cancels the handler, but the worker thread runs its body to the end. The
   `mcp_tool_call` event logs it with `ok=false` and `error_type=CancelledError`.
@@ -592,6 +600,7 @@ Set in `docker-compose.yml` under `environment`, or in a `.env` file alongside `
 | `DOCSERVER_PUBLIC_CHAT_PER_HOUR` | `10` | Public chats one client IP may send in any rolling hour. A whole number of 1 or more. YAML `public_chat_per_hour`. |
 | `DOCSERVER_PUBLIC_CHAT_PER_DAY` | `200` | Public chats all visitors together may send per UTC day. A whole number of 1 or more. YAML `public_chat_per_day`. |
 | `DOCSERVER_PUBLIC_CHAT_MODEL` | `claude-haiku-5-5` | Anthropic model for public chat. Probed at startup when it differs from `DOCSERVER_CHAT_MODEL`. YAML `public_chat_model`. |
+| `DOCSERVER_CHAT_RERANK_CANDIDATES` | `30` | Fused L1 chunks the cross-encoder reranks for the chat agent's `search_docs`. Never fewer than the results the chat asks for, never more than `DOCSERVER_RERANK_CANDIDATES` (40), which MCP and `/api/search` keep. A whole number of 1 or more; `40` restores the old behaviour (ADR 0004, note of 2026-12-16). YAML `chat_rerank_candidates`. |
 
 For each access and public-chat variable the env var wins over the YAML key, and an empty value counts as unset. A
 value that cannot work stops the server at startup with `config_invalid`.

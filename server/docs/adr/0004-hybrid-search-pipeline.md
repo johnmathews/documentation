@@ -156,6 +156,33 @@ the old top-10 came from RRF ranks 21 to 50. Smaller cross-encoders (L4, L2,
 TinyBERT-L2) disagreed with L6 more than these settings do (top-1 0.59 to
 0.65), so L6 stays.
 
+**Note added 2026-12-16 (issue 48): the chat reranks 30.** The chat's
+`search_docs` returns 3 chunks by default and 10 at most, yet reranked 40:
+1.4–2.9 s of `rerank_ms` per lone chat search in production.
+`DOCSERVER_CHAT_RERANK_CANDIDATES` (default 30) now sets the chat's count. It
+never goes below the results asked for or above `DOCSERVER_RERANK_CANDIDATES`.
+MCP and `/api/search` keep 40, for the reasons above. Measured with the same 51
+queries and corpus (M2 Max, two repeats) on the chunks the chat returns,
+compared with 40:
+
+| Candidates | rerank p50 | top-1 | overlap@3 | overlap@5 | top-1 / overlap@5, pairs scored alone |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 15 | 76 ms (0.44x) | 0.80 | 0.73 | 0.73 | 0.824 / 0.745 |
+| 20 | 91 ms (0.52x) | 0.78 | 0.80 | 0.79 | 0.863 / 0.820 |
+| 25 | 116 ms (0.67x) | 0.88 | 0.89 | 0.86 | 0.941 / 0.898 |
+| 30 | 132 ms (0.76x) | 0.88 | 0.94 | 0.91 | 0.961 / 0.957 |
+| 40 | 173 ms | 1 | 1 | 1 | 1 / 1 |
+
+The first bar, top-1 ≥ 0.95 and overlap@5 ≥ 0.90 under production batching,
+cannot be met: 40 against 40 repeats exactly, but shifting the batch boundaries
+by four pairs scores top-1 0.90 and overlap@5 0.94, because the int8 scores
+move with their batch neighbours. John decided on 2026-12-16 to judge the bar
+with each pair scored alone (batch size 1, last column), where only chunks
+cut at L1 can change the result. 30 passes that bar and 25 does not. At 30 in
+production batching, 6 top results change: 2 because the chunk ranked 35 and 40
+in L1, and 4 from batch noise. Projected production rerank: 0.76x. Rollback:
+`DOCSERVER_CHAT_RERANK_CANDIDATES=40`.
+
 ## Alternatives considered
 
 - **Pure BM25 (drop dense entirely).** Would fix the strava bug but lose

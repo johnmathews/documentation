@@ -144,6 +144,13 @@ describe("searchDocuments with filters", () => {
   );
  });
 
+ it("passes an abort signal to fetch when given one", async () => {
+  const { searchDocuments } = await import("$lib/api");
+  const controller = new AbortController();
+  await searchDocuments("test", undefined, controller.signal);
+  expect(fetch).toHaveBeenCalledWith("/api/search?q=test", { signal: controller.signal });
+ });
+
  it("passes source filter as query parameter", async () => {
   const { searchDocuments } = await import("$lib/api");
   await searchDocuments("test", { source: "repo" });

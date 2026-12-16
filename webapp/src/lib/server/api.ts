@@ -101,10 +101,17 @@ function logUpstreamFailure(method: string, path: string, duration_ms: number, e
  });
 }
 
+/** The status a proxy answers when the browser went away mid-call (nginx's "client closed request"). Nobody reads it. */
+const CLIENT_GONE_STATUS = 499;
+
 /**
  * GET a JSON endpoint on the docs server. Upstream headers are dropped,
  * except those named in `passHeaders`, which are copied when present, so
  * nothing reaches the browser by accident.
+ *
+ * The upstream fetch carries the browser request's abort signal. adapter-node aborts it when the browser's
+ * connection closes before the response ends (a superseded search, a closed tab), so the upstream connection
+ * closes too and the docs server stops work nobody will read.
  */
 export async function proxyGet(
  event: IncomingRequest,
@@ -112,8 +119,9 @@ export async function proxyGet(
  passHeaders: string[] = [],
 ): Promise<Response> {
  const start = performance.now();
+ const browserGone = event.request.signal;
  try {
-  const res = await fetch(`${getApiBase()}${path}`, { headers: upstreamHeaders(event) });
+  const res = await fetch(`${getApiBase()}${path}`, { headers: upstreamHeaders(event), signal: browserGone });
   const duration_ms = Math.round(performance.now() - start);
   logUpstream("GET", path, res.status, duration_ms);
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -123,7 +131,17 @@ export async function proxyGet(
   }
   return new Response(res.body, { status: res.status, headers });
  } catch (err) {
-  logUpstreamFailure("GET", path, Math.round(performance.now() - start), err);
+  const duration_ms = Math.round(performance.now() - start);
+  if (browserGone.aborted) {
+   logger.info("Upstream call abandoned: the browser went away", {
+    event: "upstream_abandoned",
+    method: "GET",
+    upstream_path: path,
+    duration_ms,
+   });
+   return new Response(null, { status: CLIENT_GONE_STATUS });
+  }
+  logUpstreamFailure("GET", path, duration_ms, err);
   return new Response(JSON.stringify({ error: "Backend unavailable" }), {
    status: 502,
    headers: { "Content-Type": "application/json" },

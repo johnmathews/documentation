@@ -216,8 +216,20 @@ Two entry points run the same two-stage hybrid pipeline (ADR 0004):
 Both return a `SearchOutcome`: the results, the stage timings (`SearchTimings`:
 `embed_ms`, `dense_ms`, `bm25_ms`, `fuse_ms`, `rerank_ms`, `total_ms`, the
 candidate counts and the cold-load flags) and `degraded`, the stages that
-failed. `search()` and `search_documents()` are thin wrappers that return the
-results alone. The `search` and `api_search` log events carry the timings.
+failed. `slot_wait_ms` is the time the query embedding and the rerank waited
+for `INFERENCE_SLOT`, summed: each passes a `SlotWait` (`embedding.py`) to the
+model call, which adds the time it took to get the slot. `embed_ms` and
+`rerank_ms` include that wait. `search()` and `search_documents()` are thin
+wrappers that return the results alone. The `search` and `api_search` log
+events carry the timings.
+
+`search_documents_detailed()` also takes `abandoned`, a `threading.Event` that
+`/api/search` sets when its client disconnects. The search checks it before the
+query embedding and before the rerank, and the `SlotWait` checks it again as
+each model call gets `INFERENCE_SLOT`, the wait that matters under load. Once
+it is set, the search runs no more model work and returns no results, with
+`SearchOutcome.abandoned` naming the stage: `embed`, `embed_slot`, `rerank` or
+`rerank_slot`. An abandoned search is not counted in `search_health()`.
 
 ```
 Query
@@ -298,6 +310,12 @@ Concurrency keeps that headroom predictable:
 - `INFERENCE_SLOT` (`embedding.py`), a one-slot semaphore, lets one ONNX
   forward pass run at a time across both models. Concurrent searches queue,
   so their activation tensors never stack.
+- `/api/search` runs a watcher task beside its search thread. It polls
+  `request.is_disconnected()` about every 100 ms and sets the search's
+  `abandoned` event when the client has gone; a search admitted by the public
+  gate after that stops at once (stage `gate`). So an abandoned search gives
+  up its place in the queues instead of holding the slot for work nobody
+  reads.
 - Each model has a load lock, so two first searches load it once.
 
 > **Operational note:** production on `infra` runs from an Ansible-rendered
@@ -385,7 +403,7 @@ says what each one returns.
 - `/api/sources/{name}/tree` (GET) — Same shape but for one source: `{"source": name, "files": [...]}`. Returns 404 if `name` is not in `config.sources` (an unknown source name is strictly an error, not an empty list).
 - `/api/documents/:doc_id` (GET) — The stored document row (`kb.get_document`), as is: no reassembly from chunks.
 - `/api/files/:doc_id` (GET) — Raw file served from disk with correct MIME type and `Content-Disposition: inline`. Used by the UI to embed PDFs in an iframe. Includes path traversal protection.
-- `/api/search?q=&source=&limit=&exclude_types=` (GET) — Hybrid search (BM25 + dense via RRF, then cross-encoder rerank), one row per parent document with the nine C1 keys. `limit` defaults to 20 and is clamped to 1..100 and to `DOCSERVER_RERANK_CANDIDATES` (40); a non-integer is a 400, and so is a missing `q`. Types to leave out come as `exclude_types` (comma-separated) and/or repeated `exclude_type`. When a stage failed the response carries `X-Search-Degraded: <stages>` (e.g. `rerank` or `dense,rerank`). See "Search Pipeline" above.
+- `/api/search?q=&source=&limit=&exclude_types=` (GET) — Hybrid search (BM25 + dense via RRF, then cross-encoder rerank), one row per parent document with the nine C1 keys. `limit` defaults to 20 and is clamped to 1..100 and to `DOCSERVER_RERANK_CANDIDATES` (40); a non-integer is a 400, and so is a missing `q`. Types to leave out come as `exclude_types` (comma-separated) and/or repeated `exclude_type`. When a stage failed the response carries `X-Search-Degraded: <stages>` (e.g. `rerank` or `dense,rerank`). A search whose client disconnects stops at its next check, runs no more model work and logs `search_abandoned` instead of `api_search`. See "Search Pipeline" above.
 - `/api/chat` (POST) — Agentic chat with tool use and token-efficient prompt caching. Uses Claude Opus 4 (`claude-opus-4-7` by default, configurable via `DOCSERVER_CHAT_MODEL` env var). At server startup the configured model is probed against the Anthropic Models API; if the model does not resolve (404) or the key is refused (401/403), the endpoint short-circuits with HTTP 503 (`chat_model_valid` on `/health` reflects the same state). Other probe errors count as transient, and a bad key never stops the server from starting. Errors from the upstream API are mapped: `RateLimitError` → 429, `NotFoundError`/`BadRequestError` → 500 (server config error), `APIConnectionError`/`InternalServerError` → 502 (true gateway failure). The system prompt includes the current UTC date (computed at request time, not server startup) so the model has accurate temporal context for date-based queries. The agent has access to `search_docs`, `query_docs`, `get_document`, `list_sources`, and `get_bookmarks` tools and will proactively research across all indexed sources to answer questions. Accepts optional `doc_id` (current document), `page_context` (`{source?, category?}` for source/category pages), `conversation_id` (to continue a conversation), and `history` (message history). Returns `{reply, conversation_id}`. Conversations are persisted server-side in SQLite for review and resumption. In public scope the chat stores nothing, uses `DOCSERVER_PUBLIC_CHAT_MODEL` with at most 3 tool rounds, and is rate-limited (*Access and scope* → *Limits*). Token usage is optimized via: Anthropic prompt caching (static instructions and tool definitions cached across loop iterations — cached tokens don't count toward ITPM rate limits), compact inventory context (per-source category counts only, not per-document listings), tool result caps (`CHAT_CAPS`: search chunks capped at 300 chars, documents paged at 6000 chars via `offset`, query results return key fields only), and automatic compaction of older tool results in the agentic loop to prevent linear token accumulation.
 
   **At the round cap.** The loop allows `max_tool_iterations` tool rounds after the first model call: 10 in private scope (`CHAT_MAX_TOOL_ITERATIONS`) and 3 in public scope (`PUBLIC_CHAT_MAX_TOOL_ITERATIONS`). The model call that follows the last allowed round is the final call, and it carries `tool_choice={"type": "none"}`, so the model must answer in text. `tools` stays in that request because the history holds `tool_use` blocks. No call is added: the loop still makes `max_tool_iterations + 1` model calls at most, and `/api/chat` and `/api/chat/stream` behave the same. The server logs `chat_round_cap` at INFO when it makes that call. Before 2026-12-16 the call after the last round could come back asking for another tool, and the reply was an empty string.

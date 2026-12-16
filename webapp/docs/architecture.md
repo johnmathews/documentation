@@ -98,6 +98,9 @@ documentation.
     `X-Search-Degraded` header. When it is non-empty, the panel shows a GOV.UK inset-text notice
     (`#search-degraded-notice`, inside a `role="status"` region) above the results, saying some documents may be
     missing or ranked lower than usual. A cleared box or a full search hides it; a stale response never changes it.
+  - **Superseded searches.** A new keystroke, a submit or a cleared box aborts the search in flight
+    (`searchDocuments` takes an `AbortSignal`), so the proxy aborts its upstream call and the docs server drops it. A
+    response that still lands from an older search is dropped, as before.
   - Results show source tags, titles, file paths and dates. Search state (query, filters, results) survives closing
     and reopening the panel. Opening it closes the Files panel.
   - **Resizing.** On desktop both side panels have a resize handle on their right edge: a WAI-ARIA window splitter
@@ -165,6 +168,11 @@ cases and fails when a `+server.ts` is added or removed without a matching case:
   `X-Search-Degraded`, which names the search stages that failed (e.g. `dense` or `dense,rerank`).
 - **Errors.** An unreachable backend gives a 502 on every route. Only the `proxyPost` routes (`scan`, `bookmarks`
   `POST`, `bookmarks/check`) time out, after 90 s, with a 502 "Request timed out". `/api/chat/stream` has no timeout.
+- **Aborts.** `proxyGet` hands the browser request's abort signal (`event.request.signal`) to its upstream fetch.
+  adapter-node aborts that signal when the browser's connection closes before the response ends, so a superseded
+  search or a closed tab closes the upstream connection too, and the docs server stops that search before its next
+  model step. The proxy then logs `upstream_abandoned` and answers 499, which nobody reads. The other helpers keep
+  their upstream call running when the browser goes.
 - **Streaming.** `/api/chat/stream` returns the upstream body unbuffered with `text/event-stream`, so each event
   reaches the browser as it arrives.
 - **IDs.** SvelteKit decodes route params, so `/api/bookmarks/..%2Fconversations%2Fx` arrives as
@@ -271,13 +279,15 @@ an `event` discriminator.
 | `server_error`    | SvelteKit `handleError` hook fires              | `request_id`, `path`, `error`, `stack`                        |
 | `upstream_call`   | Proxy call returned 4xx/5xx, or took ≥ 1 s      | `method`, `upstream_path`, `upstream_status`, `duration_ms`   |
 | `upstream_error`  | Proxy fetch threw or timed out                  | `method`, `upstream_path`, `duration_ms`, `error`             |
+| `upstream_abandoned` | The browser went away during a `proxyGet` call, which aborted it | `method`, `upstream_path`, `duration_ms`           |
 
 Severity rules: `request_done` logs at `info` for 2xx, `warn` for 4xx, `error` for 5xx. `upstream_call`
 (`logUpstream` in `src/lib/server/api.ts`) logs nothing for a fast 2xx: `error` for 5xx, `warn` for 4xx, and `warn`
 for a 2xx that took `duration_ms ≥ 1000` (slow-call signal). The two routes that call `fetch` directly
 (`DELETE /api/conversations/:id`, `POST /api/chat/stream`) log no upstream events. Failures inside the proxy
 (`upstream_error`) — e.g. backend container down, DNS failure, 90s POST timeout — log at `error` with the underlying
-exception message; previously these were swallowed silently.
+exception message; previously these were swallowed silently. `upstream_abandoned` logs at `info`: a browser that
+leaves is not a failure.
 
 A short per-request id (base36 counter) is generated in the `handle` hook, stored on `event.locals.requestId`, and
 included in every log line for the request, so a single user action can be traced through the request log and any

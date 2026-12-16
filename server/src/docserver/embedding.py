@@ -7,22 +7,33 @@ model is int8 with dynamic quantization, whose scale comes from the whole input
 tensor, pad positions included. From 128 tokens on the vector matched the
 384-token one (cosine 1.0000 on 51 queries); below 128 it moves. 128 costs
 about a third of the 384-token forward pass (ADR 0004).
+
+A search passes a :class:`SlotWait` to its model calls (:meth:`OnnxEmbeddingFunction.embed_query`
+and the reranker). Through :func:`inference_slot` it collects the time those calls waited for
+:data:`INFERENCE_SLOT`, and it stops a search whose caller has gone once the slot is free.
+Ingestion embeds without one.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
+import time
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import numpy.typing as npt
 from chromadb.api.types import Documents, EmbeddingFunction, Embeddings, Space
 
 from docserver.config import DEFAULT_QUERY_PAD_TOKENS
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +71,53 @@ _IMAGE_CACHE = Path("/app/models-cache")
 # push the 1 GiB docserver container into OOM. Each model also loads its
 # session while holding this slot, so a cold load never overlaps inference.
 INFERENCE_SLOT = threading.BoundedSemaphore(1)
+
+
+class SearchAbandoned(Exception):
+    """A search's caller has gone, so the search stops before more model work.
+
+    Raised at a stage check; *stage* names the check (``embed_slot``, ``rerank``, ...).
+    The search entry point catches it and returns no results.
+    """
+
+    def __init__(self, stage: str) -> None:
+        super().__init__(f"search abandoned at {stage}")
+        self.stage = stage
+
+
+@dataclass
+class SlotWait:
+    """One search's use of :data:`INFERENCE_SLOT`.
+
+    ``ms`` sums the time the search's model calls waited to get the slot; the work done
+    while holding it is not counted. ``abandoned``, when given, is the event the
+    search's caller sets when it has gone: :meth:`check` raises :class:`SearchAbandoned`
+    once it is set, and :func:`inference_slot` checks it each time the slot is acquired.
+    """
+
+    abandoned: threading.Event | None = None
+    ms: float = 0.0
+
+    def check(self, stage: str) -> None:
+        """Raise :class:`SearchAbandoned` at *stage* if the caller has gone."""
+        if self.abandoned is not None and self.abandoned.is_set():
+            raise SearchAbandoned(stage)
+
+
+@contextlib.contextmanager
+def inference_slot(wait: SlotWait | None = None, *, stage: str = "") -> Iterator[None]:
+    """Hold :data:`INFERENCE_SLOT` for one model call.
+
+    With *wait*, the time spent getting the slot is added to ``wait.ms``, and if the
+    caller has gone by then the slot is given straight back and
+    :class:`SearchAbandoned` is raised at *stage*, before any model work.
+    """
+    started = time.perf_counter()
+    with INFERENCE_SLOT:
+        if wait is not None:
+            wait.ms += (time.perf_counter() - started) * 1000
+            wait.check(stage)
+        yield
 
 
 def _default_model_dir() -> Path:
@@ -348,12 +406,14 @@ class OnnxEmbeddingFunction(EmbeddingFunction[Documents]):
             [np.array(e, dtype=np.float32) for e in embeddings],
         )
 
-    def embed_query(self, query: str) -> Embeddings:
+    def embed_query(self, query: str, *, slot: SlotWait | None = None) -> Embeddings:
         """Embed one search query, padded to ``query_pad_tokens`` (module docstring).
 
         Returns a one-element list, the shape Chroma's ``query_embeddings`` takes.
+        *slot* collects the wait for :data:`INFERENCE_SLOT` and may stop the call
+        (:func:`inference_slot`, stage ``embed_slot``).
         """
-        with INFERENCE_SLOT:
+        with inference_slot(slot, stage="embed_slot"):
             self._load()
             with self._load_lock:
                 tokenizer = self._query_tokenizer

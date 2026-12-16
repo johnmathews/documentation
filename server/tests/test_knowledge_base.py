@@ -1,11 +1,16 @@
 """Tests for the knowledge base module."""
 
+import threading
 from contextlib import closing
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+import docserver.embedding as embedding_module
+from docserver.embedding import OnnxEmbeddingFunction
 from docserver.knowledge_base import KnowledgeBase, SearchTimings
+from docserver.reranker import OnnxCrossEncoder
 
 
 @pytest.fixture
@@ -1860,7 +1865,15 @@ def test_search_excludes_chunk_with_no_chroma_type(kb):
 
 # ---- W4: search stage telemetry ------------------------------------------
 
-_TIMING_MS_FIELDS = ("embed_ms", "dense_ms", "bm25_ms", "fuse_ms", "rerank_ms", "total_ms")
+_TIMING_MS_FIELDS = (
+    "embed_ms",
+    "dense_ms",
+    "bm25_ms",
+    "fuse_ms",
+    "rerank_ms",
+    "slot_wait_ms",
+    "total_ms",
+)
 
 
 def _seed_telemetry_corpus(kb) -> None:
@@ -1985,6 +1998,163 @@ def test_search_survives_reranker_constructor_failure(kb, monkeypatch):
     )
     assert "rerank" in docs.degraded
     assert docs.results[0]["doc_id"] == "src:docs/prometheus.md"
+
+
+# ---- W3 (#48): abandoned searches and the slot wait --------------------------
+
+_QUERY = "prometheus scrape interval"
+
+
+class _QueuedSlot:
+    """Stands in for ``INFERENCE_SLOT``. Entry number *wait_at* signals ``waiting``, then
+    blocks until ``free`` is set, as if another search held the slot."""
+
+    def __init__(self, wait_at: int) -> None:
+        self.wait_at = wait_at
+        self.entries = 0
+        self.waiting = threading.Event()
+        self.free = threading.Event()
+
+    def __enter__(self) -> "_QueuedSlot":
+        self.entries += 1
+        if self.entries == self.wait_at:
+            self.waiting.set()
+            assert self.free.wait(10), "the test never freed the slot"
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def test_abandoned_search_runs_no_model_and_is_not_counted(kb, model_spies):
+    _seed_telemetry_corpus(kb)
+    model_spies.reset()
+    gone = threading.Event()
+    gone.set()
+
+    outcome = kb.search_documents_detailed(
+        _QUERY, n_results=5, allowed_sources=None, abandoned=gone
+    )
+
+    assert outcome.abandoned == "embed"
+    assert outcome.results == []
+    assert outcome.degraded == []
+    model_spies.embed.assert_not_called()
+    model_spies.rerank.assert_not_called()
+    health = kb.search_health()
+    assert (health["searches"], health["degraded_searches"]) == (0, 0)
+
+
+def test_abandoned_after_l1_skips_the_rerank(kb, model_spies):
+    """The caller goes while L1 runs: the rerank never starts."""
+    _seed_telemetry_corpus(kb)
+    model_spies.reset()
+    gone = threading.Event()
+    bm25 = kb._bm25_search_chunks
+
+    def bm25_then_gone(*args, **kwargs):
+        try:
+            return bm25(*args, **kwargs)
+        finally:
+            gone.set()
+
+    with patch.object(kb, "_bm25_search_chunks", side_effect=bm25_then_gone):
+        outcome = kb.search_documents_detailed(
+            _QUERY, n_results=5, allowed_sources=None, abandoned=gone
+        )
+
+    assert outcome.abandoned == "rerank"
+    assert outcome.results == []
+    model_spies.embed.assert_called_once()
+    model_spies.rerank.assert_not_called()
+    assert kb.search_health()["searches"] == 0
+
+
+@pytest.mark.parametrize(
+    ("wait_at", "stage", "embeds"), [(1, "embed_slot", 0), (2, "rerank_slot", 1)]
+)
+def test_abandoned_while_queued_for_the_slot(kb, model_spies, monkeypatch, wait_at, stage, embeds):
+    """The caller goes while the search queues for INFERENCE_SLOT: once it gets the
+    slot it runs no model and gives the slot straight back."""
+    _seed_telemetry_corpus(kb)
+    model_spies.reset()
+    slot = _QueuedSlot(wait_at)
+    monkeypatch.setattr(embedding_module, "INFERENCE_SLOT", slot)
+    gone = threading.Event()
+    result = {}
+
+    def search() -> None:
+        result["outcome"] = kb.search_documents_detailed(
+            _QUERY, n_results=5, allowed_sources=None, abandoned=gone
+        )
+
+    thread = threading.Thread(target=search)
+    thread.start()
+    assert slot.waiting.wait(10), "the search never queued for the slot"
+    gone.set()
+    slot.free.set()
+    thread.join(10)
+
+    outcome = result["outcome"]
+    assert outcome.abandoned == stage
+    assert outcome.results == []
+    assert model_spies.embed.call_count == embeds
+    model_spies.rerank.assert_not_called()
+    assert kb.search_health()["searches"] == 0
+
+
+def test_unset_abandoned_event_changes_nothing(kb):
+    """A caller that stays gets exactly the search it got before."""
+    _seed_telemetry_corpus(kb)
+    plain = kb.search_documents_detailed(_QUERY, n_results=5, allowed_sources=None)
+    watched = kb.search_documents_detailed(
+        _QUERY, n_results=5, allowed_sources=None, abandoned=threading.Event()
+    )
+
+    assert watched.results == plain.results
+    assert watched.results
+    assert (plain.abandoned, watched.abandoned) == (None, None)
+    assert kb.search_health()["searches"] == 2
+
+
+def test_slot_wait_ms_sums_the_waits_and_leaves_out_the_work(kb, monkeypatch):
+    """Each model call waits 250 ms for the slot and works 1 s inside it (a fake
+    clock): slot_wait_ms is the 500 ms of waiting, in both search entry points."""
+    _seed_telemetry_corpus(kb)
+    clock = SimpleNamespace(now=0.0)
+
+    class _BusySlot:
+        def __enter__(self) -> "_BusySlot":
+            clock.now += 0.25
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+    forward = OnnxEmbeddingFunction._forward
+    score = OnnxCrossEncoder._score_pairs
+
+    def slow_forward(self, *args, **kwargs):
+        clock.now += 1.0
+        return forward(self, *args, **kwargs)
+
+    def slow_score(self, *args, **kwargs):
+        clock.now += 1.0
+        return score(self, *args, **kwargs)
+
+    monkeypatch.setattr(embedding_module, "INFERENCE_SLOT", _BusySlot())
+    monkeypatch.setattr(
+        embedding_module, "time", SimpleNamespace(perf_counter=lambda: clock.now), raising=False
+    )
+    monkeypatch.setattr(OnnxEmbeddingFunction, "_forward", slow_forward)
+    monkeypatch.setattr(OnnxCrossEncoder, "_score_pairs", slow_score)
+
+    chunks = kb.search_detailed(_QUERY, n_results=5, allowed_sources=None)
+    parents = kb.search_documents_detailed(_QUERY, n_results=5, allowed_sources=None)
+
+    assert chunks.results and parents.results
+    assert chunks.timings.slot_wait_ms == 500.0
+    assert parents.timings.slot_wait_ms == 500.0
 
 
 # ---- W5: BM25 query correctness ------------------------------------------

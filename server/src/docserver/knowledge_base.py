@@ -13,6 +13,14 @@ Search is a two-stage hybrid pipeline:
 flags) and the stages that failed and were skipped; ``search`` and
 ``search_documents`` are thin wrappers that return the results only.
 
+**Abandoned searches.** ``search_documents_detailed`` takes an ``abandoned`` event,
+which ``/api/search`` sets when its client disconnects. The search checks it before
+the query embedding (stage ``embed``), on getting ``INFERENCE_SLOT`` for it
+(``embed_slot``), before the rerank (``rerank``) and on getting the slot for it
+(``rerank_slot``). Once it is set the search runs no more model work, returns no
+results with :attr:`SearchOutcome.abandoned` naming the stage, and is not counted in
+:meth:`KnowledgeBase.search_health`.
+
 The legacy ``_keyword_search_title_path`` synthetic-score fallback was deleted —
 FTS5 with a title-weighted BM25 query subsumes it without the score-scale hack.
 
@@ -48,7 +56,7 @@ from docserver.config import (
     DocTypesConfig,
     classify_doc_type,
 )
-from docserver.embedding import OnnxEmbeddingFunction
+from docserver.embedding import OnnxEmbeddingFunction, SearchAbandoned, SlotWait
 from docserver.reranker import rerank_detailed, reranker_is_loaded
 
 if TYPE_CHECKING:
@@ -78,6 +86,10 @@ class SearchTimings:
     including the parent-metadata lookup that ``search_documents_detailed``
     adds. ``*_cold`` is True when that model had to load its ONNX session
     during this call (a cold start dominates the stage it lands in).
+
+    ``slot_wait_ms`` is the time the query embedding and the rerank waited for
+    ``INFERENCE_SLOT``, summed, without the work itself. ``embed_ms`` and
+    ``rerank_ms`` include that wait.
     """
 
     embed_ms: float = 0.0
@@ -85,6 +97,7 @@ class SearchTimings:
     bm25_ms: float = 0.0
     fuse_ms: float = 0.0
     rerank_ms: float = 0.0
+    slot_wait_ms: float = 0.0
     total_ms: float = 0.0
     dense_n: int = 0
     bm25_n: int = 0
@@ -105,12 +118,17 @@ class SearchOutcome[T]:
     ``dense``, ``bm25``, ``rerank``); the results are then built from the
     stages that worked. ``errors`` maps each of those stages to
     ``"<ExceptionType>: <message>"``.
+
+    ``abandoned`` is None for a search that ran, or the stage at which it stopped
+    because its caller had gone (``gate``, ``embed``, ``embed_slot``, ``rerank``,
+    ``rerank_slot``); its results are then empty.
     """
 
     results: list[T]
     timings: SearchTimings
     degraded: list[str] = field(default_factory=list)
     errors: dict[str, str] = field(default_factory=dict)
+    abandoned: str | None = None
 
 
 def _stage_error(exc: BaseException) -> str:
@@ -882,6 +900,7 @@ class KnowledgeBase:
         errors: dict[str, str] | None = None,
         *,
         allowed_sources: AllowedSources,
+        slot: SlotWait | None = None,
     ) -> list[SearchResult]:
         """Dense leg of L1: ChromaDB cosine over chunk embeddings.
 
@@ -897,6 +916,9 @@ class KnowledgeBase:
         *allowed_sources* becomes a ``source $in`` clause in the Chroma
         ``where``, ANDed with the other filters; an empty set returns no
         results without querying.
+
+        *slot* goes to the query embedding (:class:`~docserver.embedding.SlotWait`);
+        a search whose caller has gone raises ``SearchAbandoned`` before it.
         """
         timings = timings if timings is not None else SearchTimings()
         degraded = degraded if degraded is not None else []
@@ -920,10 +942,14 @@ class KnowledgeBase:
         else:
             where = {"$and": clauses}
 
+        if slot is not None:
+            slot.check("embed")
         timings.embed_cold = not self._embedding_fn.is_loaded
         started = time.perf_counter()
         try:
-            query_embeddings = self._embedding_fn.embed_query(query)
+            query_embeddings = self._embedding_fn.embed_query(query, slot=slot)
+        except SearchAbandoned:
+            raise
         except Exception as exc:
             timings.embed_ms = _ms_since(started)
             logger.exception(
@@ -1107,6 +1133,7 @@ class KnowledgeBase:
         errors: dict[str, str] | None = None,
         *,
         allowed_sources: AllowedSources,
+        slot: SlotWait | None = None,
     ) -> list[SearchResult]:
         """L1: both legs, fused with RRF; the top :attr:`rerank_candidates` chunks.
 
@@ -1125,6 +1152,7 @@ class KnowledgeBase:
             degraded=degraded,
             errors=errors,
             allowed_sources=allowed_sources,
+            slot=slot,
         )
         bm25 = self._bm25_search_chunks(
             query,
@@ -1193,13 +1221,20 @@ class KnowledgeBase:
         timings: SearchTimings,
         degraded: list[str],
         errors: dict[str, str],
+        slot: SlotWait | None = None,
     ) -> list[SearchResult]:
-        """L2: rerank *l1_top*, recording ``rerank_ms`` and ``rerank_cold``."""
+        """L2: rerank *l1_top*, recording ``rerank_ms`` and ``rerank_cold``.
+
+        A search whose caller has gone raises ``SearchAbandoned`` (via *slot*)
+        before the rerank and on getting ``INFERENCE_SLOT`` for it.
+        """
+        if slot is not None:
+            slot.check("rerank")
         if not l1_top:
             return []
         timings.rerank_cold = not reranker_is_loaded()
         started = time.perf_counter()
-        results, error = rerank_detailed(query, l1_top, top_k=top_k)
+        results, error = rerank_detailed(query, l1_top, top_k=top_k, slot=slot)
         timings.rerank_ms = _ms_since(started)
         if error is not None:
             degraded.append("rerank")
@@ -1272,6 +1307,7 @@ class KnowledgeBase:
         timings = SearchTimings()
         degraded: list[str] = []
         errors: dict[str, str] = {}
+        slot = SlotWait()
         l1_top = self._l1_candidates(
             query,
             source_filter,
@@ -1280,8 +1316,10 @@ class KnowledgeBase:
             degraded,
             errors,
             allowed_sources=allowed_sources,
+            slot=slot,
         )
-        results = self._rerank_stage(query, l1_top, n_results, timings, degraded, errors)
+        results = self._rerank_stage(query, l1_top, n_results, timings, degraded, errors, slot)
+        timings.slot_wait_ms = round(slot.ms, 2)
         timings.total_ms = _ms_since(started)
         self._record_search(degraded, errors)
         return SearchOutcome(results, timings, degraded, errors)
@@ -1655,6 +1693,7 @@ class KnowledgeBase:
         exclude_types: list[str] | None = None,
         *,
         allowed_sources: AllowedSources,
+        abandoned: threading.Event | None = None,
     ) -> SearchOutcome[dict[str, _Scalar]]:
         """Hybrid parent-doc search: BM25 + dense + RRF + rerank, deduplicated to parents.
 
@@ -1674,21 +1713,35 @@ class KnowledgeBase:
         snippet, type``. Parent metadata comes from one metadata-only SELECT,
         so a parent's content is never loaded. ``allowed_sources`` limits both
         L1 legs and the parent lookup.
+
+        *abandoned* is the caller's "I have gone" event (module docstring,
+        *Abandoned searches*); None, the default, never stops the search.
         """
         started = time.perf_counter()
         timings = SearchTimings()
         degraded: list[str] = []
         errors: dict[str, str] = {}
-        l1_top = self._l1_candidates(
-            query,
-            source_filter,
-            exclude_types,
-            timings,
-            degraded,
-            errors,
-            allowed_sources=allowed_sources,
-        )
-        reranked = self._rerank_stage(query, l1_top, len(l1_top), timings, degraded, errors)
+        slot = SlotWait(abandoned)
+        try:
+            l1_top = self._l1_candidates(
+                query,
+                source_filter,
+                exclude_types,
+                timings,
+                degraded,
+                errors,
+                allowed_sources=allowed_sources,
+                slot=slot,
+            )
+            reranked = self._rerank_stage(
+                query, l1_top, len(l1_top), timings, degraded, errors, slot
+            )
+        except SearchAbandoned as stop:
+            # Not counted in search_health: the search did not finish, and did not fail.
+            timings.slot_wait_ms = round(slot.ms, 2)
+            timings.total_ms = _ms_since(started)
+            return SearchOutcome([], timings, abandoned=stop.stage)
+        timings.slot_wait_ms = round(slot.ms, 2)
 
         parents = self._get_parent_metadata(
             {parent_doc_id(c["doc_id"]) for c in reranked}, allowed_sources=allowed_sources

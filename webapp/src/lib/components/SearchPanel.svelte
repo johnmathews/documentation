@@ -119,18 +119,30 @@
  // Each search and each clear takes a new id. A response that returns after
  // a newer one started, or after the box was cleared, is stale and is dropped.
  let latestRequest = 0;
+ // The fetch of the search in flight. Whatever supersedes it aborts it, so the
+ // proxy and the docs server stop a search nobody will read.
+ let inFlight: AbortController | null = null;
+
+ function abortInFlight() {
+  inFlight?.abort();
+  inFlight = null;
+ }
 
  async function runSearch() {
+  abortInFlight();
+  const controller = new AbortController();
+  inFlight = controller;
   const request = ++latestRequest;
   searching = true;
   hasSearched = true;
   try {
-   const response = await searchDocuments(searchQuery, buildFilters());
+   const response = await searchDocuments(searchQuery, buildFilters(), controller.signal);
    if (request === latestRequest) applyResults(response.results, response.degraded);
   } catch {
    if (request === latestRequest) applyResults([]);
   } finally {
    if (request === latestRequest) searching = false;
+   if (inFlight === controller) inFlight = null;
   }
  }
 
@@ -142,6 +154,7 @@
 
  function handleSearch() {
   clearTimeout(searchTimeout);
+  abortInFlight();
   if (!searchQuery.trim()) {
    latestRequest++;
    searching = false;

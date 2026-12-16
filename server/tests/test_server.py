@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import httpx
@@ -15,12 +16,14 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
+import docserver.embedding as embedding_module
 import docserver.server as server_module
 from docserver.access import Identity, RequestAccess, Scope, bind_access
 from docserver.config import Config, RepoSource
 from docserver.knowledge_base import SearchOutcome, SearchTimings
 from docserver.server import _check_port
 from docserver.tools import CHAT_CAPS, MCP_CAPS, _process_memory_mb
+from tests.test_knowledge_base import _QueuedSlot
 
 # Tools called directly (not through the app) need a request's access bound, as
 # AccessMiddleware would: these tests run as the owner.
@@ -198,6 +201,7 @@ _STAGE_LOG_FIELDS = (
     "bm25_ms",
     "fuse_ms",
     "rerank_ms",
+    "slot_wait_ms",
     "total_ms",
     "dense_n",
     "bm25_n",
@@ -1893,6 +1897,176 @@ class TestApiSearchEndpoint:
         response = client.get("/api/search", params={"q": "port", "limit": "abc"})
         assert response.status_code == 400
         assert "limit" in response.json()["error"]
+
+
+# ---- W3 (#48): /api/search drops a search whose client has gone --------------
+
+
+class _AsgiClient:
+    """Sends one GET straight to the ASGI app, as uvicorn would, and hangs up when
+    the test sets ``hang_up``. ``told`` is set once the app has heard of it.
+
+    TestClient cannot do this: it never reports a disconnect while the app runs.
+    """
+
+    def __init__(self) -> None:
+        self.hang_up = asyncio.Event()
+        self.told = asyncio.Event()
+        self.sent: list[dict] = []
+        self._body_sent = False
+
+    async def receive(self) -> dict:
+        if not self._body_sent:
+            self._body_sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await self.hang_up.wait()
+        self.told.set()
+        return {"type": "http.disconnect"}
+
+    async def send(self, message: dict) -> None:
+        self.sent.append(message)
+
+    @property
+    def status(self) -> int:
+        return next(m["status"] for m in self.sent if m["type"] == "http.response.start")
+
+    @property
+    def body(self) -> bytes:
+        return b"".join(m.get("body", b"") for m in self.sent if m["type"] == "http.response.body")
+
+
+def _search_scope(query: str) -> dict:
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/api/search",
+        "raw_path": b"/api/search",
+        "query_string": query.encode(),
+        "root_path": "",
+        "headers": [(b"host", b"testserver")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+        "state": {},
+    }
+
+
+async def _until(condition, timeout: float = 10.0) -> None:
+    """Wait for a condition that has no event to wait on (the gate's count)."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        await asyncio.sleep(0.01)
+
+
+class TestApiSearchDisconnect:
+    """A search whose client has gone runs no model work after the server sees it (F3)."""
+
+    async def test_gone_while_queued_at_the_public_gate(
+        self, app, caplog, monkeypatch, model_spies
+    ) -> None:
+        public = Scope.public(frozenset({"docs"}))
+        monkeypatch.setattr(
+            server_module, "access_from_request", lambda request: SimpleNamespace(scope=public)
+        )
+        gate = server_module._public_search_gate
+        held, release = threading.Event(), threading.Event()
+
+        def hold_gate() -> None:
+            with gate.admit():
+                held.set()
+                release.wait(10)
+
+        holder = threading.Thread(target=hold_gate, daemon=True)
+        holder.start()
+        model_spies.reset()  # the app fixture embedded its chunks
+        client = _AsgiClient()
+        asgi = server_module.build_app(app)
+        try:
+            assert await asyncio.to_thread(held.wait, 10)
+            with caplog.at_level(logging.INFO, logger="docserver"):
+                request = asyncio.create_task(
+                    asgi(_search_scope("q=port"), client.receive, client.send)
+                )
+                await _until(lambda: gate.admitted == 2)  # the search waits at the gate
+                client.hang_up.set()
+                await asyncio.wait_for(client.told.wait(), 10)
+                release.set()
+                await asyncio.wait_for(request, 10)
+        finally:
+            release.set()
+            holder.join(5)
+
+        assert client.status == 499
+        model_spies.embed.assert_not_called()
+        model_spies.rerank.assert_not_called()
+        abandoned = _search_records(caplog, "search_abandoned")
+        assert [(r.stage, r.where) for r in abandoned] == [("gate", "api_search")]
+        assert _search_records(caplog, "api_search") == []
+        assert server_module._get_kb().search_health()["searches"] == 0
+
+    async def test_gone_while_queued_for_the_inference_slot(
+        self, app, caplog, monkeypatch, model_spies
+    ) -> None:
+        model_spies.reset()  # the app fixture embedded its chunks
+        slot = _QueuedSlot(wait_at=1)  # another search holds the slot
+        monkeypatch.setattr(embedding_module, "INFERENCE_SLOT", slot)
+        client = _AsgiClient()
+        asgi = server_module.build_app(app)
+        try:
+            with caplog.at_level(logging.INFO, logger="docserver"):
+                request = asyncio.create_task(
+                    asgi(_search_scope("q=port"), client.receive, client.send)
+                )
+                assert await asyncio.to_thread(slot.waiting.wait, 10)
+                client.hang_up.set()
+                await asyncio.wait_for(client.told.wait(), 10)
+                slot.free.set()
+                await asyncio.wait_for(request, 10)
+        finally:
+            slot.free.set()
+
+        assert client.status == 499
+        model_spies.embed.assert_not_called()
+        model_spies.rerank.assert_not_called()
+        abandoned = _search_records(caplog, "search_abandoned")
+        assert [r.stage for r in abandoned] == ["embed_slot"]
+        assert abandoned[0].slot_wait_ms >= 0.0
+        assert _search_records(caplog, "api_search") == []
+
+    async def test_client_that_stays_gets_the_search_as_before(
+        self, app, caplog, model_spies
+    ) -> None:
+        model_spies.reset()  # the app fixture embedded its chunks
+        client = _AsgiClient()
+        asgi = server_module.build_app(app)
+        with caplog.at_level(logging.INFO, logger="docserver"):
+            await asyncio.wait_for(asgi(_search_scope("q=port"), client.receive, client.send), 60)
+
+        assert client.status == 200
+        assert [row["doc_id"] for row in json.loads(client.body)] == ["docs:setup.md"]
+        model_spies.embed.assert_called_once()
+        model_spies.rerank.assert_called_once()
+        assert _search_records(caplog, "search_abandoned") == []
+        records = _search_records(caplog, "api_search")
+        assert len(records) == 1
+        assert records[0].slot_wait_ms >= 0.0
+
+    async def test_a_failing_disconnect_check_leaves_the_search_running(self, app, caplog) -> None:
+        client = _AsgiClient()
+
+        async def broken_receive() -> dict:
+            raise RuntimeError("receive broke")
+
+        asgi = server_module.build_app(app)
+        with caplog.at_level(logging.INFO, logger="docserver"):
+            await asyncio.wait_for(asgi(_search_scope("q=port"), broken_receive, client.send), 60)
+
+        assert client.status == 200
+        assert len(_search_records(caplog, "disconnect_watch_failed")) == 1
+        assert len(_search_records(caplog, "api_search")) == 1
 
 
 # ---- W9: visible degradation, no CORS, a bad API key ------------------------

@@ -255,6 +255,19 @@ describe("search", () => {
 		const res = await handler(eventFor(c));
 		expect(res.headers.has("X-Search-Degraded")).toBe(false);
 	});
+
+	it("aborts its upstream call when the browser aborts", async () => {
+		const fetchMock = stubFetch(() => new Response("[]"));
+		const browser = new AbortController();
+		const event = eventFor(c);
+		const handler = await handlerFor(c.route, "GET");
+		await handler({ ...event, request: new Request(event.request, { signal: browser.signal }) });
+
+		const sent = fetchMock.mock.calls[0][1] as RequestInit;
+		expect(sent.signal?.aborted).toBe(false);
+		browser.abort();
+		expect(sent.signal?.aborted).toBe(true);
+	});
 });
 
 describe("path traversal in route params", () => {

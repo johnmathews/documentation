@@ -58,6 +58,7 @@ from docserver.knowledge_base import (
     KnowledgeBase,
     SearchHealth,
     SearchOutcome,
+    SearchTimings,
     SourceStatus,
     SourceSummary,
 )
@@ -656,6 +657,34 @@ _public_chat_limiter: PublicChatLimiter | None = None
 # Public searches (REST, MCP, chat tool) queue here, one running and two waiting,
 # before they reach INFERENCE_SLOT. Private searches skip it.
 _public_search_gate = SearchGate(in_flight=1, waiting=2)
+
+
+# How often /api/search asks whether its client is still connected.
+_DISCONNECT_POLL_S = 0.1
+# The status /api/search answers when its client has gone (nginx's "client closed
+# request"). Nobody reads it; uvicorn's access log shows it.
+_CLIENT_GONE_STATUS = 499
+
+
+async def _flag_when_disconnected(request: Request, gone: threading.Event) -> None:
+    """Set *gone* once *request*'s client has disconnected, asking every 100 ms.
+
+    Runs as a task beside a search thread, which checks *gone* between stages. Under
+    uvicorn ``is_disconnected()`` sees the ``http.disconnect`` that a closed connection
+    queues; its first call takes the GET's empty request body. If asking fails, the
+    watch stops and the search runs to the end.
+    """
+    try:
+        while not await request.is_disconnected():
+            await asyncio.sleep(_DISCONNECT_POLL_S)
+    except Exception:
+        logger.warning(
+            "Could not watch for a disconnected client; the search runs to the end.",
+            exc_info=True,
+            extra={"event": "disconnect_watch_failed"},
+        )
+        return
+    gone.set()
 
 
 @contextlib.contextmanager
@@ -1609,6 +1638,12 @@ def create_mcp(config: Config) -> MCPServer:
         legs; a ``source`` outside the scope gives no rows, like an unknown one.
         A public search queues at the public search gate; when that is full it
         gets 429 at once.
+
+        A watcher task polls whether the client is still connected while the search
+        runs. A search whose client has gone stops at its next check (after the
+        gate admits it, before the query embedding, on getting ``INFERENCE_SLOT``,
+        before the rerank), runs no more model work, logs ``search_abandoned`` and
+        answers 499.
         """
         try:
             kb = _get_kb()
@@ -1628,17 +1663,23 @@ def create_mcp(config: Config) -> MCPServer:
                 params.getlist("exclude_types"), params.getlist("exclude_type")
             )
 
+            gone = threading.Event()
+
             def _search() -> SearchOutcome[dict[str, Scalar]]:
                 with _search_slot(scope):
+                    if gone.is_set():
+                        return SearchOutcome([], SearchTimings(), abandoned="gate")
                     return kb.search_documents_detailed(
                         query,
                         n_results=limit,
                         source_filter=source,
                         exclude_types=exclude_types,
                         allowed_sources=allowed,
+                        abandoned=gone,
                     )
 
             t0 = time.monotonic()
+            watcher = asyncio.create_task(_flag_when_disconnected(request, gone))
             try:
                 outcome = await asyncio.to_thread(_search)
             except SearchBusy as exc:
@@ -1647,7 +1688,25 @@ def create_mcp(config: Config) -> MCPServer:
                     extra={"event": "public_search_busy", "where": "api_search"},
                 )
                 return _json({"error": str(exc)}, 429, headers={"Retry-After": "5"})
+            finally:
+                watcher.cancel()
+                _ = await asyncio.wait({watcher})
             duration_ms = int((time.monotonic() - t0) * 1000)
+            if outcome.abandoned is not None:
+                logger.info(
+                    "api_search abandoned query=%r stage=%s duration_ms=%d",
+                    query,
+                    outcome.abandoned,
+                    duration_ms,
+                    extra={
+                        "event": "search_abandoned",
+                        "stage": outcome.abandoned,
+                        "where": "api_search",
+                        "duration_ms": duration_ms,
+                        "slot_wait_ms": outcome.timings.slot_wait_ms,
+                    },
+                )
+                return _json([], _CLIENT_GONE_STATUS)
             logger.info(
                 "api_search query=%r results=%d duration_ms=%d",
                 query,

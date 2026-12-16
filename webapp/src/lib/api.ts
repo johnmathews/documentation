@@ -340,13 +340,19 @@ function parseDegraded(header: string | null): string[] {
   .filter(Boolean);
 }
 
-export async function searchDocuments(query: string, filters?: SearchFilters): Promise<SearchResponse> {
+/** Search the docs. Aborting `signal` (a newer query superseded this one) aborts the fetch, and through the proxy the
+ * docs server's search. */
+export async function searchDocuments(
+ query: string,
+ filters?: SearchFilters,
+ signal?: AbortSignal,
+): Promise<SearchResponse> {
  const params = new URLSearchParams({ q: query });
  if (filters?.source) params.set("source", filters.source);
  const exclude = excludedTypes(filters);
  if (exclude.length > 0) params.set("exclude_types", exclude.join(","));
  if (hasDateFilter(filters)) params.set("limit", String(NARROWING_FETCH_LIMIT));
- const res = await apiResponse(`/api/search?${params}`);
+ const res = await apiResponse(`/api/search?${params}`, signal ? { signal } : undefined);
  const results: SearchResult[] = await res.json();
  return {
   results: filterResults(results, filters).slice(0, SEARCH_RESULT_LIMIT),

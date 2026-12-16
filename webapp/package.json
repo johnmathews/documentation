@@ -41,7 +41,7 @@
 	},
 	"dependencies": {
 		"@sveltejs/adapter-node": "^6.0.7",
-		"isomorphic-dompurify": "^3.13.0",
+		"isomorphic-dompurify": "^4.10.0",
 		"marked": "^18.4.1"
 	}
 }
